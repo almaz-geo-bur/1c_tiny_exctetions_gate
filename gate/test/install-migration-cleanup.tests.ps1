@@ -427,31 +427,34 @@
             [void][IO.Directory]::CreateDirectory($banDir)
             $banFile = Join-Path $banDir 'date-ban-state.json'
             [IO.File]::WriteAllText($banFile, '{"disabled_by_gate":true,"rows_before":3,"restored":false}', $utf8)
-            $env:CI_FAKE_HTTP = $httpDir
-            $env:CI_SKIP_META_IB = '1'
-            try {
-                $abortOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $target 'update.ps1') -Latest 2>&1
-                $abortCode = $LASTEXITCODE
-            } finally {
-                Remove-Item Env:\CI_FAKE_HTTP -ErrorAction SilentlyContinue
-                Remove-Item Env:\CI_SKIP_META_IB -ErrorAction SilentlyContinue
+            $invokeUpdate = {
+                param([string]$UpdatePath, [string]$FakeHttpDir)
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = 'powershell.exe'
+                $psi.Arguments = ('-NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & ''{0}'' -Latest; exit $LASTEXITCODE"' -f $UpdatePath.Replace("'", "''"))
+                $psi.UseShellExecute = $false
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.StandardOutputEncoding = $utf8
+                $psi.StandardErrorEncoding = $utf8
+                $psi.EnvironmentVariables['CI_FAKE_HTTP'] = $FakeHttpDir
+                $psi.EnvironmentVariables['CI_SKIP_META_IB'] = '1'
+                $proc = [System.Diagnostics.Process]::Start($psi)
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                $outText = $proc.StandardOutput.ReadToEnd()
+                $proc.WaitForExit(30000) | Out-Null
+                $errText = if ($errTask.Wait(5000)) { $errTask.Result } else { '' }
+                return [pscustomobject]@{ ExitCode = $proc.ExitCode; Text = ($outText + "`n" + $errText) }
             }
-            Check ($abortCode -ne 0 -and ($abortOut -join "`n") -match 'даты запрета') ("ожидали отказ update.ps1 при открытых датах запрета: {0}" -f ($abortOut -join ' | '))
+            $updateScriptPath = Join-Path $target 'update.ps1'
+            $abortRes = & $invokeUpdate $updateScriptPath $httpDir
+            Check ($abortRes.ExitCode -ne 0 -and $abortRes.Text -match 'даты запрета') ("ожидали отказ update.ps1 при открытых датах запрета (код {0}): {1}" -f $abortRes.ExitCode, $abortRes.Text)
             Check ([IO.File]::ReadAllText((Join-Path $target 'ci.exe')) -ceq 'old-ci-exe') 'при отказе установщика update.ps1 не восстановил ci.exe'
 
             # После закрытия дат запрета обновление проходит с кодом 10 и сохраняет настройки и секреты.
             [IO.File]::WriteAllText($banFile, '{"disabled_by_gate":false,"rows_before":3,"restored":true}', $utf8)
-            $env:CI_FAKE_HTTP = $httpDir
-            $env:CI_SKIP_META_IB = '1'
-            try {
-                $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $target 'update.ps1') -Latest 2>&1
-                $code = $LASTEXITCODE
-            } finally {
-                Remove-Item Env:\CI_FAKE_HTTP -ErrorAction SilentlyContinue
-                Remove-Item Env:\CI_SKIP_META_IB -ErrorAction SilentlyContinue
-            }
-
-            Check ($code -eq 10) ("update.ps1 -Latest завершился с кодом {0}: {1}" -f $code, ($out -join ' | '))
+            $okRes = & $invokeUpdate $updateScriptPath $httpDir
+            Check ($okRes.ExitCode -eq 10) ("update.ps1 -Latest завершился с кодом {0}: {1}" -f $okRes.ExitCode, $okRes.Text)
             Check ([IO.File]::ReadAllText((Join-Path $target 'config.psd1')) -ceq $cfgText) 'update.ps1 изменил config.psd1'
             Check ([IO.File]::ReadAllText((Join-Path $target 'secrets\github.txt')) -ceq $dpapiToken) 'update.ps1 потерял secrets\github.txt'
             Check ([IO.File]::ReadAllText((Join-Path $target 'secrets\admin.txt')) -ceq 'admin-secret-marker') 'update.ps1 потерял secrets\admin.txt'
