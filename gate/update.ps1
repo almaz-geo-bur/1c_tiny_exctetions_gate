@@ -338,12 +338,14 @@ function Install-GateRelease {
     # Работающий ci.exe заменить нельзя, а переименовать - можно: новый ляжет рядом, старый уйдёт при следующем обновлении.
     Write-UpdateInstallStep 'Установка комплекта' 3 $watch
     $exe = Join-Path $Root 'ci.exe'
+    $movedExe = $false
+    $old = ''
     if (Test-Path -LiteralPath $exe) {
         $old = Join-Path $Root 'ci.exe.old'
         if (Test-Path -LiteralPath $old) {
             try { Remove-Item -LiteralPath $old -Force } catch { $old = Join-Path $Root ('ci.exe.old-{0:yyyyMMddHHmmss}' -f (Get-Date)) }
         }
-        try { Move-Item -LiteralPath $exe -Destination $old -Force }
+        try { Move-Item -LiteralPath $exe -Destination $old -Force; $movedExe = $true }
         catch { throw ("Не удалось переименовать {0} в {1} перед установкой. Проверьте право изменения файлов в папке гейта и повторите обновление. {2}" -f $exe, $old, $_.Exception.Message) }
     }
     # Установщик - в этом же процессе: вывод идёт в ci.exe той же кодировкой (дочерний powershell писал бы в OEM).
@@ -353,7 +355,12 @@ function Install-GateRelease {
         $installArgs['OperationContext'] = $updateOperation
     }
     try { & $installer @installArgs }
-    catch { throw ("Установщик {0} прервал обновление в {1}. Проверьте причину ниже и повторите установку из того же комплекта. {2}" -f $installer, $Root, $_.Exception.Message) }
+    catch {
+        if ($movedExe -and $old -and (Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $exe)) {
+            try { Move-Item -LiteralPath $old -Destination $exe -Force } catch { Write-Warning ("Не удалось вернуть {0} после сбоя установщика: {1}" -f $exe, $_.Exception.Message) }
+        }
+        throw ("Установщик {0} прервал обновление в {1}. Проверьте причину ниже и повторите установку из того же комплекта. {2}" -f $installer, $Root, $_.Exception.Message)
+    }
     $record = "{0}`t{1:yyyy-MM-dd HH:mm:ss}`t{2}`r`n" -f $Release.Tag, (Get-Date), $env:USERNAME
     [System.IO.File]::AppendAllText((Join-Path $updates 'installed.txt'), $record, (New-Object System.Text.UTF8Encoding($true)))
 }

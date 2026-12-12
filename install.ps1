@@ -15,6 +15,7 @@
 param(
     [string]$Target = '',
     [switch]$Unattended,
+    [switch]$SkipUserPath,
     [Parameter(DontShow)]$OperationContext = $null
 )
 
@@ -149,6 +150,296 @@ function Install-GatePythonRuntime {
     }
 }
 
+function Get-LegacySiteMigrationManifest {
+    # Точный список файлов старой поставки site-migration (без пользовательских файлов, секретов и migration-runs).
+    return @(
+        'README.md',
+        'cli.ps1',
+        'confirmation-fingerprints.json',
+        'confirmation.py',
+        'credentials.ps1',
+        'engine-manifest.json',
+        'menu.ps1',
+        'migration_1c.py',
+        'native.py',
+        'operation.ps1',
+        'orchestrate.py',
+        'plan.json',
+        'profile.ps1',
+        'settings.ps1',
+        'source_channel.py',
+        'stages.json',
+        'target-check.json',
+        'win-private.py',
+        'harness\catalog-final-query.json',
+        'harness\catalog-hook.bsl',
+        'harness\catalog-ut-query.json',
+        'harness\catalog.py',
+        'harness\compare-cash.py',
+        'harness\compare-stock.py',
+        'harness\compile.py',
+        'harness\documents.py',
+        'harness\launch-copy.py',
+        'harness\ledger.py',
+        'harness\manual.py',
+        'harness\manual\common.bsl',
+        'harness\manual\matrix-current.bsl',
+        'harness\manual\open-period.bsl',
+        'harness\manual\restore-period.bsl',
+        'harness\manual\step52.bsl',
+        'harness\migration_compile.py',
+        'harness\payload.py',
+        'harness\posting-ui-inventory.json',
+        'harness\posting_selection.py',
+        'harness\queries\bp-cash.json',
+        'harness\queries\erp-access.json',
+        'harness\queries\erp-cash.json',
+        'harness\queries\erp-delivery-review.json',
+        'harness\queries\erp-intercompany.json',
+        'harness\queries\erp-receipt-orders.json',
+        'harness\queries\erp-settlements.json',
+        'harness\queries\erp-stock-compare.json',
+        'harness\queries\erp-stock.json',
+        'harness\queries\ut-delivery-review.json',
+        'harness\queries\ut-stock-compare.json',
+        'harness\run-posting-form.py',
+        'harness\run_assets.py',
+        'harness\run_selection.py',
+        'harness\template\ПроверкаАвтораКП.xml',
+        'harness\template\ПроверкаАвтораКП\Forms\Форма.xml',
+        'harness\template\ПроверкаАвтораКП\Forms\Форма\Ext\Form.xml',
+        'harness\template\ПроверкаАвтораКП\Forms\Форма\Ext\Form\Module.bsl',
+        'harness\user-case.py',
+        'harness\value_table.py'
+    )
+}
+
+function Get-InstallJsonField {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $Default }
+    return $prop.Value
+}
+
+function Test-PathInsideInstallRoot {
+    param([string]$CandidatePath, [string]$RootPath)
+    if ([string]::IsNullOrWhiteSpace($CandidatePath) -or [string]::IsNullOrWhiteSpace($RootPath)) { return $false }
+    if (-not [IO.Path]::IsPathRooted($CandidatePath) -or -not [IO.Path]::IsPathRooted($RootPath)) { return $false }
+    $rootFull = [IO.Path]::GetFullPath($RootPath).TrimEnd('\')
+    $candFull = [IO.Path]::GetFullPath($CandidatePath).TrimEnd('\')
+    $rootPrefix = $rootFull + '\'
+    if (-not $candFull.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $rel = $candFull.Substring($rootPrefix.Length)
+    $cursor = $rootFull
+    foreach ($part in ($rel -split '\\')) {
+        if ([string]::IsNullOrEmpty($part)) { continue }
+        $cursor = Join-Path $cursor $part
+        if (Test-Path -LiteralPath $cursor) {
+            $item = Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                return $false
+            }
+        }
+    }
+    return $true
+}
+
+function Test-InstallLockFileBusy {
+    param([string]$LockPath)
+    if (-not (Test-Path -LiteralPath $LockPath -PathType Leaf)) { return $false }
+    $fs = $null
+    try {
+        $fs = [IO.File]::Open($LockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
+        $fs.Lock(0, 1)
+        $fs.Unlock(0, 1)
+        return $false
+    } catch [IO.IOException] {
+        return $true
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
+function Assert-NoActiveSiteMigration {
+    param([string]$InstallRoot)
+    $stateDir = Join-Path $InstallRoot 'state'
+    if (Test-Path -LiteralPath $stateDir -PathType Container) {
+        foreach ($lockFile in @(Get-ChildItem -LiteralPath $stateDir -Filter 'migration-*.lock' -File -ErrorAction SilentlyContinue)) {
+            if (Test-InstallLockFileBusy -LockPath $lockFile.FullName) {
+                throw ("Обновление остановлено: обнаружен активный прогон переноса (блокировка {0}). Дождитесь завершения переноса и повторите установку." -f $lockFile.Name)
+            }
+        }
+    }
+    $runsDir = Join-Path $InstallRoot 'migration-runs'
+    if (Test-Path -LiteralPath $runsDir -PathType Container) {
+        foreach ($lockName in @('compile-global.lock', 'migration-designer.lock')) {
+            foreach ($lockFile in @(Get-ChildItem -LiteralPath $runsDir -Filter $lockName -Recurse -File -ErrorAction SilentlyContinue)) {
+                if (Test-InstallLockFileBusy -LockPath $lockFile.FullName) {
+                    throw ("Обновление остановлено: обнаружен активный процесс подготовки переноса ({0}). Дождитесь завершения и повторите установку." -f $lockFile.Name)
+                }
+            }
+        }
+    }
+    $siteMigrationFull = [IO.Path]::GetFullPath((Join-Path $InstallRoot 'site-migration'))
+    $siteMigrationRegex = [regex]::Escape($siteMigrationFull) + '(?:[\\/]|$)'
+    $entryRegex = '(?i)(?:^|[\\/\s"''''])site-migration[\\/](?:orchestrate\.py|cli\.ps1|menu\.ps1)(?:$|[\\/\s"''''])'
+    $procs = @()
+    try {
+        if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) {
+            $procs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
+        } elseif (Get-Command Get-WmiObject -ErrorAction SilentlyContinue) {
+            $procs = @(Get-WmiObject -Class Win32_Process -ErrorAction SilentlyContinue)
+        }
+    } catch { $procs = @() }
+    foreach ($proc in $procs) {
+        $procId = [int](Get-InstallJsonField $proc 'ProcessId' 0)
+        if ($procId -eq 0 -or $procId -eq $PID) { continue }
+        $cmdLine = [string](Get-InstallJsonField $proc 'CommandLine' '')
+        if ([string]::IsNullOrWhiteSpace($cmdLine)) { continue }
+        if ($cmdLine -imatch $siteMigrationRegex -or $cmdLine -match $entryRegex) {
+            throw ("Обновление остановлено: обнаружен запущенный процесс переноса (PID {0}). Дождитесь завершения переноса и повторите установку." -f $procId)
+        }
+    }
+}
+
+function Assert-NoIncompleteMigrationDateBans {
+    param([string]$InstallRoot)
+    $runsDir = Join-Path $InstallRoot 'migration-runs'
+    if (Test-Path -LiteralPath $runsDir -PathType Container) {
+        foreach ($runDir in @(Get-ChildItem -LiteralPath $runsDir -Directory -ErrorAction SilentlyContinue)) {
+            $banPath = Join-Path $runDir.FullName 'date-ban-state.json'
+            if (-not (Test-Path -LiteralPath $banPath -PathType Leaf)) { continue }
+            $banState = $null
+            try {
+                $raw = [IO.File]::ReadAllText($banPath, [Text.UTF8Encoding]::new($false)).TrimStart([char]0xFEFF)
+                $banState = $raw | ConvertFrom-Json
+            } catch {
+                throw ("Обновление остановлено: не удалось прочитать состояние дат запрета {0}. Проверьте завершение прогона {1} и восстановите даты запрета в ERP перед обновлением." -f $banPath, $runDir.Name)
+            }
+            $disabled = [bool](Get-InstallJsonField $banState 'disabled_by_gate' $false)
+            $restored = [bool](Get-InstallJsonField $banState 'restored' $false)
+            if ($disabled -and -not $restored) {
+                throw ("Обновление остановлено: незавершённый перенос в прогоне {0} оставил снятыми даты запрета изменения (date-ban-state.json: disabled_by_gate=true, restored=false). Сначала восстановите даты запрета в ERP и повторите установку." -f $runDir.Name)
+            }
+        }
+    }
+    $stateDir = Join-Path $InstallRoot 'state'
+    if (Test-Path -LiteralPath $stateDir -PathType Container) {
+        foreach ($lastFile in @(Get-ChildItem -LiteralPath $stateDir -Filter 'last-run-*.json' -File -ErrorAction SilentlyContinue)) {
+            $lastObj = $null
+            try {
+                $raw = [IO.File]::ReadAllText($lastFile.FullName, [Text.UTF8Encoding]::new($false)).TrimStart([char]0xFEFF)
+                $lastObj = $raw | ConvertFrom-Json
+            } catch { continue }
+            if ([bool](Get-InstallJsonField $lastObj 'date_ban_disabled' $false)) {
+                $runPath = [string](Get-InstallJsonField $lastObj 'run_dir' '')
+                $alreadyRestored = $false
+                if ($runPath -and (Test-Path -LiteralPath (Join-Path $runPath 'date-ban-state.json') -PathType Leaf)) {
+                    try {
+                        $runBanRaw = [IO.File]::ReadAllText((Join-Path $runPath 'date-ban-state.json'), [Text.UTF8Encoding]::new($false)).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                        $alreadyRestored = [bool](Get-InstallJsonField $runBanRaw 'restored' $false) -and -not [bool](Get-InstallJsonField $runBanRaw 'disabled_by_gate' $false)
+                    } catch { $alreadyRestored = $false }
+                }
+                if (-not $alreadyRestored) {
+                    throw ("Обновление остановлено: в состоянии {0} зафиксированы снятые даты запрета изменения (date_ban_disabled=true). Сначала восстановите даты запрета в ERP и повторите установку." -f $lastFile.Name)
+                }
+            }
+        }
+    }
+}
+
+function Test-LegacySiteMigrationOwnership {
+    param([string]$InstallRoot, [string]$SiteMigrationDir)
+    if (-not (Test-PathInsideInstallRoot -CandidatePath $SiteMigrationDir -RootPath $InstallRoot)) { return $false }
+    $hasGateMarker = (Test-Path -LiteralPath (Join-Path $InstallRoot 'run.ps1') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $InstallRoot 'config.psd1') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $InstallRoot 'updates\installed.txt') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $SiteMigrationDir 'engine-manifest.json') -PathType Leaf)
+    if (-not $hasGateMarker) { return $false }
+
+    $manifestPath = Join-Path $SiteMigrationDir 'engine-manifest.json'
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        try {
+            $manifest = [IO.File]::ReadAllText($manifestPath, [Text.UTF8Encoding]::new($false)).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $ver = Get-InstallJsonField $manifest 'schemaVersion' $null
+            $files = Get-InstallJsonField $manifest 'files' $null
+            if ($ver -eq 1 -and $null -ne $files -and (
+                ($null -ne (Get-InstallJsonField $files 'orchestrate.py' $null)) -or
+                ($null -ne (Get-InstallJsonField $files 'migration_1c.py' $null)) -or
+                ($null -ne (Get-InstallJsonField $files 'plan.json' $null))
+            )) {
+                return $true
+            }
+        } catch { }
+    }
+
+    $sigHits = 0
+    foreach ($sig in @('orchestrate.py', 'migration_1c.py', 'menu.ps1', 'cli.ps1', 'operation.ps1', 'plan.json', 'stages.json')) {
+        if (Test-Path -LiteralPath (Join-Path $SiteMigrationDir $sig) -PathType Leaf) { $sigHits++ }
+    }
+    return ($sigHits -ge 2)
+}
+
+function Remove-LegacySiteMigration {
+    param([string]$InstallRoot, $Operation = $null)
+    $rootFull = [IO.Path]::GetFullPath($InstallRoot)
+    Assert-NoActiveSiteMigration -InstallRoot $rootFull
+    Assert-NoIncompleteMigrationDateBans -InstallRoot $rootFull
+
+    $siteMigrationDir = Join-Path $rootFull 'site-migration'
+    if (-not (Test-Path -LiteralPath $siteMigrationDir)) { return }
+    if (-not (Test-Path -LiteralPath $siteMigrationDir -PathType Container)) {
+        Write-Warning ("Путь {0} не является каталогом; пропуск очистки старой поставки переноса." -f $siteMigrationDir)
+        return
+    }
+    if (-not (Test-PathInsideInstallRoot -CandidatePath $siteMigrationDir -RootPath $rootFull)) {
+        Write-Warning ("Каталог {0} находится вне корня установки {1} или содержит символьную ссылку; очистка пропущена." -f $siteMigrationDir, $rootFull)
+        return
+    }
+    if (-not (Test-LegacySiteMigrationOwnership -InstallRoot $rootFull -SiteMigrationDir $siteMigrationDir)) {
+        Write-Warning ("Каталог {0} не подтверждён как старая поставка site-migration; файлы оставлены без изменений." -f $siteMigrationDir)
+        return
+    }
+
+    if ($Operation) { Write-OperationEvent $Operation 'step' @{stage='cleanup';title='Очистка устаревших файлов site-migration'} }
+    $removed = 0
+    $manifest = Get-LegacySiteMigrationManifest
+    foreach ($rel in $manifest) {
+        $candidate = Join-Path $siteMigrationDir $rel
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        if (-not (Test-PathInsideInstallRoot -CandidatePath $candidate -RootPath $siteMigrationDir)) { continue }
+        Remove-Item -LiteralPath $candidate -Force
+        $removed++
+    }
+    foreach ($cacheRel in @('__pycache__', 'harness\__pycache__')) {
+        $cacheDir = Join-Path $siteMigrationDir $cacheRel
+        if (-not (Test-Path -LiteralPath $cacheDir -PathType Container)) { continue }
+        if (-not (Test-PathInsideInstallRoot -CandidatePath $cacheDir -RootPath $siteMigrationDir)) { continue }
+        foreach ($pyc in @(Get-ChildItem -LiteralPath $cacheDir -Filter '*.pyc' -File -ErrorAction SilentlyContinue)) {
+            if (Test-PathInsideInstallRoot -CandidatePath $pyc.FullName -RootPath $cacheDir) {
+                Remove-Item -LiteralPath $pyc.FullName -Force
+                $removed++
+            }
+        }
+    }
+    $dirs = @(Get-ChildItem -LiteralPath $siteMigrationDir -Recurse -Directory -ErrorAction SilentlyContinue | Sort-Object { $_.FullName.Length } -Descending)
+    foreach ($dir in $dirs) {
+        if (-not (Test-PathInsideInstallRoot -CandidatePath $dir.FullName -RootPath $siteMigrationDir)) { continue }
+        $left = @(Get-ChildItem -LiteralPath $dir.FullName -Force -ErrorAction SilentlyContinue)
+        if ($left.Count -eq 0) { Remove-Item -LiteralPath $dir.FullName -Force }
+    }
+    $rootLeft = @(Get-ChildItem -LiteralPath $siteMigrationDir -Force -ErrorAction SilentlyContinue)
+    if ($rootLeft.Count -eq 0) {
+        Remove-Item -LiteralPath $siteMigrationDir -Force
+    } else {
+        Write-Host ("В {0} сохранены пользовательские файлы ({1}), удалены только файлы старой поставки ({2})." -f $siteMigrationDir, $rootLeft.Count, $removed) -ForegroundColor DarkGray
+    }
+    if ($removed -gt 0) {
+        Write-Host ("Удалено устаревших файлов site-migration: {0}" -f $removed) -ForegroundColor DarkGray
+    }
+}
+
 Write-Host 'Установка гейта расширений 1С' -ForegroundColor Cyan
 Write-Host ''
 
@@ -169,6 +460,7 @@ if (-not $OperationContext -and [IO.File]::Exists($installConfig)) {
 }
 $installStatus = 'failed'
 try {
+Remove-LegacySiteMigration -InstallRoot $Target -Operation $installOperation
 if ($installOperation) { Write-OperationEvent $installOperation 'step' @{stage='runtime';title='Проверка и установка среды выполнения'} }
 New-Item -ItemType Directory -Path $Target -Force | Out-Null
 $runtimeSource = Join-Path $source 'runtime'
@@ -323,10 +615,12 @@ if ((Test-Path -LiteralPath $epfSource) -and -not $Unattended) {
 
 if ($installOperation) { Write-OperationEvent $installOperation 'step' @{stage='check';title='Проверка установленных скриптов'} }
 # 4. PATH пользователя и проверка скриптов.
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (@($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $Target.TrimEnd('\') }).Count -eq 0) {
-    [Environment]::SetEnvironmentVariable('Path', (($userPath + ';' + $Target).TrimStart(';')), 'User')
-    Write-Host ("Добавил {0} в PATH пользователя: в новом окне PowerShell работают ci, gate, deploy, report." -f $Target) -ForegroundColor Green
+if (-not $SkipUserPath) {
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (@($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $Target.TrimEnd('\') }).Count -eq 0) {
+        [Environment]::SetEnvironmentVariable('Path', (($userPath + ';' + $Target).TrimStart(';')), 'User')
+        Write-Host ("Добавил {0} в PATH пользователя: в новом окне PowerShell работают ci, gate, deploy, report." -f $Target) -ForegroundColor Green
+    }
 }
 & (Join-Path $Target 'check.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'Проверка установленных скриптов завершилась ошибкой. Проверьте вывод check.ps1.' }

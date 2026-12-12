@@ -125,29 +125,33 @@
         }
     }
     @{
-        Name = 'operator-support-settings-site-migration'
-        Text = 'При наличии site-migration\menu.ps1 в «Настройки» доступен переход в настройки баз переноса с -SettingsOnly.'
+        Name = 'operator-support-ignores-legacy-site-migration'
+        Text = 'Даже при остатках site-migration\menu.ps1 меню гейта и «Настройки» не показывают и не вызывают перенос.'
         Run = {
             param($Name)
             $sb = New-Sandbox $Name
-            [IO.File]::WriteAllLines((Join-Path $sb 'config.site.psd1'), [string[]]@('@{', "    MigrationOpeningDate = '2025-01-01'", '}'), $utf8Bom)
+            [IO.File]::WriteAllLines((Join-Path $sb 'config.site.psd1'), [string[]]@('@{', "    ActionsTimeoutSec = 5400", '}'), $utf8Bom)
             $migDir = Join-Path $sb 'site-migration'
             [void][IO.Directory]::CreateDirectory($migDir)
             $marker = Join-Path $sb 'migration-settings-called.txt'
             [IO.File]::WriteAllLines((Join-Path $migDir 'menu.ps1'), [string[]]@(
                 'param([string]$GateRoot, [System.Collections.IDictionary]$GateSettings, [switch]$SettingsOnly)',
-                ('[IO.File]::WriteAllText("{0}", ("settingsOnly={{0}}|date={{1}}|root={{2}}" -f [bool]$SettingsOnly, $GateSettings["MigrationOpeningDate"], $GateRoot))' -f ($marker -replace '\\', '\\'))
+                ('[IO.File]::WriteAllText("{0}", "called")' -f ($marker -replace '\\', '\\'))
             ), $utf8Bom)
             $r = Invoke-Script -Sandbox $sb -Script 'settings.ps1' -Answers @(
-                @{ Kind = 'one'; Header = '^Настройки: '; Item = '^Перенос УТ и бухгалтерии' },
                 @{ Kind = 'one'; Header = '^Настройки: '; Item = '^Готово$' }
             )
-            Check ($r.ExitCode -eq 0) ("код выхода {0}, ждали 0" -f $r.ExitCode)
-            Check (Test-Path -LiteralPath $marker) 'из «Настройки» не вызвался site-migration\menu.ps1'
-            if (Test-Path -LiteralPath $marker) {
-                $body = [IO.File]::ReadAllText($marker)
-                Check ($body -match 'settingsOnly=True' -and $body -match 'date=2025-01-01') ("неверные параметры вызова site-migration\\menu.ps1: {0}" -f $body)
-            }
+            Check ($r.ExitCode -eq 0) ("settings.ps1 завершился с кодом {0}, ждали 0" -f $r.ExitCode)
+            Check (-not (Test-Path -LiteralPath $marker)) 'из «Настройки» вызвался остаточный site-migration\menu.ps1'
+            $settingsOut = $r.Output -join "`n"
+            Check ($settingsOut -notmatch 'Перенос УТ и бухгалтерии') 'в меню «Настройки» остался пункт переноса'
+            $rm = Invoke-Script -Sandbox $sb -Answers @(
+                @{ Kind = 'one'; Header = '^Гейт расширений:'; Item = '^Выход$' }
+            )
+            Check ($rm.ExitCode -eq 0) ("run.ps1 завершился с кодом {0}, ждали 0" -f $rm.ExitCode)
+            Check (-not (Test-Path -LiteralPath $marker)) 'из главного меню вызвался остаточный site-migration\menu.ps1'
+            $menuOut = $rm.Output -join "`n"
+            Check ($menuOut -notmatch 'Перенос УТ и бухгалтерии') 'в главном меню остался пункт переноса'
         }
     }
     @{

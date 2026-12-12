@@ -707,6 +707,7 @@ func buildGate() []entry {
 		"test/telemetry-entry.tests.ps1", "test/telemetry-legacy.tests.ps1", "test/telemetry-other.tests.ps1",
 		"test/telemetry-sender.tests.ps1", "test/telemetry-ui.tests.ps1",
 		"test/allowed-test-bases.tests.ps1", "test/action-no-transaction.tests.ps1", "test/extension-dump-clean.tests.ps1",
+		"test/install-migration-cleanup.tests.ps1",
 		"erp-update.ps1", "test/erp-update.tests.ps1")
 	stamped := map[string]bool{"run.ps1": true, "deploy.ps1": true, "nightly.ps1": true, "report.ps1": true, "settings.ps1": true, "stats.ps1": true, "unittests-cli.ps1": true, "update.ps1": true, "publish.ps1": true, "operation-report.ps1": true, "github.ps1": true, "timeline.ps1": true, "selfcheck-compare.ps1": true, "test/tests.ps1": true, "test/fakecom.ps1": true}
 	var files []entry
@@ -754,38 +755,6 @@ func buildGate() []entry {
 				fail("config/site.psd1: %v", err)
 			}
 			files = append(files, entry{"ci/config.site.psd1", windowsBytes(assembled, true)})
-		}
-		// В поставку попадают только исходники команды переноса из репозитория площадки.
-		migrationRoot := filepath.Join(p, "migration")
-		if _, err := os.Stat(migrationRoot); err == nil {
-			err = filepath.WalkDir(migrationRoot, func(path string, file os.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				if file.IsDir() {
-					if file.Name() == "__pycache__" {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				ext := filepath.Ext(file.Name())
-				switch ext {
-				case ".ps1", ".py", ".json", ".md", ".xml", ".bsl":
-					if file.Type().IsRegular() {
-						relative, err := filepath.Rel(migrationRoot, path)
-						if err != nil {
-							return err
-						}
-						files = append(files, entry{"ci/site-migration/" + filepath.ToSlash(relative), windowsBytes(readText(path), ext == ".ps1" || ext == ".bsl")})
-					}
-				}
-				return nil
-			})
-			if err != nil {
-				fail("migration: %v", err)
-			}
-		} else if !os.IsNotExist(err) {
-			fail("migration: %v", err)
 		}
 		// Тестовые расширения YAxUnit площадки: tests/yaxunit/<имя> (выгрузка в файлы) -> ci/tests/<имя>. Гейт грузит
 		// их только в тестовую базу (UnitTestExtensions), в рабочую они не уходят.
