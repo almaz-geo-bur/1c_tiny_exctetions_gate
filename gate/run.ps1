@@ -2925,6 +2925,10 @@ if (Test-Path -LiteralPath $siteConfigPath) {
     # ** Хлебников С.Ю. 20261202 конец
 }
 Assert-GateControlHost $cfg $Root
+if ((Test-Path -LiteralPath (Join-Path $Root 'stand-only.psd1') -PathType Leaf) -and
+    ($ReleaseJobsLock -or ($OnSessions -and $OnSessions -ne 'Exit'))) {
+    throw 'Недопустимые параметры запуска стенда. Запрет регламентных заданий сохраняется, при активных сеансах проверка останавливается.'
+}
 
 . (Join-Path $Root 'ui.ps1')
 Initialize-Ui -Channel $UiChannel

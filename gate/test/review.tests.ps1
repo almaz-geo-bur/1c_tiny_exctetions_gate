@@ -11,6 +11,14 @@
                 $r = Invoke-Script -Sandbox $sb -Script $file -Com (New-ComState)
                 Check ($r.ExitCode -ne 0 -and @($r.Calls).Count -eq 0 -and ($r.Output -join ' ') -match 'локального стенда') ('не защищён ' + $file)
             }
+            $local = New-Sandbox ($Name + '-switches') -Config @{
+                Server='localhost'; Base='sample_test'; ProdBase=''; File=''; ReleaseJobsLock=$false; ClusterAgent=''
+            }
+            Copy-Item -LiteralPath (Join-Path $sb 'stand-only.psd1') -Destination $local
+            foreach ($option in '-OnSessions Terminate','-ReleaseJobsLock') {
+                $r = Invoke-Script -Sandbox $local -Script 'run.ps1' -Arguments $option -Com (New-ComState)
+                Check ($r.ExitCode -ne 0 -and @($r.Calls).Count -eq 0 -and ($r.Output -join ' ') -match 'параметры запуска стенда') ('принят параметр ' + $option)
+            }
         }
     }
     @{
