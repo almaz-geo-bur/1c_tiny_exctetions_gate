@@ -2925,7 +2925,8 @@ if (Test-Path -LiteralPath $siteConfigPath) {
     # ** Хлебников С.Ю. 20261202 конец
 }
 Assert-GateControlHost $cfg $Root
-if ((Test-Path -LiteralPath (Join-Path $Root 'stand-only.psd1') -PathType Leaf) -and
+$standOnly = Test-Path -LiteralPath (Join-Path $Root 'stand-only.psd1') -PathType Leaf
+if ($standOnly -and
     ($ReleaseJobsLock -or ($OnSessions -and $OnSessions -ne 'Exit'))) {
     throw 'Недопустимые параметры запуска стенда. Запрет регламентных заданий сохраняется, при активных сеансах проверка останавливается.'
 }
@@ -5726,7 +5727,7 @@ if ($showMainMenu) {
         $menu.Add((New-MenuItem 'stats' 'Статистика длительностей' 'план и факт'))
         $menu.Add((New-MenuItem 'settings' 'Настройки гейта'))
         if ([string](Get-Setting $cfg 'UpdateRepo' '')) { $menu.Add((New-MenuItem 'update' 'Обновить гейт из GitHub' ('стоит {0}' -f $script:GateVersion))) }
-        if (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1')) {
+        if (-not $standOnly -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))) {
             $menu.Add((New-MenuItem 'deploy' 'Обновить рабочую базу' 'за один заход, без подготовки'))
             $deployDir = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
             $deployHint = Get-DeployResumeMenuHint $deployDir ([string](Get-Setting $cfg 'ProdBase' ''))
@@ -5807,6 +5808,7 @@ if ($showMainMenu) {
         }
         $menu.Add((New-MenuItem 'exit' 'Выход'))
         $notes = @()
+        if ($standOnly) { $notes += 'ЛОКАЛЬНЫЙ СТЕНД · Только проверка. Выкладка и отправка отчётов отключены.' }
         # Итог ночного прогона (nightly.ps1) - первой строкой: его смотрят утром.
         $nightlyLast = Join-Path $Root 'nightly\last.json'
         if (Test-Path -LiteralPath $nightlyLast) {
@@ -5830,7 +5832,10 @@ if ($showMainMenu) {
         }
         # ** Хлебников С.Ю. 20261120 Рабочая закрыта гейтом - строкой над меню, пока не откроют.
         if ($closeNote) { $notes += $closeNote }
-        if ($usable.Count -eq 0) { $notes += 'в inbox нет обновлений расширений и обработок: прогон с обновлением недоступен' }
+        if ($usable.Count -eq 0) {
+            if ($standOnly) { $notes += 'Для проверки нового комплекта положи файлы в папку inbox.' }
+            else { $notes += 'в inbox нет обновлений расширений и обработок: прогон с обновлением недоступен' }
+        }
         # На экран - в порядке слотов: группа за группой, заголовок группы - у её первого показанного пункта.
         $menuShown = New-Object System.Collections.Generic.List[object]
         $menuSections = New-Object System.Collections.Generic.List[string]
@@ -6317,7 +6322,11 @@ $referenceSnapshotDir = Join-Path $RunDir 'before-selfcheck'
 
 Write-UiSection ("Прогон {0}, база {1}" -f $runId, $baseKey)
 # ** Хлебников С.Ю. 20261120 База - в шапку ci.exe (событие context): видно и в узком окне.
-if ($UiChannel) { Send-UiEvent @{ kind = 'context'; text = ('база ' + $baseKey) } }
+if ($UiChannel) {
+    $baseCaption = 'база ' + $baseKey
+    if ($standOnly) { $baseCaption = 'СТЕНД · ' + $baseKey }
+    Send-UiEvent @{ kind = 'context'; text = $baseCaption }
+}
 Write-UiStyled -Text ("Папка прогона: {0}" -f $RunDir) -Color 'DarkGray'
 Write-RunLog ("Прогон {0}, база {1}, комплект: {2}" -f $runId, $baseKey, $Kit)
 

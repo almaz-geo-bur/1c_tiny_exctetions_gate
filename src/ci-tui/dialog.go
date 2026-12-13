@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // readClipboard - текст из буфера обмена Windows (в тестах подменяется).
@@ -47,6 +48,7 @@ type dialog struct {
 	boxH     int
 	// armed - опасный пункт, по которому уже щёлкнули один раз (второй щелчок - выбор); -1 - нет.
 	armed int
+	menu  menuState
 }
 
 // hitArea - место пункта или кнопки: строки [y0, y1), столбцы [x0, x1); x1 = 0 - вся ширина.
@@ -226,6 +228,9 @@ func (d *dialog) sessionList() bool {
 }
 
 func (d *dialog) resize(width, height int) {
+	if d.menu.info != nil {
+		d.menu.info.resize(width, height)
+	}
 	d.width = width
 	if !d.docked() {
 		height-- // Последняя строка экрана отведена версии гейта.
@@ -236,7 +241,7 @@ func (d *dialog) resize(width, height int) {
 	d.height = height
 	if d.ev.Kind == "view" {
 		d.view.Width = max(20, width-8)
-		d.view.Height = max(5, height-8)
+		d.view.Height = max(1, height-8)
 		d.view.SetContent(colorizeWrapped(d.ev.Lines, d.view.Width))
 	}
 	if d.sessionList() {
@@ -272,6 +277,17 @@ func (d *dialog) finish(a answer) {
 }
 
 func (d *dialog) Update(msg tea.Msg) tea.Cmd {
+	if info := d.menu.info; info != nil {
+		if key, ok := msg.(tea.KeyMsg); ok && key.Type == tea.KeyF1 {
+			d.menu.info = nil
+			return nil
+		}
+		cmd := info.Update(msg)
+		if info.finished {
+			d.menu.info = nil
+		}
+		return cmd
+	}
 	if mouse, isMouse := msg.(tea.MouseMsg); isMouse {
 		return d.mouse(mouse)
 	}
@@ -287,6 +303,9 @@ func (d *dialog) Update(msg tea.Msg) tea.Cmd {
 			d.view, cmd = d.view.Update(msg)
 			return cmd
 		}
+		return nil
+	}
+	if d.mainMenu() && d.menuKey(key) {
 		return nil
 	}
 	s := key.String()
@@ -612,6 +631,9 @@ func (d *dialog) selected() []int {
 }
 
 func (d *dialog) View() string {
+	if d.mainMenu() {
+		return d.menuView()
+	}
 	inner := d.innerWidth()
 	var b strings.Builder
 	header := d.ev.Header
@@ -743,7 +765,7 @@ func (d *dialog) View() string {
 		if d.local == "test-log" {
 			b.WriteString("\n" + wrapBlock("↑↓ PgUp PgDn листать · Home/End начало/конец · F2 копировать · F3/Esc назад", d.view.Width, styleHelp))
 		} else {
-			b.WriteString("\n" + styleHelp.Render(fmt.Sprintf("↑↓ PgUp PgDn прокрутка · %d%% · q закрыть", int(d.view.ScrollPercent()*100))))
+			b.WriteString("\n" + styleHelp.Render(ansi.Truncate(fmt.Sprintf("↑↓ листать · Esc закрыть · %d%%", int(d.view.ScrollPercent()*100)), d.view.Width, "")))
 		}
 	}
 	if d.copyNotice != "" {
