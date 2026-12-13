@@ -8817,6 +8817,8 @@ if ($env:CI_FAKE_HTTP) {
             $firstMenu = @($events | Where-Object { $_.kind -eq 'one' } | Select-Object -First 1)
             Check ($firstMenu.Count -eq 1 -and $firstMenu[0].style -eq 'main-menu') 'ci.exe должен отличать главное меню от выполняющегося прогона'
             Check (@($events | Where-Object { $_.kind -eq 'plan' -and -not $_.PSObject.Properties['ops'] }).Count -eq 0) 'обновление гейта запустило отсчёт игрового комбо для прогона'
+            $fileProgress = @($events | Where-Object { $_.kind -eq 'progress' -and $_.title -eq 'Сохранение файлов установленной версии' })
+            Check ($fileProgress.Count -gt 0 -and $fileProgress[0].total -gt 0) 'нет отдельного счётчика резервирования файлов'
             $installSteps = @($events | Where-Object { $_.kind -eq 'progress' -and $_.title -eq 'Обновление гейта' })
             Check ((@($installSteps | ForEach-Object { $_.done }) -join ',') -eq '0,1,2,3') 'на экране должны смениться четыре этапа установки'
             Check (@($installSteps | Where-Object { $_.total -ne 4 -or -not $_.detail }).Count -eq 0) 'у каждого этапа есть название и общее количество'

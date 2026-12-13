@@ -337,7 +337,7 @@ function New-UpdateFileBackup {
         if ($i % 50 -eq 0) {
             Test-UiStop
             if ($UiChannel) {
-                Send-UiEvent @{ kind='progress'; title='Обновление гейта'; detail='Сохраняю файлы установленной версии'
+                Send-UiEvent @{ kind='progress'; title='Сохранение файлов установленной версии'; detail=("{0} из {1} файлов" -f $i,$paths.Count)
                     done=$i; total=$paths.Count; elapsed=[int]$watch.Elapsed.TotalSeconds }
             }
         }
