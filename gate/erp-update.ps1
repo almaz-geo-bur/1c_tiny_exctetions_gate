@@ -713,7 +713,8 @@ function Get-ErpBackupStatus {
         $file = $latest[0]
         $ageHours = [Math]::Round(((Get-Date) - $file.LastWriteTime).TotalHours, 2)
         $sizeGB = [Math]::Round($file.Length / 1GB, 2)
-        $status = if ($ageHours -le $MaxAgeHours) { 'fresh' } else { 'stale' }
+        $status = if ($file.Length -le 0 -or $file.LastWriteTime -gt (Get-Date)) { 'invalid' }
+                  elseif (((Get-Date) - $file.LastWriteTime).TotalHours -le $MaxAgeHours) { 'fresh' } else { 'stale' }
         return [pscustomobject]@{
             Status        = $status
             File          = $file.FullName
@@ -779,6 +780,98 @@ function Invoke-ErpSqlBackup {
     return $bakPath
 }
 
+function Get-ErpOrderedExtensions {
+    param($Kit)
+    $byName = @{}
+    foreach ($item in $Kit.ExtItems) {
+        if (-not $item.Name -or $item.Name -notin $deployExtensions -or $item.Name -in $unitOnly -or
+            $item.Name -in $excludedExtensions -or $item.Kind -notin @('cfe','xml')) {
+            throw ("В комплекте ERP запрещено расширение {0}. Проверьте состав ext и список разрешённых расширений." -f $item.Name)
+        }
+        if ($byName.ContainsKey($item.Name)) { throw ("Два файла расширения {0} в комплекте ERP." -f $item.Name) }
+        $byName[$item.Name] = $item
+    }
+    foreach ($name in $deployExtensions) {
+        if ($byName.ContainsKey($name)) { $byName[$name]; $byName.Remove($name) }
+    }
+}
+
+function Get-ErpKitProof {
+    param($Kit, [string]$UpdateFile)
+    $ordered = @(Get-ErpOrderedExtensions $Kit)
+    $title = 'Сверка файлов обновления ERP'
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    Write-UiProgress -Title $title -Elapsed 0 -Expected 0 -Done -1 -Total 0
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $parts = New-Object System.Collections.Generic.List[string]
+        $parts.Add((Get-FileHash -LiteralPath $UpdateFile -Algorithm SHA256 -ErrorAction Stop).Hash)
+        foreach ($item in $ordered) {
+            $parts.Add(('{0}/{1}' -f $item.Kind,$item.Name))
+            $files = if ($item.Kind -eq 'xml') {
+                Get-ChildItem -LiteralPath $item.Path -File -Recurse -Force -ErrorAction Stop | Sort-Object FullName
+            } else { Get-Item -LiteralPath $item.Path -ErrorAction Stop }
+            if (-not $files) { throw ("Пустое расширение {0}" -f $item.Name) }
+            foreach ($file in $files) {
+                $rel = $file.FullName.Substring($item.Path.Length)
+                $parts.Add(('{0}={1}' -f $rel,(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash))
+            }
+            Write-UiProgress -Title $title -Elapsed $watch.Elapsed.TotalSeconds -Expected 0 -Done $parts.Count -Total 0
+        }
+        $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($parts -join [Environment]::NewLine)))).Replace('-','')
+        return [pscustomobject]@{ FileHash=$parts[0]; KitHash=$hash }
+    }
+    finally { $sha.Dispose(); Complete-UiProgress }
+}
+
+function Get-ErpGateProof {
+    param([string]$VerificationId)
+    if (-not $VerificationId -or $VerificationId -notmatch '^[a-f0-9]{32}$') { throw 'Нет подтверждения полного прогона после обновления ERP.' }
+    foreach ($dir in @(Get-ChildItem -LiteralPath $runsRoot -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name -Descending)) {
+        $file = Join-Path $dir.FullName 'verdict.json'
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        $v = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+        if ((Get-JsonValue $v 'baseKey' '') -ine $script:TempBase) { continue }
+        if ((Get-JsonValue $v 'verificationId' '') -cne $VerificationId -or
+            (Get-JsonValue $v 'server' '') -ine $script:Server -or $v.verdict -ne 'GREEN' -or
+            $v.processingOnly -or -not $v.fullUnitTests -or -not $v.fullCheckConfig -or -not $v.erpChecksComplete) { break }
+        return (Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash
+    }
+    throw 'Последний прогон этой базы не подтверждает полную проверку обновления ERP.'
+}
+
+function Assert-ErpUpdateMarker {
+    param($Marker, $Kit, $Proof, [string]$FromVersion)
+    $verified = [datetime]::MinValue
+    $validHours = [double](Get-Setting $cfg 'ErpUpdateProofMaxAgeHours' 24)
+    if (-not [datetime]::TryParse([string](Get-JsonValue $Marker 'verifiedAt' ''),[ref]$verified) -or
+        $verified -gt (Get-Date) -or $verified -lt (Get-Date).AddHours(-$validHours) -or
+        (Get-JsonValue $Marker 'kitSha256' '') -ne $Proof.KitHash -or
+        (Get-JsonValue $Marker 'updateFileSha256' '') -ne $Proof.FileHash -or
+        (Get-JsonValue $Marker 'server' '') -ine $script:Server -or $Marker.tempBase -ine $script:TempBase -or
+        $Marker.targetVersion -ne $Kit.TargetVersion -or $Marker.kitName -ine $Kit.Name -or
+        -not $FromVersion -or $Marker.fromVersion -ne $FromVersion) {
+        throw 'Подтверждение устарело или отличается сервер, база, версия либо состав комплекта ERP. Повторите проверку на тестовой.'
+    }
+    if ((Get-ErpGateProof $Marker.verificationId) -ne $Marker.verdictSha256) { throw 'Изменился результат подтверждающего прогона ERP.' }
+}
+
+function Assert-ErpBackupReceipt {
+    param($Backup, [string]$Database)
+    # Сведения формирует служба резервирования. У оператора гейта нет необходимости в доступе к SQL.
+    $path = $Backup.File + '.verified.json'
+    if ($Backup.Status -ne 'fresh' -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw 'Для автоматического обновления требуется свежая проверенная резервная копия и файл .bak.verified.json.'
+    }
+    $receipt = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+    $file = Get-Item -LiteralPath $Backup.File
+    if ($receipt.database -ine $Database -or $receipt.verified -isnot [bool] -or -not $receipt.verified -or
+        $receipt.file -ine $file.Name -or [long]$receipt.bytes -ne $file.Length -or
+        [long]$receipt.lastWriteUtcTicks -ne $file.LastWriteTimeUtc.Ticks) {
+        throw 'Подтверждение проверки резервной копии не соответствует базе или файлу.'
+    }
+}
+
 function Save-ErpTempUpdateMarker {
     param(
         [string]$MarkerDir,
@@ -787,6 +880,7 @@ function Save-ErpTempUpdateMarker {
         [string]$BaseName,
         [string]$KitName,
         [string]$UpdateFile,
+        $Proof, [string]$VerificationId, [string]$VerdictHash,
         [string[]]$RemovedPatches = @(),
         [string[]]$LoadedExtensions = @(),
         [string]$RunDirPath = ''
@@ -794,24 +888,24 @@ function Save-ErpTempUpdateMarker {
     if (-not (Test-Path -LiteralPath $MarkerDir)) { New-Item -ItemType Directory -Path $MarkerDir -Force | Out-Null }
     $safeVer = ($TargetVersion -replace '[^A-Za-z0-9_.-]', '_')
     $markerPath = Join-Path $MarkerDir ("temp-{0}.json" -f $safeVer)
-    $fileHash = ''
-    if ($UpdateFile -and (Test-Path -LiteralPath $UpdateFile -PathType Leaf)) {
-        try { $fileHash = (Get-FileHash -LiteralPath $UpdateFile -Algorithm SHA256).Hash } catch { $fileHash = '' }
-    }
     $record = [ordered]@{
         targetVersion    = $TargetVersion
         fromVersion      = $FromVersion
         tempBase         = $BaseName
         kitName          = $KitName
         updateFile       = [System.IO.Path]::GetFileName($UpdateFile)
-        updateFileSha256 = $fileHash
+        server           = $script:Server
+        verificationId   = $VerificationId
+        verdictSha256    = $VerdictHash
+        updateFileSha256 = $Proof.FileHash
+        kitSha256        = $Proof.KitHash
         removedPatches   = @($RemovedPatches)
         loadedExtensions = @($LoadedExtensions)
         verifiedAt       = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
         user             = $env:USERNAME
         runDir           = $RunDirPath
     }
-    [System.IO.File]::WriteAllText($markerPath, (ConvertTo-Json -InputObject $record -Depth 6), $Utf8Bom)
+    Save-DeployJournalFile $markerPath $record
     return $markerPath
 }
 
@@ -845,20 +939,17 @@ function Get-ErpReadyProdVersions {
 }
 
 function Build-ErpUpdateHelperEpf {
-    param([string]$BaseName)
-    $srcXml = Resolve-RootPath 'tools\src\ДействияПослеОбновления.xml'
-    $fallbackEpf = Resolve-RootPath 'tools\ДействияПослеОбновления.epf'
+    param([string]$BaseName, [switch]$Canary)
+    $tool = if ($Canary) { 'Канарейка' } else { 'ДействияПослеОбновления' }
+    $cacheName = if ($Canary) { 'erp-canary' } else { 'erp-update-helper' }
+    $srcXml = Resolve-RootPath ("tools\src\{0}.xml" -f $tool)
+    $fallbackEpf = Resolve-RootPath ("tools\{0}.epf" -f $tool)
     if (-not (Test-Path -LiteralPath $srcXml -PathType Leaf)) {
         if (Test-Path -LiteralPath $fallbackEpf -PathType Leaf) { return $fallbackEpf }
-        # В песочнице тестов без tools\src используем заглушку рядом с Канарейкой.
-        $stubDir = Join-Path $script:RunDir 'erp-helper'
-        New-Item -ItemType Directory -Path $stubDir -Force | Out-Null
-        $stubEpf = Join-Path $stubDir 'ДействияПослеОбновления.epf'
-        [System.IO.File]::WriteAllText($stubEpf, 'fake-erp-helper', (New-Object System.Text.UTF8Encoding($false)))
-        return $stubEpf
+        throw ("Нет обработки {0} и исходников для её сборки." -f $tool)
     }
 
-    $srcFolder = Join-Path (Split-Path -Parent $srcXml) 'ДействияПослеОбновления'
+    $srcFolder = Join-Path (Split-Path -Parent $srcXml) $tool
     $hashParts = New-Object System.Collections.Generic.List[string]
     $hashParts.Add((Get-FileHash -LiteralPath $srcXml -Algorithm SHA256).Hash)
     if (Test-Path -LiteralPath $srcFolder -PathType Container) {
@@ -873,14 +964,14 @@ function Build-ErpUpdateHelperEpf {
     finally { $sha.Dispose() }
 
     if (-not (Test-Path -LiteralPath $epfCacheDir)) { New-Item -ItemType Directory -Path $epfCacheDir -Force | Out-Null }
-    $cachedEpf = Join-Path $epfCacheDir 'erp-update-helper.epf'
+    $cachedEpf = Join-Path $epfCacheDir ($cacheName + '.epf')
     $cachedHashFile = $cachedEpf + '.sha256'
     if ((Test-Path -LiteralPath $cachedEpf -PathType Leaf) -and (Test-Path -LiteralPath $cachedHashFile -PathType Leaf)) {
         $existingHash = ([System.IO.File]::ReadAllText($cachedHashFile)).Trim()
         if ($existingHash -ceq $srcHash) { return $cachedEpf }
     }
 
-    $tmpEpf = Join-Path $script:RunDir 'erp-update-helper.new.epf'
+    $tmpEpf = Join-Path $script:RunDir ($cacheName + '.new.epf')
     if (Test-Path -LiteralPath $tmpEpf) { Remove-Item -LiteralPath $tmpEpf -Force }
 
     $emptyIb = Resolve-RootPath 'tools\empty-ib'
@@ -993,7 +1084,16 @@ function Invoke-ErpUpdateHelper {
     $values = Read-KeyValueFile $outFile
     $status = if ($values.ContainsKey('status')) { [string]$values['status'] } else { '' }
     $errText = if ($values.ContainsKey('error')) { [string]$values['error'] } else { '' }
-    $ok = ($status -ceq 'ok')
+    $ok = ($status -ceq 'ok' -and $client.ExitCode -eq 0)
+    if ($ok -and $Action -eq 'deferred' -and ($values['deferred_complete'] -ne '1' -or
+        $values['version_match'] -ne '1' -or $values['deferred_pending'] -ne '0' -or $values['deferred_errors'] -ne '0')) {
+        $ok = $false
+        $errText = 'Нет подтверждения БСП о завершении отложенного обновления для нужной версии.'
+    }
+    if ($values.ContainsKey('tree_error') -or $client.ExitCode -ne 0) {
+        $ok = $false
+        $errText = ("Нет подтверждения результата шага {0}. Код клиента {1}. {2}" -f $Action, $client.ExitCode, $values['tree_error'])
+    }
     if (-not $ok -and -not $errText) {
         $errText = ("шаг {0} завершился со статусом «{1}»" -f $Action, $status)
         if ($values.ContainsKey('deferred_errors') -and [int]$values['deferred_errors'] -gt 0) {
@@ -1029,6 +1129,7 @@ function Invoke-ErpExclusiveHandlers {
         Write-UiOperationResult -Title $title -Status 'FAIL' -Seconds $client.Seconds -Problem ("превышен лимит {0} с" -f $TimeoutSec)
         throw ("Обработчики обновления ИБ на {0} не завершились за {1} с." -f $BaseName, $TimeoutSec)
     }
+    if ($client.ExitCode -ne 0) { throw ("Клиент обновления завершился с кодом {0}." -f $client.ExitCode) }
     Write-UiOperationResult -Title $title -Status 'OK' -Seconds $client.Seconds
 
     # При реальном запуске 1cv8c.exe может перезапуститься 1 раз после обновления ПараметрыРаботыПрограммы.
@@ -1046,9 +1147,9 @@ function Invoke-ErpExclusiveHandlers {
         if (-not $lastStatus.Ok) {
             throw ("Не удалось проверить состояние обработчиков обновления на {0}: {1}" -f $BaseName, $lastStatus.Error)
         }
-        $vMatch = if ($lastStatus.Values.ContainsKey('version_match')) { [string]$lastStatus.Values['version_match'] } else { '1' }
+        $vMatch = if ($lastStatus.Values.ContainsKey('version_match')) { [string]$lastStatus.Values['version_match'] } else { '0' }
         $treeVer = if ($lastStatus.Values.ContainsKey('tree_version')) { [string]$lastStatus.Values['tree_version'] } else { '' }
-        if ($vMatch -eq '1' -or -not $TargetVersion -or -not $treeVer) {
+        if ($vMatch -eq '1' -or -not $TargetVersion) {
             Write-Line ("  Обработчики обновления ИБ подтверждены (версия дерева: {0})" -f $(if ($treeVer) { $treeVer } else { 'не используется' })) 'Green'
             return $lastStatus
         }
@@ -1058,6 +1159,41 @@ function Invoke-ErpExclusiveHandlers {
         Write-Line ("  Версия дерева обработчиков пока {0} (ждём {1}), пауза 15 с..." -f $treeVer, $TargetVersion) 'Yellow'
         Start-Sleep -Seconds 15
     }
+}
+
+function Confirm-ErpUpdateLock {
+    # Первый шаг может занять всё исходное окно. Продлеваем только свою действующую блокировку.
+    param([string]$BaseName, [int]$StepSeconds)
+    $prod = $BaseName -ieq $script:ProdBase
+    if ($prod) {
+        $state = $script:ProdLockState
+        $link = $prodLink
+        $current = Get-BaseInfo $link $BaseName $script:ProdUser $script:ProdPassword
+        $identity = $prodTarget.Identity
+    }
+    else {
+        $state = $tempLockState
+        $link = $tempLink
+        $current = Get-BaseInfo $link $BaseName $script:TempUser $script:TempPassword
+        $identity = $tempTarget.Identity
+    }
+    try {
+        $live = $current.InfoBase
+        $now = Get-Date
+        if ($current.Identity -cne $identity -or -not (Test-GateSessionLock $state $live) -or
+            -not $live.ScheduledJobsDenied -or $live.DeniedFrom -gt $now -or $live.DeniedTo -le $now) {
+            throw 'Изменилась база или действующие блокировки. Обновление ERP остановлено.'
+        }
+        $until = $now.AddSeconds($StepSeconds + 300)
+        if ($live.DeniedTo -ge $until) { return }
+        $msg = "Идёт обновление ERP. Вход закрыт до {0}." -f $until.ToString('HH:mm')
+        try {
+            Set-GateSessionLock $state $current $live.DeniedFrom $until $script:UnlockCode $msg { param($t) Read-BaseInfoAgain $t $BaseName }
+        }
+        finally { if ($prod) { Save-ProdLockFile } }
+        Write-Line ("Срок блокировки продлён до {0} перед длительным шагом." -f $until.ToString('HH:mm'))
+    }
+    finally { Close-DeployWorkerConnection $link $BaseName }
 }
 
 function Remove-ErpPatchExtensions {
@@ -1070,17 +1206,17 @@ function Remove-ErpPatchExtensions {
     }
     $states = Get-ExtensionStates -BaseName $BaseName -User $user -Password $password
     if (-not $states.Ok) {
-        Write-Line ("  [WARN] Не удалось прочитать список расширений {0} для поиска патчей EF_*: {1}" -f $BaseName, $states.Error) 'Yellow'
-        return , @()
+        throw ("Не удалось прочитать список расширений {0} для поиска патчей EF_*: {1}" -f $BaseName, $states.Error)
     }
     $efNames = @($states.Items.Keys | Where-Object { $_ -imatch '^EF_' } | Sort-Object)
     if ($efNames.Count -eq 0) {
         Write-Line ("  Патчей EF_* в {0} нет." -f $BaseName) 'DarkGray'
-        return , @()
+        return
     }
     $removed = New-Object System.Collections.Generic.List[string]
     foreach ($ef in $efNames) {
         # ЖЁСТКОЕ ПРАВИЛО: удаляем расширения СТРОГО по имени, никогда -AllExtensions.
+        Confirm-ErpUpdateLock $BaseName $timeoutLoadSec
         $res = Invoke-Designer -BaseName $BaseName -Command @('/DeleteCfg', '-Extension', ('"{0}"' -f $ef)) `
             -LogName ("delete_patch_{0}.log" -f ($ef -replace '[^A-Za-z0-9_.-]', '_')) -TimeoutSec $timeoutLoadSec `
             -Title ("Удалить патч {0} из {1}" -f $ef, $BaseName)
@@ -1089,34 +1225,16 @@ function Remove-ErpPatchExtensions {
         }
         $removed.Add($ef)
     }
-    return , $removed.ToArray()
+    return $removed.ToArray()
 }
 
 function Install-ErpKitExtensions {
     param([string]$BaseName, $Kit)
-    $items = @($Kit.ExtItems)
-    if ($items.Count -eq 0) {
-        Write-Line '  Адаптированных расширений в папке ext\ комплекта нет.' 'DarkGray'
-        return , @()
+    $ordered = @(Get-ErpOrderedExtensions $Kit)
+    if (-not $ordered.Count) {
+        Write-Line '  В комплекте нет расширений.' 'DarkGray'
+        return
     }
-    $order = @(Get-Setting $cfg 'Extensions' @())
-    $ordered = New-Object System.Collections.Generic.List[object]
-    $seen = @{}
-    foreach ($name in $order) {
-        foreach ($it in $items) {
-            if ($it.Name -ieq $name -and -not $seen.ContainsKey($it.Name)) {
-                $ordered.Add($it)
-                $seen[$it.Name] = $true
-            }
-        }
-    }
-    foreach ($it in ($items | Sort-Object Name)) {
-        if (-not $seen.ContainsKey($it.Name)) {
-            $ordered.Add($it)
-            $seen[$it.Name] = $true
-        }
-    }
-
     $loaded = New-Object System.Collections.Generic.List[string]
     foreach ($ext in $ordered) {
         $safe = ($ext.Name -replace '[^A-Za-z0-9_.-]', '_')
@@ -1126,11 +1244,13 @@ function Install-ErpKitExtensions {
         else {
             @('/LoadConfigFromFiles', ('"{0}"' -f $ext.Path), '-Extension', ('"{0}"' -f $ext.Name))
         }
+        Confirm-ErpUpdateLock $BaseName $timeoutLoadSec
         $loadRes = Invoke-Designer -BaseName $BaseName -Command $cmd -LogName ("load_ext_{0}.log" -f $safe) `
             -TimeoutSec $timeoutLoadSec -Title ("Загрузить расширение {0} в {1}" -f $ext.Name, $BaseName)
         if ($loadRes.ExitCode -ne 0) {
             throw ("Не удалось загрузить расширение {0} в {1} (код {2}): {3}" -f $ext.Name, $BaseName, $loadRes.ExitCode, $loadRes.Text)
         }
+        Confirm-ErpUpdateLock $BaseName $timeoutUpdateSec
         $updRes = Invoke-Designer -BaseName $BaseName -Command @('/UpdateDBCfg', '-Extension', ('"{0}"' -f $ext.Name)) `
             -LogName ("upddb_ext_{0}.log" -f $safe) -TimeoutSec $timeoutUpdateSec `
             -Title ("Применить расширение {0} в {1}" -f $ext.Name, $BaseName)
@@ -1139,7 +1259,7 @@ function Install-ErpKitExtensions {
         }
         $loaded.Add($ext.Name)
     }
-    return , $loaded.ToArray()
+    return $loaded.ToArray()
 }
 
 function Invoke-ErpCanaryCheck {
@@ -1155,7 +1275,7 @@ function Invoke-ErpCanaryCheck {
     $client = Invoke-ErpUpdateClient -BaseName $BaseName -Epf $canaryEpf -Parameter ("canary;out={0};wait={1}" -f $outFile, $waitSec) `
         -DoneFile $outFile -StartFile $startFile -StartTimeoutSec $canaryTimeoutSec -TimeoutSec $canaryTimeoutSec `
         -Title ("Канареечный вход ({0})" -f $BaseName) -NoUnlockCode:$NoUnlockCode
-    if (-not $client.Done) {
+    if (-not $client.Done -or $client.ExitCode -ne 0) {
         Write-UiOperationResult -Title ("Канареечный вход ({0})" -f $BaseName) -Status 'FAIL' -Seconds $client.Seconds -Problem 'клиент не записал результат канарейки'
         return [pscustomobject]@{ Status = 'FAIL'; Text = ("не вошёл за {0} с" -f $client.Seconds) }
     }
@@ -1206,11 +1326,11 @@ function Invoke-ErpPostUpdateGitSync {
     $results = New-Object System.Collections.Generic.List[string]
     if (-not [bool](Get-Setting $cfg 'ErpUpdatePostGitSync' $true)) {
         $results.Add('[SKIP] Синхронизация с Git отключена (ErpUpdatePostGitSync = $false).')
-        return , $results.ToArray()
+        return $results.ToArray()
     }
     if (-not (Get-Setting $cfg 'GitHubTokenPassFile' '')) {
         $results.Add('[SKIP] Синхронизация с Git пропущена: не настроен GitHubTokenPassFile.')
-        return , $results.ToArray()
+        return $results.ToArray()
     }
 
     $typicalRepo = [string](Get-Setting $cfg 'TypicalRepo' '')
@@ -1224,7 +1344,8 @@ function Invoke-ErpPostUpdateGitSync {
                 $doTypical = if ($Unattended) { $true } else { Confirm-Ui -Question ("Выгрузить обновлённую типовую конфигурацию ({0}) в Git ({1})?" -f $TargetVersion, $typicalRepo) -Yes 'Да, выгрузить' -No 'Пропустить' }
                 if ($doTypical -eq $true) {
                     Invoke-GitTypical
-                    $results.Add(("[OK] Типовая конфигурация выгружена в {0} ({1})." -f $typicalRepo, $script:DeployBranchOutcome))
+                    if ($script:DeployBranchOutcome -in @('cancelled','blocked')) { $results.Add('[SKIP] Выгрузка типовой не выполнена.') }
+                    else { $results.Add(("[OK] Выгрузка типовой в {0} ({1})." -f $typicalRepo, $script:DeployBranchOutcome)) }
                 }
                 else {
                     $results.Add(("[SKIP] Выгрузка типовой в {0} пропущена оператором." -f $typicalRepo))
@@ -1277,7 +1398,7 @@ function Invoke-ErpPostUpdateGitSync {
             $results.Add(("[WARN] Репозиторий расширений: {0}" -f $_.Exception.Message))
         }
     }
-    return , $results.ToArray()
+    return $results.ToArray()
 }
 
 function Invoke-ErpUpdateTemp {
@@ -1316,6 +1437,12 @@ function Invoke-ErpUpdateTemp {
         if ($go -ne $true) { throw [OperationCanceledException]::new('Обновление тестовой базы отменено оператором.') }
     }
 
+    $proof = Get-ErpKitProof $kit $selectedFile.Path
+    if (-not $fromVersion) { throw 'Не удалось определить исходную версию тестовой ERP.' }
+    if (-not (Test-Path -LiteralPath $canaryEpf -PathType Leaf)) { $canaryEpf = Build-ErpUpdateHelperEpf $script:TempBase -Canary }
+    $helperEpf = Build-ErpUpdateHelperEpf $script:TempBase
+    $previous = Join-Path (Get-ErpUpdateMarkerDir) ('temp-' + ($kit.TargetVersion -replace '[^A-Za-z0-9_.-]', '_') + '.json')
+    if (Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Force -ErrorAction Stop }
     $tempLockState = New-GateLockState
     $tempLink = Connect-ClusterAgent
     $tempTarget = $null
@@ -1333,18 +1460,13 @@ function Invoke-ErpUpdateTemp {
             $msg = "Идёт обновление конфигурации {0} до версии {1}" -f $script:TempBase, $kit.TargetVersion
             Set-GateSessionLock $tempLockState $tempTarget ((Get-Date).AddMinutes(-30)) $until $script:UnlockCode $msg { param($t) Read-BaseInfoAgain $t $script:TempBase }
             $sessions = @(Get-BaseSessions $tempLink $script:TempBase)
-            if (@($sessions | Where-Object { -not $_.IsError }).Count -gt 0) {
-                $null = Stop-BaseSessions -Link $tempLink -BaseName $script:TempBase
-                $null = Stop-BaseSessions -Link $tempLink -BaseName $script:TempBase -Designers
-                Wait-DeploySessions -Link $tempLink -BaseName $script:TempBase -Target (Get-SessionTarget $tempLink $script:TempBase) -TimeoutSec 60
-            }
+            if ($sessions.Count) { throw 'Есть сеансы или не удалось прочитать их список. Согласуйте окно и освободите тестовую базу.' }
             Close-DeployWorkerConnection $tempLink $script:TempBase
         }
-        catch {
-            Write-Line ("  [WARN] Блокировка кластера {0}: {1}" -f $script:TempBase, $_.Exception.Message) 'Yellow'
-        }
+        catch { throw ("Не удалось безопасно закрыть тестовую базу {0}. Обновление остановлено. {1}" -f $script:TempBase, $_.Exception.Message) }
 
         # 1. /UpdateCfg
+        Confirm-ErpUpdateLock $script:TempBase $timeoutUpdateSec
         $updCfg = Invoke-Designer -BaseName $script:TempBase -Command @('/UpdateCfg', ('"{0}"' -f $selectedFile.Path)) `
             -LogName 'erp_update_cfg.log' -TimeoutSec $timeoutUpdateSec -Title ("Обновить конфигурацию {0}" -f $script:TempBase)
         if ($updCfg.ExitCode -ne 0) {
@@ -1352,6 +1474,7 @@ function Invoke-ErpUpdateTemp {
         }
 
         # 2. /UpdateDBCfg
+        Confirm-ErpUpdateLock $script:TempBase $timeoutUpdateSec
         $updDb = Invoke-Designer -BaseName $script:TempBase -Command @('/UpdateDBCfg') `
             -LogName 'erp_update_dbcfg.log' -TimeoutSec $timeoutUpdateSec -Title ("Обновить конфигурацию БД {0}" -f $script:TempBase)
         if ($updDb.ExitCode -ne 0) {
@@ -1366,6 +1489,7 @@ function Invoke-ErpUpdateTemp {
 
         # 5. Жёсткая проверка применимости расширений
         $timeoutCheckSec = 60 * [int](Get-Setting $cfg 'TimeoutCheckMin' 120)
+        Confirm-ErpUpdateLock $script:TempBase ($timeoutCheckSec + 300)
         $applyRes = Invoke-Designer -BaseName $script:TempBase -Command @('/CheckCanApplyConfigurationExtensions') `
             -LogName 'erp_check_apply_ext.log' -TimeoutSec $timeoutCheckSec -Title ("Проверить применимость расширений {0}" -f $script:TempBase)
         if ($applyRes.ExitCode -ne 0) {
@@ -1373,15 +1497,16 @@ function Invoke-ErpUpdateTemp {
         }
 
         # 6. Обработчики обновления ИБ: подтверждение легальности -> монопольные -> отложенные
-        $helperEpf = Build-ErpUpdateHelperEpf -BaseName $script:TempBase
         $legRes = Invoke-ErpUpdateHelper -BaseName $script:TempBase -Epf $helperEpf -Action 'confirmlegality' `
             -TargetVersion $kit.TargetVersion -TimeoutSec 300 -Title ("Подтвердить легальность обновлений ({0})" -f $script:TempBase)
         if (-not $legRes.Ok) {
             throw ("Не удалось подтвердить легальность обновлений на {0}: {1}" -f $script:TempBase, $legRes.Error)
         }
 
+        Confirm-ErpUpdateLock $script:TempBase ($handlersTimeoutSec + 1000)
         $null = Invoke-ErpExclusiveHandlers -BaseName $script:TempBase -HelperEpf $helperEpf -TargetVersion $kit.TargetVersion -TimeoutSec $handlersTimeoutSec
 
+        Confirm-ErpUpdateLock $script:TempBase $deferredTimeoutSec
         $defRes = Invoke-ErpUpdateHelper -BaseName $script:TempBase -Epf $helperEpf -Action 'deferred' `
             -TargetVersion $kit.TargetVersion -TimeoutSec $deferredTimeoutSec -Title ("Выполнить отложенные обработчики ({0})" -f $script:TempBase)
         if (-not $defRes.Ok) {
@@ -1389,8 +1514,9 @@ function Invoke-ErpUpdateTemp {
         }
 
         # 7. Канареечный вход
+        Confirm-ErpUpdateLock $script:TempBase $canaryTimeoutSec
         $canaryRes = Invoke-ErpCanaryCheck -BaseName $script:TempBase
-        if ($canaryRes.Status -eq 'FAIL') {
+        if ($canaryRes.Status -ne 'OK') {
             throw ("Канареечный вход в {0} после обновления не прошёл: {1}" -f $script:TempBase, $canaryRes.Text)
         }
     }
@@ -1403,28 +1529,25 @@ function Invoke-ErpUpdateTemp {
                 if ($released) { Write-Line ("Снял с {0}: {1}." -f $script:TempBase, $released) 'Green' }
             }
             catch {
-                Write-Line ("  [WARN] Не удалось снять блокировку {0}: {1}" -f $script:TempBase, $_.Exception.Message) 'Yellow'
+                throw ("Снятие блокировок {0} не подтверждено. Проверьте состояние базы. {1}" -f $script:TempBase, $_.Exception.Message)
             }
         }
     }
 
-    # 8. Опциональный прогон гейта / YAxUnit на обновлённой тестовой
-    if (-not $Unattended) {
-        $runGate = Confirm-Ui -Question ("Обновление {0} завершено. Запустить прогон гейта и модульных тестов (как есть)?" -f $script:TempBase) -Yes 'Да, запустить гейт' -No 'Пропустить'
-        if ($runGate -eq $true) {
-            $runArgs = @{ AsIs = $true; OnNotGreen = 'Keep'; Config = $configPath }
-            if ($UiChannel) { $runArgs['UiChannel'] = $UiChannel }
-            & (Join-Path $Root 'run.ps1') @runArgs
-            if ($LASTEXITCODE -ne 0) {
-                throw ("Прогон гейта на обновлённой {0} завершился с кодом {1}. Маркер готовности к рабочей не записан." -f $script:TempBase, $LASTEXITCODE)
-            }
-        }
+    # Связь со своим прогоном обязательна и для запуска без оператора.
+    $runGate = $Unattended -or (Confirm-Ui -Question 'Запустить полную проверку обновлённой базы? Без неё обновление рабочей не разрешено.' -Yes 'Да, проверить' -No 'Пропустить')
+    $markerPath = 'нет, проверка пропущена'
+    if ($runGate) {
+        $verificationId = [guid]::NewGuid().ToString('N')
+        $runArgs = @{ VerificationId=$verificationId; FullCheckConfig=$true; FullUnitTests=$true; OnSessions='Exit'; OnNotGreen='Keep'; Config=$configPath }
+        if ($UiChannel) { $runArgs['UiChannel'] = $UiChannel }
+        & (Join-Path $Root 'run.ps1') @runArgs | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Полная проверка ERP не прошла. Обновление рабочей не разрешено.' }
+        $verdictHash = Get-ErpGateProof $verificationId
+        $after = Get-ErpKitProof $kit $selectedFile.Path
+        if ($after.KitHash -ne $proof.KitHash) { throw 'Комплект ERP изменился во время проверки.' }
+        $markerPath = Save-ErpTempUpdateMarker -MarkerDir (Get-ErpUpdateMarkerDir) -TargetVersion $kit.TargetVersion -FromVersion $fromVersion -BaseName $script:TempBase -KitName $kit.Name -UpdateFile $selectedFile.Path -RemovedPatches $removedPatches -LoadedExtensions $loadedExts -RunDirPath $script:RunDir -Proof $proof -VerificationId $verificationId -VerdictHash $verdictHash
     }
-
-    # 9. Запись маркера готовности для рабочей базы
-    $markerPath = Save-ErpTempUpdateMarker -MarkerDir (Get-ErpUpdateMarkerDir) -TargetVersion $kit.TargetVersion `
-        -FromVersion $fromVersion -BaseName $script:TempBase -KitName $kit.Name -UpdateFile $selectedFile.Path `
-        -RemovedPatches $removedPatches -LoadedExtensions $loadedExts -RunDirPath $script:RunDir
 
     $summaryLines = @(
         ("Обновление конфигурации тестовой базы {0}" -f $script:TempBase),
@@ -1435,7 +1558,8 @@ function Invoke-ErpUpdateTemp {
         ("Маркер готовности для рабочей: {0}" -f $markerPath)
     )
     [System.IO.File]::WriteAllLines((Join-Path $script:RunDir 'summary.txt'), $summaryLines, $Utf8Bom)
-    Write-Line ("ИТОГ: тестовая база {0} обновлена до {1}. Маркер записан: {2}" -f $script:TempBase, $kit.TargetVersion, $markerPath) 'Green'
+    if ($runGate) { Write-Line ("Тестовая база обновлена и проверена. Подтверждение записано в {0}" -f $markerPath) 'Green' }
+    else { Write-Line 'Тестовая база обновлена без полного прогона. Обновление рабочей не разрешено.' 'Yellow' }
 
     # 10. Предложить выгрузить типовую в Git (если настроен TypicalRepo)
     if (-not $Unattended -and (Get-Setting $cfg 'TypicalRepo' '')) {
@@ -1469,6 +1593,9 @@ function Invoke-ErpUpdateProd {
     $fromVersion = if ($cfgBefore.Ok) { $cfgBefore.Version } else { '' }
     $kit = Expand-ErpUpdateKitSources -Kit $kit -CurrentVersion $fromVersion
     $selectedFile = Select-ErpUpdateKitFile -Kit $kit -CurrentVersion $fromVersion
+    Assert-ErpUpdateMarker $marker $kit (Get-ErpKitProof $kit $selectedFile.Path) $fromVersion
+    if (-not (Test-Path -LiteralPath $canaryEpf -PathType Leaf)) { $canaryEpf = Build-ErpUpdateHelperEpf $script:TempBase -Canary }
+    $helperEpf = Build-ErpUpdateHelperEpf $script:TempBase
 
     # 2. Проверка свежести резервной копии SQL
     $backupDir = [string](Get-Setting $cfg 'ErpUpdateBackupDir' '')
@@ -1480,7 +1607,7 @@ function Invoke-ErpUpdateProd {
 
     switch ($bakStatus.Status) {
         'fresh' {
-            Write-Line ("  Резервная копия: {0} ({1} ГБ, возраст {2} ч) — свежая." -f $bakStatus.File, $bakStatus.SizeGB, $bakStatus.AgeHours) 'Green'
+            Write-Line ("  Найден свежий файл {0} ({1} ГБ, возраст {2} ч). Пригодность для восстановления требует отдельного подтверждения." -f $bakStatus.File, $bakStatus.SizeGB, $bakStatus.AgeHours) 'Yellow'
         }
         'stale' {
             Write-Line ("  [WARN] Последняя резервная копия устарела: {0} (возраст {1} ч, порог {2} ч)." -f $bakStatus.File, $bakStatus.AgeHours, $maxAgeHours) 'Yellow'
@@ -1488,6 +1615,7 @@ function Invoke-ErpUpdateProd {
         'missing' {
             Write-Line ("  [WARN] Резервная копия не найдена: {0}" -f $bakStatus.Error) 'Yellow'
         }
+        'invalid' { Write-Line '  Пустой файл или неверная дата резервной копии. Проверьте результат резервирования.' 'Red' }
         'inaccessible' {
             Write-Line ("  [WARN] Каталог резервных копий недоступен: {0}" -f $bakStatus.Error) 'Yellow'
         }
@@ -1506,13 +1634,14 @@ function Invoke-ErpUpdateProd {
         }
     }
 
-    if ($Unattended -and $bakStatus.Status -notin @('fresh', 'not-configured')) {
-        throw ("Резервная копия рабочей базы не свежая ({0}): {1}" -f $bakStatus.Status, $bakStatus.Error)
-    }
+    $backupDatabase = if ($sqlDb) { $sqlDb } else { $script:ProdBase }
+    if ($Unattended) { Assert-ErpBackupReceipt $bakStatus $backupDatabase }
     if (-not $Unattended) {
         $confirmBak = Confirm-Ui -Question ("Подтвердите, что актуальная резервная копия {0} готова и можно начинать обновление до {1}." -f $script:ProdBase, $kit.TargetVersion) -Yes 'Подтверждаю, начать обновление' -No 'Отмена' -DefaultNo
         if ($confirmBak -ne $true) { throw [OperationCanceledException]::new('Обновление рабочей базы отменено до постановки блокировок.') }
     }
+
+    if ((Resolve-InterruptedLocks -ReadOnly:$Unattended) -gt 0) { throw 'Проверьте блокировки предыдущего обновления и повторите запуск.' }
 
     # 3. Блокировки рабочей базы (всегда снимаются в finally через Clear-ProdLocks)
     $script:ProdLockState = New-GateLockState
@@ -1526,7 +1655,12 @@ function Invoke-ErpUpdateProd {
 
     try {
         $prodTarget = Get-BaseInfo -Link $prodLink -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
-        $existingSessions = @(Get-BaseSessions $prodLink $script:ProdBase | Where-Object { -not $_.IsError })
+        $deployTarget = $prodTarget
+        $existingSessions = @(Get-BaseSessions $prodLink $script:ProdBase)
+        if (@($existingSessions | Where-Object { $_.IsError -or $_.IsDesigner }).Count) {
+            throw 'Не удалось прочитать все сеансы или открыт конфигуратор. Сохраните изменения и закройте конфигуратор.'
+        }
+        if ($Unattended -and $existingSessions.Count) { throw 'Есть активные сеансы. Обновление ERP без оператора остановлено.' }
         $activeUsers = @($existingSessions | Where-Object { -not $_.IsDesigner })
 
         if ([string]::IsNullOrEmpty($script:UnlockCode)) { $script:UnlockCode = '123' }
@@ -1554,7 +1688,6 @@ function Invoke-ErpUpdateProd {
             $script:ProdClosedAt = Get-Date
             if ($existingSessions.Count -gt 0) {
                 $null = Stop-BaseSessions -Link $prodLink -BaseName $script:ProdBase
-                $null = Stop-BaseSessions -Link $prodLink -BaseName $script:ProdBase -Designers
             }
         }
 
@@ -1568,13 +1701,18 @@ function Invoke-ErpUpdateProd {
         Close-DeployWorkerConnection $prodLink $script:ProdBase
         Wait-DeploySessions -Link $prodLink -BaseName $script:ProdBase -Target (Get-SessionTarget $prodLink $script:ProdBase) -TimeoutSec 60
 
+        Assert-ErpUpdateMarker $marker $kit (Get-ErpKitProof $kit $selectedFile.Path) $fromVersion
+        if ($Unattended) { Assert-ErpBackupReceipt $bakStatus $backupDatabase }
+
         # 4. /UpdateCfg и /UpdateDBCfg
+        Confirm-ErpUpdateLock $script:ProdBase $timeoutUpdateSec
         $updCfg = Invoke-Designer -BaseName $script:ProdBase -Command @('/UpdateCfg', ('"{0}"' -f $selectedFile.Path)) `
             -LogName 'erp_prod_update_cfg.log' -TimeoutSec $timeoutUpdateSec -Title ("Обновить конфигурацию {0}" -f $script:ProdBase)
         if ($updCfg.ExitCode -ne 0) {
             throw ("Обновление конфигурации (/UpdateCfg) на {0} завершилось с кодом {1}: {2}" -f $script:ProdBase, $updCfg.ExitCode, $updCfg.Text)
         }
 
+        Confirm-ErpUpdateLock $script:ProdBase $timeoutUpdateSec
         $updDb = Invoke-Designer -BaseName $script:ProdBase -Command @('/UpdateDBCfg') `
             -LogName 'erp_prod_update_dbcfg.log' -TimeoutSec $timeoutUpdateSec -Title ("Обновить конфигурацию БД {0}" -f $script:ProdBase)
         if ($updDb.ExitCode -ne 0) {
@@ -1587,6 +1725,7 @@ function Invoke-ErpUpdateProd {
 
         # 6. Жёсткая проверка применимости расширений
         $timeoutCheckSec = 60 * [int](Get-Setting $cfg 'TimeoutCheckMin' 120)
+        Confirm-ErpUpdateLock $script:ProdBase ($timeoutCheckSec + 300)
         $applyRes = Invoke-Designer -BaseName $script:ProdBase -Command @('/CheckCanApplyConfigurationExtensions') `
             -LogName 'erp_prod_check_apply_ext.log' -TimeoutSec $timeoutCheckSec -Title ("Проверить применимость расширений {0}" -f $script:ProdBase)
         if ($applyRes.ExitCode -ne 0) {
@@ -1594,15 +1733,16 @@ function Invoke-ErpUpdateProd {
         }
 
         # 7. Подтверждение легальности, монопольные и отложенные обработчики
-        $helperEpf = Build-ErpUpdateHelperEpf -BaseName $script:ProdBase
         $legRes = Invoke-ErpUpdateHelper -BaseName $script:ProdBase -Epf $helperEpf -Action 'confirmlegality' `
             -TargetVersion $kit.TargetVersion -TimeoutSec 300 -Title ("Подтвердить легальность обновлений ({0})" -f $script:ProdBase)
         if (-not $legRes.Ok) {
             throw ("Не удалось подтвердить легальность обновлений на {0}: {1}" -f $script:ProdBase, $legRes.Error)
         }
 
+        Confirm-ErpUpdateLock $script:ProdBase ($handlersTimeoutSec + 1000)
         $null = Invoke-ErpExclusiveHandlers -BaseName $script:ProdBase -HelperEpf $helperEpf -TargetVersion $kit.TargetVersion -TimeoutSec $handlersTimeoutSec
 
+        Confirm-ErpUpdateLock $script:ProdBase $deferredTimeoutSec
         $defRes = Invoke-ErpUpdateHelper -BaseName $script:ProdBase -Epf $helperEpf -Action 'deferred' `
             -TargetVersion $kit.TargetVersion -TimeoutSec $deferredTimeoutSec -Title ("Выполнить отложенные обработчики ({0})" -f $script:ProdBase)
         if (-not $defRes.Ok) {
@@ -1610,14 +1750,16 @@ function Invoke-ErpUpdateProd {
         }
 
         # 8. Канареечный вход с кодом разрешения
+        Confirm-ErpUpdateLock $script:ProdBase $canaryTimeoutSec
         $canaryRes = Invoke-ErpCanaryCheck -BaseName $script:ProdBase
-        if ($canaryRes.Status -eq 'FAIL') {
+        if ($canaryRes.Status -ne 'OK') {
             throw ("Канареечный вход в {0} после обновления не прошёл: {1}" -f $script:ProdBase, $canaryRes.Text)
         }
     }
     finally {
         Clear-ProdLocks
     }
+    if (Test-Path -LiteralPath (Join-Path $script:RunDir 'locks.json')) { throw 'Обновление ERP завершено, но снятие блокировок не подтверждено.' }
 
     # 9. Контрольный вход без кода разрешения (/UC) после снятия блокировок
     $plainLogin = Test-ProdPlainLogin
@@ -1627,7 +1769,9 @@ function Invoke-ErpUpdateProd {
     }
 
     # 10. Пост-обновление Git (ошибка не откатывает обновление базы)
-    $gitResults = @(Invoke-ErpPostUpdateGitSync -Kit $kit -TargetVersion $kit.TargetVersion -Unattended:$Unattended)
+    if ($null -ne $plainLogin -and $plainLogin.Status -eq 'OK') {
+        $gitResults = @(Invoke-ErpPostUpdateGitSync -Kit $kit -TargetVersion $kit.TargetVersion -Unattended:$Unattended)
+    }
 
     $summaryLines = New-Object System.Collections.Generic.List[string]
     $summaryLines.Add(("Обновление конфигурации рабочей базы {0}" -f $script:ProdBase))
@@ -1656,7 +1800,7 @@ function Invoke-ErpUpdateProd {
     }
     [System.IO.File]::WriteAllText((Join-Path $script:RunDir 'erp-update.json'), (ConvertTo-Json -InputObject $record -Depth 6), $Utf8Bom)
 
-    if ($null -ne $plainLogin -and $plainLogin.Status -eq 'FAIL') {
+    if ($null -eq $plainLogin -or $plainLogin.Status -ne 'OK') {
         Write-Line ("ИТОГ: база {0} обновлена до {1}, но вход без кода разрешения не подтверждён!" -f $script:ProdBase, $kit.TargetVersion) 'Red'
         return 1
     }

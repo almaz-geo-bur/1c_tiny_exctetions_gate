@@ -304,6 +304,72 @@ function Write-UpdateInstallStep {
     Write-OperationEvent $updateOperation 'step' @{title=$Title;step=($Completed + 2);total=5}
 }
 
+function New-UpdateFileBackup {
+    # Сохраняем заменяемые файлы гейта, включая удаляемые при замене папок тесты и исходники обработок.
+    param([string]$Kit, [string]$Backup)
+    $source = Join-Path $Kit 'ci'
+    $paths = @{}
+    $trees = @{}
+    foreach ($item in @(Get-ChildItem -LiteralPath $source -Recurse -File)) {
+        $rel = $item.FullName.Substring($source.Length + 1)
+        $parts = $rel.Split('\')
+        if ($parts[0] -in @('ci.exe','config.psd1','config.psd1.bak','runtime','1c-ibcmd','inbox','baseline','stats','secrets','runs','deploy','kit','nightly','state','out','tests-runs','migration-runs','updates')) { continue }
+        $paths[$rel] = $true
+        if ($parts[0] -eq 'tests' -and $parts.Count -gt 2) { $trees[('tests\' + $parts[1])] = $true }
+    }
+    $epf = Join-Path $Kit 'epf'
+    if (Test-Path -LiteralPath $epf -PathType Container) {
+        $trees['tools\src'] = $true
+        foreach ($item in @(Get-ChildItem -LiteralPath $epf -Recurse -File)) {
+            $paths[('tools\src\' + $item.FullName.Substring($epf.Length + 1))] = $true
+        }
+    }
+    foreach ($tree in $trees.Keys) {
+        $oldTree = Join-Path $Root $tree
+        if (-not (Test-Path -LiteralPath $oldTree)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $oldTree -File -Recurse -Force)) {
+            $paths[$file.FullName.Substring($Root.Length + 1)] = $true
+        }
+    }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $i = 0
+    foreach ($rel in @($paths.Keys)) {
+        if ($i % 50 -eq 0) {
+            Test-UiStop
+            if ($UiChannel) {
+                Send-UiEvent @{ kind='progress'; title='Сохранение файлов установленной версии'; detail=("{0} из {1} файлов" -f $i,$paths.Count)
+                    done=$i; total=$paths.Count; elapsed=[int]$watch.Elapsed.TotalSeconds }
+            }
+        }
+        $i++
+        $src = Join-Path $Root $rel
+        $paths[$rel] = Test-Path -LiteralPath $src -PathType Leaf
+        if (-not $paths[$rel]) { continue }
+        $dest = Join-Path $Backup $rel
+        $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
+        [IO.File]::Copy($src,$dest)
+    }
+    return $paths
+}
+
+function Restore-UpdateFiles {
+    param([hashtable]$Paths, [string]$Backup)
+    $errors = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in $Paths.Keys) {
+        try {
+            $dest = [IO.Path]::GetFullPath((Join-Path $Root $rel))
+            if (-not $dest.StartsWith(($Root.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'путь вне каталога гейта' }
+            if ($Paths[$rel]) {
+                $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
+                [IO.File]::Copy((Join-Path $Backup $rel), $dest, $true)
+            }
+            elseif ([IO.File]::Exists($dest)) { Remove-Item -LiteralPath $dest -Force -ErrorAction Stop }
+        }
+        catch { $errors.Add($rel) }
+    }
+    if ($errors.Count) { Write-Warning ("Не удалось восстановить {0}. Прежние файлы сохранены в {1}" -f ($errors -join ', '), $Backup) }
+}
+
 function Install-GateRelease {
     # Скачать комплект релиза, проверить, распаковать в updates\<тег> и поставить его install.ps1 в эту папку.
     param($Release, [string]$Token)
@@ -311,7 +377,7 @@ function Install-GateRelease {
     Write-UpdateInstallStep 'Скачивание комплекта' 0 $watch
     $updates = Join-Path $Root 'updates'
     $dir = Join-Path $updates $Release.Tag
-    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    if (Test-Path -LiteralPath $dir) { $dir += '-' + [guid]::NewGuid().ToString('N') }
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     $zip = Join-Path $dir $Release.AssetName
     Write-UiStyled -Text ("Скачиваю {0} ({1:N1} МБ)..." -f $Release.AssetName, ($Release.Size / 1MB)) -Color 'DarkGray'
@@ -324,6 +390,7 @@ function Install-GateRelease {
         if ($actual -ne $expected) { throw ("Контрольная сумма SHA-256 файла {0} не совпала. Получено {1}, в релизе {2}. Установщик не запускался. Скачайте комплект повторно через обновление гейта. Если суммы снова различаются, передайте их автору релиза." -f $Release.AssetName, $actual, $expected) }
         Write-UiStyled -Text 'Контрольная сумма совпала.' -Color 'Green'
     }
+    else { throw 'В релизе отсутствует контрольная сумма SHA-256. Установка отменена.' }
     Write-UpdateInstallStep 'Распаковка комплекта' 2 $watch
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $unpacked = Join-Path $dir 'kit'
@@ -335,6 +402,8 @@ function Install-GateRelease {
     }
     # Во время скачивания или распаковки оператор мог нажать «Стоп». Файлы установленной версии пока целы.
     Test-UiStop
+    $backup = Join-Path $dir 'previous'
+    $savedPaths = New-UpdateFileBackup $unpacked $backup
     # Работающий ci.exe заменить нельзя, а переименовать - можно: новый ляжет рядом, старый уйдёт при следующем обновлении.
     Write-UpdateInstallStep 'Установка комплекта' 3 $watch
     $exe = Join-Path $Root 'ci.exe'
@@ -356,8 +425,13 @@ function Install-GateRelease {
     }
     try { & $installer @installArgs }
     catch {
-        if ($movedExe -and $old -and (Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $exe)) {
-            try { Move-Item -LiteralPath $old -Destination $exe -Force } catch { Write-Warning ("Не удалось вернуть {0} после сбоя установщика: {1}" -f $exe, $_.Exception.Message) }
+        Restore-UpdateFiles $savedPaths $backup
+        if ($movedExe -and $old -and (Test-Path -LiteralPath $old)) {
+            try {
+                if ([IO.File]::Exists($exe)) { [IO.File]::Move($exe,(Join-Path $dir 'ci.failed.exe')) }
+                [IO.File]::Move($old,$exe)
+            }
+            catch { Write-Warning ("Не удалось вернуть {0}. Прежний файл в {1}. {2}" -f $exe,$old,$_.Exception.Message) }
         }
         throw ("Установщик {0} прервал обновление в {1}. Проверьте причину ниже и повторите установку из того же комплекта. {2}" -f $installer, $Root, $_.Exception.Message)
     }
@@ -384,6 +458,10 @@ $token = ''
 if ($Startup) { $startupLaunch = New-GateLaunchMetadata -Operation 'update-gate' }
 try {
     if (-not (Test-Path -LiteralPath $configPath)) { throw "Нет файла настроек $configPath. Откройте «Настройки» для создания config.psd1 или укажите существующий файл через -Config." }
+    if (Test-Path -LiteralPath (Join-Path $Root 'stand-only.psd1')) {
+        if ($Startup -or $ProbeOnly) { exit 0 }
+        throw 'Для локального стенда распакуйте проверенную сборку в отдельную папку стенда.'
+    }
     $cfg = Read-UpdateConfig -Path $configPath
     $updateOperation = Start-GateOperation $cfg $configPath 'update-gate'
     $script:UiOperation = $updateOperation

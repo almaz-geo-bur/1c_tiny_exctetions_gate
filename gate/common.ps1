@@ -89,6 +89,30 @@ function Get-ToolSourceHash {
     return [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n")))).Replace('-', '')
 }
 
+function Assert-GateControlHost {
+    param([hashtable]$Profile, [string]$InstallRoot, [switch]$Deploy)
+    $controller = [string]$Profile['GateControlHost']
+    if ($controller -and $controller -ine $env:COMPUTERNAME) {
+        throw ("Этот профиль разрешено запускать только на компьютере {0}." -f $controller)
+    }
+    $pinPath = Join-Path $InstallRoot 'stand-only.psd1'
+    if (-not (Test-Path -LiteralPath $pinPath -PathType Leaf)) { return }
+    $pin = Import-PowerShellDataFile -LiteralPath $pinPath
+    if ($Deploy -or $env:COMPUTERNAME -ine $pin.HostName -or $Profile.Server -ine 'localhost' -or
+        -not $pin.Base -or $Profile.Base -ine $pin.Base -or $Profile['File'] -or $Profile['ProdBase'] -or
+        $Profile['ClusterAgent'] -or $Profile['UseLocalCredentialManager'] -or $Profile['ReleaseJobsLock']) {
+        throw 'Для локального стенда разрешены только проверки закреплённой локальной базы без выкладки.'
+    }
+    foreach ($key in @('UpdateRepo','RunFilesRepo','RunReportRepo','ExtensionsRepo','TypicalRepo','DeliveryWorkerRepo','ErpUpdateBackupDir','GitHubTokenPassFile')) {
+        $Profile[$key] = ''
+    }
+    foreach ($key in @('RunProgressToGit','PublishOperations','DeliveryAutoMerge','ErpUpdatePostGitSync')) { $Profile[$key] = $false }
+    $Profile['PriorityCanaryUsers'] = @()
+    $Profile['AutoTerminateTempUsers'] = @()
+    $Profile['SelfCheckBgWorkers'] = 0
+    $Profile['OnSessions'] = 'Exit'
+}
+
 function Test-GateAllowedTestBaseName {
     # Проверяет, что имя базы допустимо для операций с тестовой базой:
     # не входит в ForbiddenBases и ProdBase, и либо совпадает с $Pattern, либо указано в AllowedTestBases.

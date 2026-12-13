@@ -104,6 +104,7 @@
                 sessions = @()
             }
 
+            Use-ErpFakeAgent $sb
             $res = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-ErpUpdateTemp -ErpUpdateKit 2.5.22.186 -ErpUpdateUnattended' -Com $com
             $outText = $res.Output -join [Environment]::NewLine
             Check ($res.ExitCode -eq 0) ("ожидался код 0, получен $($res.ExitCode): $outText")
@@ -114,11 +115,11 @@
             Check (@($calls | Where-Object { $_ -match '/DeleteCfg\s+-Extension\s+EF_00_00123456' }).Count -eq 1) 'патч EF_* должен удаляться поимённо'
             Check (@($calls | Where-Object { $_ -match '/DeleteCfg.*-AllExtensions' }).Count -eq 0) 'НИКОГДА нельзя вызывать /DeleteCfg с -AllExtensions'
             Check (@($calls | Where-Object { $_ -match '/LoadCfg\s+.*Адаптация\.cfe.*-Extension\s+Адаптация' }).Count -eq 1) 'должно загрузиться расширение комплекта'
-            Check (@($calls | Where-Object { $_ -match '/CheckCanApplyConfigurationExtensions' }).Count -eq 1) 'должна выполняться проверка применимости расширений'
+            Check (@($calls | Where-Object { $_ -match '/CheckCanApplyConfigurationExtensions' }).Count -eq 2) 'применимость проверяется при обновлении и в полном прогоне'
             Check (@($calls | Where-Object { $_ -match 'erpupdate;action=confirmlegality' }).Count -eq 1) 'должно выполняться подтверждение легальности обновлений'
             Check (@($calls | Where-Object { $_ -match 'ЗапуститьОбновлениеИнформационнойБазы' -and $_ -notmatch 'ЗавершитьРаботуСистемы' }).Count -eq 1) 'монопольные обработчики должны запускаться без ЗавершитьРаботуСистемы'
             Check (@($calls | Where-Object { $_ -match 'erpupdate;action=deferred' }).Count -eq 1) 'должны запускаться отложенные обработчики'
-            Check (@($calls | Where-Object { $_ -match 'canary;out=' }).Count -eq 1) 'должен выполняться канареечный вход'
+            Check (@($calls | Where-Object { $_ -match 'canary;out=' }).Count -eq 2) 'нужны вход при обновлении и вход в полном прогоне'
 
             $markerFile = Join-Path $sb 'deploy\erp-update\temp-2.5.22.186.json'
             Check (Test-Path -LiteralPath $markerFile -PathType Leaf) 'после успешного обновления тестовой должен создаваться маркер temp-2.5.22.186.json'
@@ -167,6 +168,9 @@
                     @{ match = @('/CheckCanApplyConfigurationExtensions'); exit = 1; log = 'Несовместимый метод в расширении Адаптация' }
                 )
             }
+            $oldDir = Join-Path $sb 'deploy\erp-update'
+            New-Item -ItemType Directory -Path $oldDir -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $oldDir 'temp-2.5.22.186.json'),'{}')
             $res = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-ErpUpdateTemp -ErpUpdateKit 2.5.22.186 -ErpUpdateUnattended' -Fake $fake -Com $com
             Check ($res.ExitCode -ne 0) 'при падении CheckCanApplyConfigurationExtensions скрипт обязан завершиться с ошибкой'
             Check (@($res.Calls | Where-Object { $_ -match 'ЗапуститьОбновлениеИнформационнойБазы' }).Count -eq 0) 'после падения проверки применимости обработчики не должны запускаться'
@@ -251,11 +255,9 @@
             [System.IO.File]::WriteAllText((Join-Path $kitDir '1cv8.cf'), 'cf-payload', $utf8)
             [System.IO.File]::WriteAllText((Join-Path $kitDir 'ext\Адаптация.cfe'), 'cfe-payload', $utf8)
 
-            # Предварительно создаём маркер успешного обновления тестовой
-            $markerDir = Join-Path $sb 'deploy\erp-update'
-            New-Item -ItemType Directory -Path $markerDir -Force | Out-Null
-            $markerObj = @{ targetVersion = '2.5.22.186'; fromVersion = '2.5.22.149'; tempBase = 'sample_temp_test'; verifiedAt = '2026-12-12T01:00:00'; user = 'tester' }
-            [System.IO.File]::WriteAllText((Join-Path $markerDir 'temp-2.5.22.186.json'), (ConvertTo-Json $markerObj), $utf8Bom)
+            $file = Get-Item -LiteralPath (Join-Path $bakDir 'sample_prod.bak')
+            $receipt = @{ database='sample_prod_db'; file=$file.Name; bytes=$file.Length; lastWriteUtcTicks=$file.LastWriteTimeUtc.Ticks; verified=$true }
+            [IO.File]::WriteAllText(($file.FullName + '.verified.json'), ($receipt | ConvertTo-Json), $utf8Bom)
 
             $com = @{
                 clusterHost = 'sample-srv'
@@ -279,6 +281,18 @@
                 sessions = @()
             }
 
+            Use-ErpFakeAgent $sb
+            $com.bases.sample_temp_test.config.version = '2.5.22.149'
+            $trial = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-ErpUpdateTemp -ErpUpdateKit 2.5.22.186 -ErpUpdateUnattended' -Com $com
+            Check ($trial.ExitCode -eq 0) ('обновление тестовой не удалось: ' + ($trial.Output | Select-Object -Last 8))
+            $com.bases.sample_temp_test.config.version = '2.5.22.186'
+            Reset-FakeState $sb
+            $extensionFile = Join-Path $kitDir 'ext\Адаптация.cfe'
+            [IO.File]::WriteAllText($extensionFile, 'changed', $utf8)
+            $wrong = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-ErpUpdateProd -ErpUpdateKit 2.5.22.186 -ErpUpdateUnattended' -Com $com
+            Check ($wrong.ExitCode -ne 0 -and @($wrong.Calls | Where-Object { $_ -match '/UpdateCfg' }).Count -eq 0) 'при замене расширения отметка осталась действительной'
+            [IO.File]::WriteAllText($extensionFile, 'cfe-payload', $utf8)
+            Reset-FakeState $sb
             $res = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-ErpUpdateProd -ErpUpdateKit 2.5.22.186 -ErpUpdateUnattended' -Com $com
             $outText = $res.Output -join [Environment]::NewLine
             Check ($res.ExitCode -eq 0) ("ожидался код 0, получен $($res.ExitCode): $outText")
@@ -516,6 +530,7 @@
                 sessions = @()
             }
 
+            Use-ErpFakeAgent $sb
             $res = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-ErpUpdateTemp -ErpUpdateKit 2.5.22.186 -ErpUpdateUnattended' -Com $com
             $outText = $res.Output -join [Environment]::NewLine
             Check ($res.ExitCode -eq 0) ("ожидался код 0, получен $($res.ExitCode): $outText")

@@ -708,7 +708,7 @@ func buildGate() []entry {
 		"test/telemetry-sender.tests.ps1", "test/telemetry-ui.tests.ps1",
 		"test/allowed-test-bases.tests.ps1", "test/action-no-transaction.tests.ps1", "test/extension-dump-clean.tests.ps1",
 		"test/install-migration-cleanup.tests.ps1",
-		"erp-update.ps1", "test/erp-update.tests.ps1")
+		"erp-update.ps1", "test/erp-update.tests.ps1", "test/review.tests.ps1")
 	stamped := map[string]bool{"run.ps1": true, "deploy.ps1": true, "nightly.ps1": true, "report.ps1": true, "settings.ps1": true, "stats.ps1": true, "unittests-cli.ps1": true, "update.ps1": true, "publish.ps1": true, "operation-report.ps1": true, "github.ps1": true, "timeline.ps1": true, "selfcheck-compare.ps1": true, "test/tests.ps1": true, "test/fakecom.ps1": true}
 	var files []entry
 	texts := map[string]string{}
@@ -722,6 +722,13 @@ func buildGate() []entry {
 		}
 		texts[s] = text
 		files = append(files, entry{"ci/" + s, windowsBytes(text, true)})
+	}
+	// Все подключаемые напрямую наборы должны быть и в установленном архиве.
+	includes := regexp.MustCompile(`(?i)Join-Path\s+\$here\s+['"]([\w.-]+\.tests\.ps1)['"]`)
+	for _, match := range includes.FindAllStringSubmatch(texts["test/tests.ps1"], -1) {
+		if _, ok := texts["test/"+match[1]]; !ok {
+			fail("test/tests.ps1 подключает отсутствующий в поставке файл %s", match[1])
+		}
 	}
 	clashCheck(texts)
 	cmds, _ := filepath.Glob(filepath.Join(gate, "*.cmd"))
