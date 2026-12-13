@@ -30,7 +30,7 @@ type pipeNode struct {
 }
 
 func newOverallBar() progress.Model {
-	return progress.New(progress.WithGradient("#3EC7A0", "#5A56E0"), progress.WithoutPercentage(),
+	return progress.New(progress.WithGradient("#5AE1BC", "#5AAFFF"), progress.WithoutPercentage(),
 		progress.WithWidth(stepsWidth-12), progress.WithFillCharacters('█', '░'))
 }
 

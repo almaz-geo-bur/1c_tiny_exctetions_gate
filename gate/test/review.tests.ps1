@@ -19,6 +19,10 @@
                 $r = Invoke-Script -Sandbox $local -Script 'run.ps1' -Arguments $option -Com (New-ComState)
                 Check ($r.ExitCode -ne 0 -and @($r.Calls).Count -eq 0 -and ($r.Output -join ' ') -match 'параметры запуска стенда') ('принят параметр ' + $option)
             }
+            $menu = Invoke-Script -Sandbox $local -Answers @(@{ Kind = 'one'; Header = '^Гейт расширений'; Item = '^Выход$' })
+            Check ($menu.ExitCode -eq 0 -and @($menu.Calls).Count -eq 0 -and @($menu.Output | Where-Object {
+                $_.StartsWith('@@ui:') -and $_.Contains('ЛОКАЛЬНЫЙ СТЕНД') -and $_ -notmatch 'рабочую|Рабочая база|Сравнить и забрать|Блокировки тестовой'
+            }).Count -eq 1) 'не выделен режим стенда или показана рабочая выкладка'
         }
     }
     @{

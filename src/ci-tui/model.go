@@ -119,7 +119,7 @@ func newModel(baseDir, script string, extra []string) model {
 	// Брайлевских точек MiniDot в Consolas нет: пульсирующий блок из CP437.
 	sp.Spinner = spinner.Spinner{Frames: []string{"░", "▒", "▓", "█", "▓", "▒"}, FPS: time.Second / 8}
 	sp.Style = styleAccent
-	bar := progress.New(progress.WithGradient("#5A56E0", "#3EC7A0"), progress.WithoutPercentage())
+	bar := progress.New(progress.WithGradient("#5AAFFF", "#5AE1BC"), progress.WithoutPercentage())
 	return model{
 		baseDir:  baseDir,
 		script:   script,
@@ -515,7 +515,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if ev.Title != m.barTitle {
 				// Новый шаг - новая полоса: старая не должна «отъезжать» назад к нулю.
 				m.barTitle = ev.Title
-				m.bar = progress.New(progress.WithGradient("#5A56E0", "#3EC7A0"), progress.WithoutPercentage())
+				m.bar = progress.New(progress.WithGradient("#5AAFFF", "#5AE1BC"), progress.WithoutPercentage())
 				if m.deploy == nil {
 					m.markProgress(ev.Title)
 					cmds = append(cmds, m.syncOverall())
@@ -702,7 +702,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.arcade.handleKey(msg)
 		}
-		if m.running && (key == "ctrl+c" || (key == "q" && (m.dialog == nil || (m.dialog.ev.Kind != "text" && m.dialog.keyItem(key) < 0)))) {
+		if m.running && (key == "ctrl+c" || (key == "q" && (m.dialog == nil || (m.dialog.ev.Kind != "text" && !m.dialog.menu.finding && m.dialog.menu.info == nil && m.dialog.keyItem(key) < 0)))) {
 			return m.handleKey(msg)
 		}
 		if msg.Type == tea.KeyF9 && m.arcade != nil && !m.starting && m.testLog.window == nil && (m.dialog == nil || m.dialog.ev.Kind != "text") {
@@ -951,7 +951,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.toggleAllFolds()
 		}
 		return m, nil
-	case "f":
+	case "f", "F", "а", "А":
 		m.follow = true
 		m.logView.GotoBottom()
 		return m, nil
@@ -1109,17 +1109,17 @@ func (m model) viewHeader() string {
 	if fit() > m.width && quiet != "" {
 		quiet = m.quietText(now, true)
 	}
-	if over := fit() - m.width; over > 0 && context != "" {
-		runes := []rune(context)
-		keep := len(runes) - over - 1
-		if keep < 1 {
-			context = ""
-		} else {
-			context = string(runes[:keep]) + "…"
-		}
+	if fit() > m.width {
+		title = " CI "
 	}
 	if fit() > m.width {
 		clockText = ""
+	}
+	if m.width >= 48 && context != "" && fit() > m.width && lipgloss.Width(state) > 22 && m.running && badge == "" {
+		state = ansi.Truncate(state, max(22, lipgloss.Width(state)-(fit()-m.width)), "…")
+	}
+	if over := fit() - m.width; over > 0 && context != "" {
+		context = ansi.Truncate(context, max(0, lipgloss.Width(context)-over), "…")
 	}
 	if fit() > m.width {
 		quiet = ""
@@ -1127,9 +1127,9 @@ func (m model) viewHeader() string {
 	if over := fit() - m.width; over > 0 {
 		state = ansi.Truncate(state, max(0, lipgloss.Width(state)-over), "…")
 	}
-	left := styleHeader.Render(title)
+	left := menuTitle.Render(title)
 	if context != "" {
-		left += styleAccent.Render(" " + context + " ")
+		left += menuBlue.Render(" " + context + " ")
 	}
 	right := ""
 	if quiet != "" {
@@ -1199,7 +1199,7 @@ func (m model) viewProgress() string {
 	switch {
 	case p.total > 0 && p.done >= 0:
 		fraction := float64(p.done) / float64(p.total)
-		bar = m.bar.View()
+		bar = m.bar.ViewAs(min(1, fraction))
 		percent = fmt.Sprintf("%d из %d (%d%%)", p.done, p.total, int(fraction*100))
 		if p.expected > 0 {
 			timeText += " / ~" + formatDuration(p.expected)
@@ -1209,7 +1209,7 @@ func (m model) viewProgress() string {
 		if fraction > 0.99 {
 			fraction = 0.99
 		}
-		bar = m.bar.View()
+		bar = m.bar.ViewAs(fraction)
 		percent = fmt.Sprintf("~%d%% по времени", int(fraction*100))
 		timeText += " / ~" + formatDuration(p.expected)
 	default:
@@ -1219,14 +1219,25 @@ func (m model) viewProgress() string {
 			timeText += ", план ~" + formatDuration(p.expected) + ", дольше на " + formatDuration(elapsed-p.expected)
 		}
 	}
-	line1 := hang(m.spin.View()+" ", p.title, m.width-6-lipgloss.Width(timeText)-2, styleProgressTitle)
-	line1 = lipgloss.JoinHorizontal(lipgloss.Top, line1, "  ", styleDim.Render(timeText))
-	line2 := bar + " " + percent
+	room := max(12, m.width-6)
+	if p.expected > 0 && elapsed > p.expected && p.total == 0 && m.width < 82 {
+		timeText = formatDuration(elapsed) + " · +" + formatDuration(elapsed-p.expected)
+	}
+	if p.expected > 0 && elapsed <= p.expected && m.width >= 70 {
+		timeText = "прошло " + formatDuration(elapsed) + " · ориентир " + formatDuration(p.expected)
+	}
+	timeStyle := menuSoft
+	if p.expected > 0 && elapsed > p.expected {
+		timeStyle = styleWarnBold
+	}
+	line1 := hang(m.spin.View()+" ", p.title, max(10, room-lipgloss.Width(timeText)-2), styleProgressTitle)
+	line1 = lipgloss.JoinHorizontal(lipgloss.Top, line1, strings.Repeat(" ", max(2, room-lipgloss.Width(line1)-lipgloss.Width(timeText))), timeStyle.Render(timeText))
+	line2 := menuLine(bar, menuBlue.Render(percent), room)
 	detail := p.detail
 	if detail == "" && p.total == 0 && p.expected == 0 {
 		detail = "Длительность пока неизвестна"
 	}
-	line3 := wrapBlock(detail, m.width-6, styleDim)
+	line3 := wrapBlock(detail, m.width-6, menuSoft)
 	return styleProgressBox.Width(m.width - 2).Render(line1 + "\n" + line2 + "\n" + line3)
 }
 
@@ -1263,7 +1274,7 @@ func (m model) versionFits() bool {
 
 func (m model) versionRow() string {
 	label := versionLabel()
-	return strings.Repeat(" ", max(0, m.width-lipgloss.Width(label)-1)) + styleAccent.Bold(true).Render(label) + " "
+	return strings.Repeat(" ", max(0, m.width-lipgloss.Width(label)-1)) + menuBlue.Render(label) + " "
 }
 
 func (m model) viewFooter() string {
@@ -1272,12 +1283,15 @@ func (m model) viewFooter() string {
 	case m.dialog != nil || m.starting:
 		help = ""
 	case m.running:
-		help = "↑↓ PgUp PgDn журнал · f к концу · F2 скопировать журнал окна · q остановить скрипт"
+		help = "↑↓ журнал · f к концу · F2 копировать · q остановить"
+		if !m.follow && !m.logView.AtBottom() {
+			help = "Журнал не в конце · f к концу · F2 копировать · q остановить"
+		}
 		if !m.stopAsked.IsZero() && time.Since(m.stopAsked) > 20*time.Second {
 			help += " · k снять процесс"
 		}
 	default:
-		help = "enter или esc снова в меню · q выход · ↑↓ журнал · F2 скопировать журнал окна"
+		help = "Enter или Esc в меню · ↑↓ журнал · F2 копировать · q выход"
 	}
 	if help != "" && m.hasFolds() {
 		help = "клик ► / d детали · " + help
@@ -1302,7 +1316,7 @@ func (m model) viewFooter() string {
 			lines = append(lines, hint)
 		}
 	}
-	ver := styleAccent.Bold(true).Render(versionLabel()) + " "
+	ver := menuBlue.Render(versionLabel()) + " "
 	last := lines[len(lines)-1]
 	if gap := width - lipgloss.Width(last) - lipgloss.Width(ver); gap >= 2 {
 		lines[len(lines)-1] = last + strings.Repeat(" ", gap) + ver
