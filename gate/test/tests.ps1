@@ -107,6 +107,7 @@ function New-Sandbox {
     # Гейт проверяет только, что файлы обработок есть: открывает их подставная 1С, ей всё равно.
     [System.IO.File]::WriteAllText((Join-Path $dir 'tools\ВыполнитьПослеОбновления.epf'), 'fake', $utf8)
     [System.IO.File]::WriteAllText((Join-Path $dir 'tools\Канарейка.epf'), 'fake', $utf8)
+    [System.IO.File]::WriteAllText((Join-Path $dir 'tools\ДействияПослеОбновления.epf'), 'fake', $utf8)
 
     $settings = [ordered]@{
         File = (Join-Path $dir 'erp_temp_test')
@@ -433,6 +434,16 @@ function Check-DeployDowntime {
         Check ([Math]::Abs($after[0].downtimeSeconds - $Record.downtimeSec) -le 1) 'показанный простой отличается от интервала закрытия в deploy.json'
         Check (@($after | Where-Object downtimeSeconds -ne $after[0].downtimeSeconds).Count -eq 0) 'простой продолжает расти при открытой базе'
     }
+}
+
+function Use-ErpFakeAgent {
+    param([string]$sb)
+    $runScript = Join-Path $sb 'run.ps1'
+    $code = [IO.File]::ReadAllText($runScript).Replace('function Connect-TestBaseAgent {',
+        ('. "$PSScriptRoot\test\fakecom.ps1"' + [Environment]::NewLine + 'function Connect-TestBaseAgent {'))
+    $code = $code.Replace('$link.Connector = New-Object -ComObject V83.COMConnector',
+        '$link.Connector = New-FakeComConnector $env:CI_FAKE_COM')
+    [IO.File]::WriteAllText($runScript, $code, $utf8Bom)
 }
 
 function New-ReportingDeploySandbox {
@@ -831,7 +842,7 @@ function New-FakeGateRelease {
     # Подставной GitHub с релизами гейта для update.ps1 в песочнице: токен файлом DPAPI, прежний ci.exe, комплект-заглушка
     # (install.ps1 пишет, куда и как её позвали, и ci\run.ps1), ответы на адреса - в fake-http: релиз 20991231.000000 с
     # верной суммой, 20000101.000000 - с неверной, чужой тег. Возвращает токен и папку ответов.
-    param([string]$Sandbox, [string]$Name)
+    param([string]$Sandbox, [string]$Name, [switch]$FailInstall)
     New-Item -ItemType Directory -Path (Join-Path $Sandbox 'secrets') -Force | Out-Null
     $secret = 'tok-секрет-123'
     [System.IO.File]::WriteAllText((Join-Path $Sandbox 'secrets\github.txt'), (ConvertFrom-SecureString -SecureString (ConvertTo-SecureString $secret -AsPlainText -Force)))
@@ -841,6 +852,13 @@ function New-FakeGateRelease {
     New-Item -ItemType Directory -Path (Join-Path $kit 'ci') -Force | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $kit 'install.ps1'), ('param([string]$Target, [switch]$Unattended)' + "`r`n" + '[System.IO.File]::WriteAllText((Join-Path $Target "installed-marker.txt"), ("target=" + $Target + " unattended=" + [bool]$Unattended))'), $utf8Bom)
     [System.IO.File]::WriteAllText((Join-Path $kit 'ci\run.ps1'), '# Версия 20991231.000000.', $utf8Bom)
+    if ($FailInstall) {
+        $body = 'param([string]$Target, [switch]$Unattended)
+[IO.File]::WriteAllText((Join-Path $Target "ci.exe"), "new")
+[IO.File]::WriteAllText((Join-Path $Target "run.ps1"), "new")
+throw "имитация отказа"'
+        [IO.File]::WriteAllText((Join-Path $kit 'install.ps1'),$body,$utf8Bom)
+    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $workRoot ($Name + '.zip')
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
@@ -9661,7 +9679,18 @@ if ($env:CI_FAKE_HTTP) {
             foreach ($b in @($bin999, $bin2140, $binOther)) {
                 [System.IO.File]::WriteAllBytes((Join-Path $b 'ibcmd.exe'), [byte[]]@(0x4D, 0x5A))
             }
-            $foundBest = Get-GateIbcmdPath -V8Exe $v8NoIb -ExplicitPath '1c-ibcmd\bin\ibcmd.exe' -RootDir $dir
+            # Изолируем поиск от более свежей платформы, установленной на машине разработчика.
+            $oldPF = $env:ProgramFiles
+            $oldPF86 = ${env:ProgramFiles(x86)}
+            try {
+                $env:ProgramFiles = $dir
+                ${env:ProgramFiles(x86)} = $dir
+                $foundBest = Get-GateIbcmdPath -V8Exe $v8NoIb -ExplicitPath '1c-ibcmd\bin\ibcmd.exe' -RootDir $dir
+            }
+            finally {
+                $env:ProgramFiles = $oldPF
+                ${env:ProgramFiles(x86)} = $oldPF86
+            }
             Check ($foundBest -and (Test-Path -LiteralPath $foundBest -PathType Leaf) -and $foundBest.EndsWith('\gate-meta-ib-epf-and-fallback\1cv8\8.3.27.2140\bin\ibcmd.exe', [StringComparison]::OrdinalIgnoreCase)) ("ожидался ibcmd из 8.3.27.2140, получено: {0}" -f $foundBest)
             $explicitExe = Join-Path $dir 'custom-ibcmd.exe'
             [System.IO.File]::WriteAllBytes($explicitExe, [byte[]]@(0x4D, 0x5A))
@@ -10329,6 +10358,7 @@ $tests = @($tests) + @(. (Join-Path $here 'allowed-test-bases.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-no-transaction.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'extension-dump-clean.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'erp-update.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'review.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'install-migration-cleanup.tests.ps1'))
 foreach ($suite in 'telemetry-legacy','telemetry-sender','telemetry-ui','telemetry-entry','telemetry-other') {
     $tests = @($tests) + @(. (Join-Path $here ($suite + '.tests.ps1')))

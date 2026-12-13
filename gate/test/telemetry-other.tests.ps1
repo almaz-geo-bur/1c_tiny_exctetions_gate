@@ -108,11 +108,15 @@ exit CODE
                 $events = @(Read-TestEntryEvents $sb 'nightly')
                 $errors = @($events | Where-Object event -eq 'fail')
                 $last = [IO.File]::ReadAllText((Join-Path $sb 'nightly/last.json')) | ConvertFrom-Json
-                Check ($result.ExitCode -eq $code -and $last.exitCode -eq $code -and $last.verdict -eq $verdict) 'код или вердикт ночного скрипта изменился'
-                Check ($events[-2].event -eq 'warn' -and $events[-1].status -eq 'warning' -and $events[-1].exitCode -eq $code) 'нет предупреждения и его финального состояния'
                 if ($importFailure) {
+                    Check ($result.ExitCode -eq 1 -and $last.exitCode -eq 1 -and $last.verdict -eq 'RED' -and $last.baseVerdict -eq 'GREEN') 'успех запасного прогона скрыл сбой импорта'
+                    Check ($events[-1].status -eq 'failed' -and $events[-1].exitCode -eq 1) 'нет итоговой ошибки'
                     Check ($errors.Count -eq 1 -and $errors[0].stage -eq 'import' -and $errors[0].exitCode -eq 3) 'потеряна ошибка загрузки перед запасным прогоном'
-                } else { Check ($errors.Count -eq 0) 'жёлтый вердикт опубликован как ошибка' }
+                } else {
+                    Check ($result.ExitCode -eq $code -and $last.exitCode -eq $code -and $last.verdict -eq $verdict) 'код или вердикт ночного скрипта изменился'
+                    Check ($events[-2].event -eq 'warn' -and $events[-1].status -eq 'warning' -and $events[-1].exitCode -eq $code) 'нет предупреждения и его финального состояния'
+                    Check ($errors.Count -eq 0) 'жёлтый вердикт опубликован как ошибка'
+                }
             }
         }
     }

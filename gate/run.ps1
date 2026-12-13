@@ -174,6 +174,7 @@ param(
     [Parameter(ParameterSetName = 'Password', Mandatory = $true)]
     [string]$SavePassword,
 
+    [Parameter(DontShow)][string]$VerificationId = '',
     [Parameter(DontShow)][string]$ParentOperationId = ''
 )
 
@@ -2923,6 +2924,7 @@ if (Test-Path -LiteralPath $siteConfigPath) {
     }
     # ** Хлебников С.Ю. 20261202 конец
 }
+Assert-GateControlHost $cfg $Root
 
 . (Join-Path $Root 'ui.ps1')
 Initialize-Ui -Channel $UiChannel
@@ -5789,7 +5791,7 @@ if ($showMainMenu) {
             if (Test-Path -LiteralPath $erpMarkerDir -PathType Container) {
                 $erpReadyVers = @(Get-ChildItem -LiteralPath $erpMarkerDir -Filter 'temp-*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | ForEach-Object { $_.BaseName.Substring(5) })
             }
-            $erpProdHint = if ($erpReadyVers.Count -gt 0) { 'проверено на тестовой: {0}' -f ($erpReadyVers -join ', ') } else { 'сначала обновите и проверьте тестовую' }
+            $erpProdHint = if ($erpReadyVers.Count -gt 0) { 'сохранены отметки, сверю при выборе комплекта: {0}' -f ($erpReadyVers -join ', ') } else { 'сначала обновите и проверьте тестовую' }
             $menu.Add((New-MenuItem 'erpupdateprod' 'Обновить конфигурацию рабочей базы' $erpProdHint))
             $menu.Add((New-MenuItem 'comcheck' 'Проверка внешнего соединения (COM)' ('с {0}: как читаются расширения, только читает' -f $script:Base)))
             $menu.Add((New-MenuItem 'cmpext' 'Сравнить расширения' 'рабочая и temp'))
@@ -8731,7 +8733,7 @@ function Get-TestBaseSessions {
         foreach ($session in @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))) {
             $userName = ''
             try { $userName = [string]$session.userName } catch { $userName = '' }
-            $list.Add([pscustomobject]@{ Text = (Format-ClusterSession $session); User = $userName; IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false })
+            $list.Add([pscustomobject]@{ Text = (Format-ClusterSession $session); Id = [string]$session.SessionID; User = $userName; IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false })
         }
     }
     catch { $list.Add([pscustomobject]@{ Text = $_.Exception.Message; User = ''; IsDesigner = $false; IsError = $true }) }
@@ -8812,7 +8814,7 @@ function Stop-TestBaseSessions {
     # Конфигураторы не трогаются: в них могут быть несохранённые правки. С -Designers наоборот: завершаются
     # только конфигураторы (ответ «закрыть отсюда» перед началом прогона).
     # Возвращает строки для человека.
-    param($Link = $null, [switch]$Designers)
+    param($Link = $null, [switch]$Designers, [object[]]$Approved = @())
     $lines = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrEmpty($script:FileBase)) {
         $lines.Add('база файловая: завершать сеансы через агент сервера нечем')
@@ -8821,7 +8823,19 @@ function Stop-TestBaseSessions {
     if ($null -eq $Link) { $Link = Connect-TestBaseAgent }
     $target = Resolve-ClusterBase $Link $script:Base $adminUser $adminPassword
     $killed = 0
-    foreach ($session in @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))) {
+    $current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))
+    # Сначала проверить весь перечень. Завершаем именно эти объекты сеансов, без повторного запроса.
+    if ($Approved.Count) {
+        foreach ($session in $current) {
+            $id = [string]$session.SessionID
+            $user = [string]$session.userName
+            if (-not $id -or -not $user -or $session.AppID -eq 'Designer' -or
+                -not @($Approved | Where-Object { $_.Id -eq $id -and $_.User -ceq $user }).Count) {
+                throw 'Состав сеансов изменился. Автозавершение отменено, повторите проверку.'
+            }
+        }
+    }
+    foreach ($session in $current) {
         $description = Format-ClusterSession $session
         $isDesigner = ([string]$session.AppID -eq 'Designer')
         if ($Designers -and -not $isDesigner) { continue }
@@ -9933,7 +9947,7 @@ Set-StatRun $runId
 # Комплект только из внешних обработок: конфигурация базы не меняется. Проверки конфигуратором, канарейка
 # и самопроверка смотрят конфигурацию и расширения - им здесь проверять нечего. Обработку проверяет сам
 # режим regepf: после записи она подключается, как её подключает БСП, создаются объект и формы.
-$processingOnly = ($kitItems.Count -eq 0 -and $kitProcessings.Count -gt 0)
+$processingOnly = ($kitItems.Count -eq 0 -and $kitProcessings.Count -gt 0 -and -not ($FullCheckConfig -or $FullUnitTests))
 $processingOnlyText = 'комплект только из внешних обработок: конфигурация и расширения не менялись, обработку проверила запись в справочник'
 $processingUnitTests = [string[]]@()
 if ($processingOnly -and $runUnitTests) { $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings }
@@ -10133,9 +10147,11 @@ else {
         Add-PrepLine ("в {0} есть сеансы: {1}" -f $script:Base, $prepOthers.Count) 'Yellow'
         foreach ($entry in $prepOthers) { Add-PrepLine ('  ' + $entry.Text) 'Yellow' }
 
+        $script:AutoApprovedSessions = @()
         $choice = $sessionPolicy
         if ($choice -eq 'Ask') {
             if ($prepErrors.Count -eq 0 -and (Test-AutoTerminateTempSessions -Sessions $prepOthers -Patterns $autoTerminateTempUsers)) {
+                $script:AutoApprovedSessions = @($prepOthers)
                 $matchedUsers = @($prepOthers | ForEach-Object { ([string]$_.User).Trim() } | Sort-Object -Unique)
                 $choice = 'Terminate'
                 Add-PrepLine ("в {0} только разрешённые для автозавершения сеансы ({1}): ставлю блокировку на {2} ч и завершаю их автоматически; блокировку сниму после обновления" -f $script:Base, ($matchedUsers -join ', '), $tempSessionLockHours) 'Cyan'
@@ -10153,7 +10169,7 @@ else {
                     # Список не прочитался - это не «никого нет», ждём дальше. Конфигуратор тоже считается.
                     if (@($nowSessions | Where-Object { $_.IsError }).Count -gt 0) { return '' }
                     if ($nowSessions.Count -eq 0) { return 'empty' }
-                    if (@($nowSessions | Where-Object { $_.IsDesigner }).Count -eq 0 -and (Test-AutoTerminateTempSessions -Sessions $nowSessions -Patterns $autoTerminateTempUsers)) { return 'auto' }
+                    if (@($nowSessions | Where-Object { $_.IsDesigner }).Count -eq 0 -and (Test-AutoTerminateTempSessions -Sessions $nowSessions -Patterns $autoTerminateTempUsers)) { $script:AutoApprovedSessions = @($nowSessions); return 'auto' }
                     Update-UiSessionList -Lines @($nowSessions | ForEach-Object { $_.Text }) -Header ($sessionHeader -f $script:Base, $nowSessions.Count)
                     if ($nowSessions.Count -ne $script:PrepLastCount) {
                         $script:PrepLastCount = $nowSessions.Count
@@ -10197,17 +10213,20 @@ else {
                     @('/DisableStartupDialogs', '/DisableStartupMessages')
                 Add-PrepLine 'UnlockCode пустой: на этот прогон взят код разрешения входа по умолчанию; задай свой в Настройки, Базы, UnlockCode'
             }
+            $lockedForStop = $false
             if ($null -eq $prepTarget) {
                 Add-PrepLine 'блокировку начала сеансов поставить не смог (нет входа в свойства базы, см. выше): сеансы могут вернуться' 'Yellow'
             }
             else {
-                try { Add-PrepLine (Set-TestBaseSessionLock -Target $prepTarget -Code $lockCode -Hours $tempSessionLockHours) 'Green' }
+                try { Add-PrepLine (Set-TestBaseSessionLock -Target $prepTarget -Code $lockCode -Hours $tempSessionLockHours) 'Green'; $lockedForStop = ($script:TestLockState.Expected.Count -gt 0) }
                 catch { Add-PrepLine ("блокировку начала сеансов поставить не смог: {0}. Сеансы могут вернуться" -f $_.Exception.Message) 'Yellow' }
             }
             if ($choice -eq 'Terminate') {
-                foreach ($line in @(Stop-TestBaseSessions -Link $prepLink)) { Add-PrepLine $line }
+                if ($script:AutoApprovedSessions.Count -and -not $lockedForStop) { throw 'Автозавершение отменено. Не удалось запретить новые сеансы.' }
+                foreach ($line in @(Stop-TestBaseSessions -Link $prepLink -Approved $script:AutoApprovedSessions)) { Add-PrepLine $line }
             }
-            $leftSessions = @(Get-TestBaseSessions $prepLink | Where-Object { -not $_.IsError })
+            $leftSessions = @(Get-TestBaseSessions $prepLink)
+            if ($script:AutoApprovedSessions.Count -and $leftSessions.Count) { throw 'После автозавершения остались сеансы или не удалось прочитать их список.' }
             if ($leftSessions.Count -eq 0) { Add-PrepLine ("в {0} сеансов больше нет" -f $script:Base) 'Green' }
             else {
                 foreach ($entry in $leftSessions) { Add-PrepLine ('осталось: ' + $entry.Text) 'Yellow' }
@@ -11290,9 +11309,28 @@ function Write-RunSummary {
     if ($null -ne $script:ResumeRun) {
         $resumeInfo = [pscustomobject]@{ from = $script:ResumeRun.PrevName; root = [string]$script:RunState.root; start = $script:ResumeRun.Start; startTitle = [string]$script:ResumeRun.StartRow.Title }
     }
+    $erpChecksComplete = $false
+    if ($VerificationId -and $null -ne $script:RunState) {
+        $erpChecksComplete = [bool](Get-Setting $cfg 'RunCheckConfig' $true)
+        $requiredPhases = @('checks','selfcheck','canary')
+        if ($unitTestExtensions.Count) { $requiredPhases += 'unittests' }
+        foreach ($phase in $requiredPhases) {
+            $entry = $script:RunState.phases[$phase]
+            if ($null -eq $entry -or $entry.state -ne 'done' -or $entry.from -ne $runId) { $erpChecksComplete = $false }
+        }
+    }
     $summary = [pscustomobject]@{
         runId       = $runId
         baseKey     = $baseKey
+        server      = $script:Server
+        verificationId = $VerificationId
+        erpChecksComplete = [bool]$erpChecksComplete
+        checkedExtensionNames = if ($processingOnly -or $SkipChecks -or -not (Get-Setting $cfg 'RunCheckConfig' $true)) {
+            @()
+        } elseif ($checkOnly.Count) { @($checkOnly) } else { '*' }
+        processingOnly = [bool]$processingOnly
+        fullCheckConfig = [bool]$FullCheckConfig
+        fullUnitTests = [bool]$FullUnitTests
         kit         = $Kit
         kitItems    = @($kitItems | ForEach-Object { [pscustomobject]@{ name = $_.Name; kind = $_.Kind; version = $_.Version; source = $_.Source; label = $_.Label; path = $_.Path; wasInBase = $_.WasInBase; loadTried = [bool]$_.LoadTried; touched = [bool]$_.Touched; loaded = [bool]$_.Loaded } })
         kitSource   = $KitSource
@@ -11318,6 +11356,7 @@ function Write-RunSummary {
     $text.Add(("Комплект: {0}" -f $Kit))
     if ($KitSource) { $text.Add(("Откуда комплект: {0}" -f $KitSource)) }
     $text.Add(("Вердикт: {0}" -f $verdict))
+    if ($processingOnly) { $text.Add('Проверены только обработки. Для выпуска расширений нужен полный прогон.') }
     if ($null -ne $resumeInfo) { $text.Add(("Продолжение прогона {0} с «{1}»: шаги раньше взяты из прежних прогонов готовыми (помечены «из прогона»)" -f $resumeInfo.from, $resumeInfo.startTitle)) }
     $text.Add('')
     if ($script:PrepLines.Count -gt 0) {

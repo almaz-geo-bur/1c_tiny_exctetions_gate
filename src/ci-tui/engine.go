@@ -231,10 +231,11 @@ func (e *engine) requestStop() error {
 }
 
 // kill - если движок не реагирует на просьбу.
-func (e *engine) kill() {
-	if e.cmd != nil && e.cmd.Process != nil {
-		_ = e.cmd.Process.Kill()
+func (e *engine) kill() error {
+	if e == nil || e.cmd == nil || e.cmd.Process == nil {
+		return fmt.Errorf("процесс ещё не запущен")
 	}
+	return e.cmd.Process.Kill()
 }
 
 func (e *engine) cleanup() {

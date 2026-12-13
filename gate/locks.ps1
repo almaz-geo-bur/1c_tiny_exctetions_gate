@@ -15,6 +15,7 @@ function Get-GateSessionSettings {
 function New-GateLockState {
     return @{
         JobsSet = $false
+        JobsUncertain = $false
         Before = $null
         Expected = @()
         # Метка запуска в сообщении блокировки: его видят пользователи, поэтому она короткая.
@@ -123,6 +124,8 @@ function Restore-GateLocks {
         $changes.Add('блокировку регламентных заданий')
     }
     # Даже при потере ответа на снятие нельзя сбросить повторно включённый кем-то запрет регламентных.
+    if ($jobs) { $State.JobsUncertain = $true }
+    if (-not [bool]$infoBase.ScheduledJobsDenied -and -not $jobs) { $State.JobsUncertain = $false }
     $State.JobsSet = $false
     if (-not $changes.Count) { return }
     try {
@@ -139,5 +142,6 @@ function Restore-GateLocks {
     }
     $State.Expected = @()
     if ($jobs -and [bool]$check.ScheduledJobsDenied) { throw 'запрет регламентных заданий по-прежнему включён, проверьте его в консоли кластера' }
+    if ($jobs) { $State.JobsUncertain = $false }
     return ($changes -join ' и ')
 }

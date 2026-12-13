@@ -136,7 +136,7 @@ function New-DeliverySandbox {
 # Заглушка гейта для приёмки: как у «Загрузить из git», плюс обработки комплекта (папки выгрузок и файлы целиком,
 # ссылка карточки - из .gate.json) и режим из stub-mode.txt: GREEN (по умолчанию), RED, CRASH (прогон оборвался - без итога).
 $script:DeliveryRunStub = @'
-param([string]$Kit = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
+param([string]$VerificationId='', [string]$Kit = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '')
 $dir = Join-Path $PSScriptRoot ('runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
 $mode = 'GREEN'
@@ -168,9 +168,12 @@ if ($Kit) {
 }
 [System.IO.File]::WriteAllLines((Join-Path $dir 'stub.txt'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($true)))
 if ($mode -eq 'CRASH') { Write-Host 'заглушка гейта: прогон оборвался'; exit 1 }
-$verdict = @{ verdict = $mode; runId = (Split-Path -Leaf $dir); kitDecision = ''; kitItems = $items; kitProcessings = $procs }
+$verdict = @{ verdict = $mode; verificationId=$VerificationId; kitSource=$KitSource; server='fake'; baseKey='erp_temp_test'; runId = (Split-Path -Leaf $dir); kitDecision = ''; kitItems = $items; kitProcessings = $procs }
 [System.IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 4), (New-Object System.Text.UTF8Encoding($true)))
 Write-Host ('заглушка гейта: прогон записан, ' + $mode)
+if ($mode -eq 'RED') { exit 1 }
+if ($mode -eq 'YELLOW') { exit 2 }
+exit 0
 '@
 
 function Get-DeliveryStates {

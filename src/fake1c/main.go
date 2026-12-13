@@ -584,11 +584,14 @@ func client(sc scenario, args []string, state map[string]int) int {
 			fmt.Sprintf("deferred_pending=%d", u.DeferredPending),
 			fmt.Sprintf("deferred_errors=%d", u.DeferredErrors),
 		}
+		if action == "deferred" && u.DeferredErrors == 0 && u.DeferredPending == 0 {
+			lines = append(lines, "deferred_complete=1")
+		}
 		if action == "confirmlegality" {
 			lines = append(lines, "legality=confirmed")
 		}
 		if target != "" {
-			if treeVer == "" || treeVer == target {
+			if cfgVer == target && (treeVer == "" || treeVer == target) {
 				lines = append(lines, "version_match=1")
 			} else {
 				lines = append(lines, "version_match=0")

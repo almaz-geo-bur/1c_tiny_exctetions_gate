@@ -934,8 +934,12 @@ function Clear-ProdLocks {
                 Write-Line ('  ' + $downtime)
                 Write-RunLog $downtime
             }
+            if ($state.JobsUncertain) {
+                $script:DeployJobsReport = 'снятие не подтверждено, требуется проверка'
+                Write-Line 'Снятие запрета регламентных заданий не подтверждено. Запись оставлена в locks.json.' 'Red'
+            }
             Save-ProdLockFile
-            Complete-DeployPipelineStep -Id unlock -Status $(if ($state.Expected.Count -or $state.JobsSet -or $lockWarnings.Count) { 'failed' } else { 'done' })
+            Complete-DeployPipelineStep -Id unlock -Status $(if ($state.Expected.Count -or $state.JobsSet -or $state.JobsUncertain -or $lockWarnings.Count) { 'failed' } else { 'done' })
             return
         }
         catch {
@@ -981,11 +985,31 @@ function ConvertFrom-LockJson {
     return $out
 }
 
+function Test-ProcessingOnlyProof {
+    param($Proof)
+    if ($null -eq $Proof) { return $false }
+    $flag = Get-JsonValue $Proof 'processingOnly' $null
+    if ($null -ne $flag) { return [bool]$flag }
+    # Старые прогоны не писали признак сокращённой проверки.
+    return (@(Get-JsonValue $Proof 'kitProcessings' @() | Where-Object { $_ }).Count -gt 0 -and
+        @(Get-JsonValue $Proof 'kitItems' @() | Where-Object { $_ }).Count -eq 0 -and
+        @(Get-JsonValue $Proof 'steps' @() | Where-Object { $_.name -eq 'Проверки конфигуратором, канарейка, самопроверка' }).Count -gt 0)
+}
+
+function Save-DeployJournalFile {
+    param([string]$Path, $Record)
+    $temp = $Path + '.tmp'
+    [System.IO.File]::WriteAllText($temp, (ConvertTo-Json -InputObject $Record -Depth 6), $Utf8Bom)
+    # [NullString]::Value - без резервной копии: $null PowerShell передал бы пустой строкой.
+    if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($temp, $Path, [NullString]::Value) }
+    else { [System.IO.File]::Move($temp, $Path) }
+}
+
 function Save-ProdLockFile {
     $lockFile = Join-Path $script:RunDir 'locks.json'
     $state = $script:ProdLockState
     try {
-        if ($null -eq $state -or (-not $state.Expected.Count -and -not $state.JobsSet)) {
+        if ($null -eq $state -or (-not $state.Expected.Count -and -not $state.JobsSet -and -not $state.JobsUncertain)) {
             if (Test-Path -LiteralPath $lockFile) { Remove-Item -LiteralPath $lockFile -Force }
             return
         }
@@ -995,12 +1019,16 @@ function Save-ProdLockFile {
         $identity = ''
         if ($null -ne $deployTarget) { $identity = [string]$deployTarget.Identity }
         $record = [ordered]@{
-            base = $script:ProdBase; target = $identity; pid = $PID; processStart = $processStart; marker = $state.Marker; jobsSet = [bool]$state.JobsSet
+            base = $script:ProdBase; target = $identity; pid = $PID; processStart = $processStart; marker = $state.Marker
+            jobsSet = [bool]($state.JobsSet -or $state.JobsUncertain); jobsUncertain = [bool]$state.JobsUncertain
             before = (ConvertTo-LockJson $state.Before); expected = @(foreach ($one in $state.Expected) { ConvertTo-LockJson $one })
         }
         Save-DeployJournalFile -Path $lockFile -Record $record
     }
-    catch { Write-RunLog ('locks.json не записался: ' + $_.Exception.Message) }
+    catch {
+        Write-RunLog ('locks.json не записался: ' + $_.Exception.Message)
+        if ($ErpUpdateProd) { throw }
+    }
 }
 
 function Resolve-InterruptedLocks {
@@ -1011,7 +1039,12 @@ function Resolve-InterruptedLocks {
     param([switch]$ReadOnly)
     if (-not (Test-Path -LiteralPath $deployRoot)) { return 0 }
     $found = 0
-    foreach ($dir in @(Get-ChildItem -LiteralPath $deployRoot -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name)) {
+    $dirs = @(Get-ChildItem -LiteralPath $deployRoot -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}$' })
+    $erpRoot = Join-Path $deployRoot 'erp-update'
+    if (Test-Path -LiteralPath $erpRoot -PathType Container) {
+        $dirs += @(Get-ChildItem -LiteralPath $erpRoot -Directory -Filter 'run-*')
+    }
+    foreach ($dir in @($dirs | Sort-Object Name)) {
         $lockFile = Join-Path $dir.FullName 'locks.json'
         if (-not (Test-Path -LiteralPath $lockFile)) { continue }
         if ($dir.FullName -eq $script:RunDir) { continue }
@@ -1062,8 +1095,8 @@ function Resolve-InterruptedLocks {
             continue
         }
         Show-UiTitle -Text ("Прерванное обновление {0} оставило на {1} блокировки" -f $dir.Name, $script:ProdBase) -Kind 'bad' -More (@($own.ToArray()) + @($foreign.ToArray()))
-        if ($ReadOnly) { Write-Line '  только просмотр: не снимаю. Снять - обычным запуском обновления рабочей.' 'Yellow'; continue }
         $found++
+        if ($ReadOnly) { Write-Line '  только просмотр: не снимаю. Снять - обычным запуском обновления рабочей.' 'Yellow'; continue }
         if (-not (Test-UiCanAsk)) { Write-Line '  не снимаю: спросить некого. Снять - консоль кластера или deploy в меню гейта.' 'Yellow'; continue }
         $release = Confirm-Ui -Question ("Снять блокировки {0}, оставленные прерванным обновлением {1}: {2}?" -f $script:ProdBase, $dir.Name, ($own -join '; ')) -Yes 'Да, снять' -No 'Нет, оставить' -DefaultNo
         if ($release -ne $true) { Write-Line '  оставил как есть. Снять потом - этим же вопросом при следующем запуске или в консоли кластера.' 'Yellow'; continue }
@@ -1150,6 +1183,7 @@ if ($Resume) {
     if ($otherModes.Count) { throw 'Продолжение обновления запускается отдельным ключом -Resume.' }
 }
 $cfg = Read-DeployConfig
+Assert-GateControlHost $cfg $Root -Deploy
 # ** Хлебников С.Ю. 20261124 Один журнал на вызов из меню, CMD или планировщика. Код возврата сохраняется.
 . (Join-Path $Root 'operations.ps1')
 $script:GateOperation = $OperationContext
@@ -1448,7 +1482,7 @@ if ($viewOnly) {
     if ($ManualLocks) { $viewName = 'locks' }
     # ** Хлебников С.Ю. 20261120 Закрыть и открыть базу: журнал - deploy\close\run.log, там же файл закрытия и history.log.
     if ($CloseBase -or $OpenBase) { $viewName = 'close' }
-    if ($CompareExtensions) { $viewName = 'compare-ext' } elseif ($CompareProcessings) { $viewName = 'compare-epf' } elseif ($ProdPreCheck) { $viewName = 'precheck' } elseif ($ComCheck) { $viewName = 'comcheck' } elseif ($GitExport -or $GitImport -or $GitProd -or $GitTypical) { $viewName = 'git' } elseif ($Delivery) { $viewName = 'delivery' } elseif ($ErpUpdateTemp -or $ErpUpdateProd) { $viewName = Join-Path 'erp-update' ('run-' + $runId) }
+    if ($CompareExtensions) { $viewName = 'compare-ext' } elseif ($CompareProcessings) { $viewName = 'compare-epf' } elseif ($ProdPreCheck) { $viewName = 'precheck' } elseif ($ComCheck) { $viewName = 'comcheck' } elseif ($GitExport -or $GitImport -or $GitProd -or $GitTypical) { $viewName = 'git' } elseif ($Delivery) { $viewName = 'delivery' } elseif ($ErpUpdateTemp -or $ErpUpdateProd) { $viewName = Join-Path 'erp-update' ('run-' + $runId + '-' + $PID) }
     $script:RunDir = Join-Path $deployRoot $viewName
     New-Item -ItemType Directory -Path $script:RunDir -Force | Out-Null
     $script:RunLogPath = Join-Path $script:RunDir 'run.log'
@@ -8837,7 +8871,13 @@ if ($ErpUpdateTemp -or $ErpUpdateProd) {
     if (-not $ErpUpdateUnattended -and -not (Test-UiCanAsk)) { throw 'обновление типовой конфигурации запускается из консоли или ci.exe (без человека - с ключом -ErpUpdateUnattended)' }
     . (Join-Path $Root 'github.ps1')
     . (Join-Path $Root 'erp-update.ps1')
-    $erpCode = if ($ErpUpdateTemp) { Invoke-ErpUpdateTemp -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended } else { Invoke-ErpUpdateProd -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended }
+    try { $deployGuard = [IO.File]::Open((Join-Path $deployRoot 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { throw 'Каталог обновлений занят или недоступен. Обновление ERP не начато.' }
+    try {
+        if (Test-Path -LiteralPath (Join-Path $deployRoot 'prepared.json')) { throw 'Сначала завершите или отмените подготовленное обновление.' }
+        $erpCode = if ($ErpUpdateTemp) { Invoke-ErpUpdateTemp -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended } else { Invoke-ErpUpdateProd -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended }
+    }
+    finally { $deployGuard.Dispose() }
     Set-DeployReportResult $(if ($erpCode -ne 0) { 'failed' } else { 'completed' })
     exit $erpCode
 }
@@ -9507,15 +9547,6 @@ function Assert-ResumeInstalled {
     }
 }
 
-function Save-DeployJournalFile {
-    param([string]$Path, $Record)
-    $temp = $Path + '.tmp'
-    [System.IO.File]::WriteAllText($temp, (ConvertTo-Json -InputObject $Record -Depth 6), $Utf8Bom)
-    # [NullString]::Value - без резервной копии: $null PowerShell передал бы пустой строкой.
-    if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($temp, $Path, [NullString]::Value) }
-    else { [System.IO.File]::Move($temp, $Path) }
-}
-
 function Save-DeployJournal {
     # Журнал этого запуска: что выбрано, стадия каждого объекта, резервные копии, хеш-суммы до и после.
     param([string]$Step = '')
@@ -9940,7 +9971,10 @@ else {
         if ($decision -eq 'rolledBack' -or $decision -eq 'rollbackFailed') {
             $advice.Add([pscustomobject]@{ Kind = 'dont'; Text = 'комплект последнего прогона откатили: в temp сейчас не то, что проверял гейт. Сначала прогон гейта заново' })
         }
-        if ($verdict -eq 'GREEN') {
+        if (Test-ProcessingOnlyProof $lastVerdict) {
+            $advice.Add([pscustomobject]@{ Kind = 'dont'; Text = 'проверены только обработки. Для выпуска расширений нужен полный прогон' })
+        }
+        elseif ($verdict -eq 'GREEN') {
             $advice.Add([pscustomobject]@{ Kind = 'do'; Text = 'гейт зелёный: можно обновлять. Перед этим пройти сценарий проверки на temp, если он есть' })
         }
         elseif ($verdict -eq 'YELLOW' -and $gateAccepted) {
@@ -10505,6 +10539,21 @@ else {
     elseif ($selected.Count -gt 0) { Write-Line ("Обновляю в {0}: {1}" -f $script:ProdBase, (@($selected | ForEach-Object { $_.Name }) -join ', ')) 'Cyan' }
     if ($selectedProcessings.Count -gt 0) { Write-Line ("Внешние обработки в {0}: {1}" -f $script:ProdBase, (@($selectedProcessings | ForEach-Object { $_.ObjName }) -join ', ')) 'Cyan' }
 
+    if ($selected.Count -and (Test-ProcessingOnlyProof $lastVerdict)) {
+        throw 'Проверены только обработки. Для выпуска расширений нужен полный прогон тестовой базы.'
+    }
+    if ($null -ne $lastVerdict) {
+        $checkedServer = [string](Get-JsonValue $lastVerdict 'server' '')
+        if ($checkedServer -and $checkedServer -ine $script:Server) { throw 'Прогон выполнен на другом сервере.' }
+        if ($selected.Count -and $lastVerdict.PSObject.Properties['checkedExtensionNames']) {
+            $scope = @($lastVerdict.checkedExtensionNames)
+            foreach ($targetEntry in $selected) {
+                if ('*' -notin $scope -and $targetEntry.Name -notin $scope) {
+                    throw ("Для выпуска {0} нужен полный прогон. Расширение не входило в проверку конфигуратором." -f $targetEntry.Name)
+                }
+            }
+        }
+    }
     # ** Хлебников С.Ю. 20261120 Что проверил прогон (#27): хеш-суммы temp на конец его проверок (checkedState в
     # verdict.json) против того, что сейчас уходит в рабочую. Разошлось - это другой комплект: риск, вопрос заново.
     # Снимка нет (старый прогон, «как есть», COM не прочитался) - честная отметка, не риск.
@@ -10552,11 +10601,20 @@ else {
             if ($mismatch.Count -gt 0) {
                 $gateRisks.Add(("состав расходится с проверенным прогоном {0}: {1}" -f $lastRun.Name, ($mismatch -join '; ')))
                 foreach ($line in $mismatch) { Write-Line ('  ' + $line) 'Yellow' }
+                if ($lastVerdict.PSObject.Properties['checkedExtensionNames']) {
+                    throw 'Изменился проверенный комплект. Для выпуска нужен полный прогон актуального состава.'
+                }
             }
             if ($unconfirmed.Count -gt 0) { $checkedNote = ("совпадение с проверенным не установлено (хеш не прочитан): {0}" -f ($unconfirmed -join ', ')) }
             elseif ($mismatch.Count -eq 0 -and ($selected.Count + @($selectedProcessings).Count) -gt 0) { Write-Line ("  состав совпадает с проверенным прогоном {0}" -f $lastRun.Name) 'Green' }
         }
-        if ($checkedNote) { Write-Line ('  ' + $checkedNote) 'Yellow'; $ciLines.Add(($checkedNote + '.')) }
+        if ($checkedNote) {
+            Write-Line ('  ' + $checkedNote) 'Yellow'
+            $ciLines.Add(($checkedNote + '.'))
+            if ($selected.Count -and $lastVerdict.PSObject.Properties['processingOnly']) {
+                throw 'Состав расширений не подтверждён. Для выпуска нужен полный прогон и читаемые контрольные суммы.'
+            }
+        }
     }
     # ** Хлебников С.Ю. 20261120 конец
 
@@ -10565,7 +10623,7 @@ else {
     if ($gateRisks.Count -gt 0) {
         $question = "Обновить {0}, хотя {1}? Красное из гейта попадёт в отчёт с пометкой «проверить работоспособность»." -f $script:ProdBase, ($gateRisks -join '; ')
         if ($Prepare) { $question = "Готовить обновление {0}, хотя {1}? Новые версии загрузятся в конфигурацию рабочей (без применения)." -f $script:ProdBase, ($gateRisks -join '; ') }
-        $sure = Confirm-Ui -Question $question -Yes 'Да, обновлять' -No 'Нет, выйти'
+        $sure = Confirm-Ui -Question $question -Yes 'Да, обновлять' -No 'Нет, выйти' -DefaultNo
         if ($sure -ne $true) { Set-DeployReportResult 'cancelled' -Show -Text 'Выход, ничего не обновлял.'; exit 0 }
         $riskAccepted = $true
         Write-RunLog ('Обновление несмотря на: ' + ($gateRisks -join '; '))
@@ -11434,7 +11492,7 @@ if (-not $failed -and @('1', '2') -contains [string]$mode -and $selected.Count -
         if (-not $tempAfterTake.Ok) { continue }
         if ($hashBefore -ne $hashAfter) { $movedInTemp.Add([string]$takenEntry.Name) }
     }
-    if (-not $tempAfterTake.Ok) { Write-Line ("  хеш-суммы {0} после выгрузки не перечитаны: {1}" -f $script:TempBase, $tempAfterTake.Error) 'Yellow' }
+    if (-not $tempAfterTake.Ok) { throw ("Не удалось подтвердить состав {0} после выгрузки. Обновление остановлено. {1}" -f $script:TempBase, $tempAfterTake.Error) }
     if ($movedInTemp.Count -gt 0) {
         Write-Line ("[FAIL] {0} изменили в {1} во время обновления (хеш-сумма другая, чем при сверке): {2}. В рабочую не гружу - запусти обновление заново." -f ($movedInTemp -join ', '), $script:TempBase, $script:ProdBase) 'Red'
         Write-RunLog ('temp изменён во время обновления: ' + ($movedInTemp -join ', '))

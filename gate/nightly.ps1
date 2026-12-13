@@ -40,6 +40,10 @@ $TaskName = 'ci-gate-nightly'
 $nightlyDir = Join-Path $Root 'nightly'
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)
 
+if (Test-Path -LiteralPath (Join-Path $Root 'stand-only.psd1')) {
+    throw 'Для локального стенда ночное задание отключено. Запустите отдельную проверку вне окна восстановления.'
+}
+$importFailed = $false
 $cfg = @{}
 $configPath = Join-Path $Root 'config.psd1'
 if (Test-Path -LiteralPath $configPath) { $cfg = Import-PowerShellDataFile -LiteralPath $configPath }
@@ -56,6 +60,9 @@ if (Test-Path -LiteralPath $siteConfigPath) {
         if (-not $cfg.ContainsKey($siteKey) -or $ownEmpty) { $cfg[$siteKey] = $siteConfig[$siteKey] }
     }
 }
+
+. (Join-Path $Root 'common.ps1')
+Assert-GateControlHost $cfg $Root
 
 function Get-NightlySetting {
     param([string]$Key, $Default)
@@ -140,7 +147,7 @@ if (Test-Path -LiteralPath (Join-Path $Root 'common.ps1')) { . (Join-Path $Root 
 . (Join-Path $Root 'operations.ps1')
 . (Join-Path $Root 'operation-report.ps1')
 
-$nightlyBlockingOps = @('run', 'run-resume', 'GitImport', 'GitExport', 'Deploy', 'Prepare', 'ApplyPrepared', 'Delivery', 'tests', 'nightly')
+$nightlyBlockingOps = @('run', 'run-resume', 'GitImport', 'GitExport', 'Deploy', 'Prepare', 'ApplyPrepared', 'Rollback', 'Resume', 'ErpUpdateTemp', 'ErpUpdateProd', 'erp-update-temp', 'erp-update-prod', 'Delivery', 'tests', 'nightly')
 
 function Test-NightlyPidAlive {
     param([string]$PidText, [string]$StartText = '')
@@ -397,7 +404,6 @@ if (Test-Path -LiteralPath $runsRoot) { foreach ($dir in @(Get-ChildItem -Litera
 $output = @()
 $exitCode = 0
 $gitRan = $false
-$importFailed = $false
 $mode = 'Текущее состояние базы'
 $commit = ''
 $importRun = ''
@@ -413,6 +419,7 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
     Write-OperationEvent $nightOperation 'step' @{title='Загрузка из Git'}
     $output += @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'deploy.ps1') -GitImport -GitUnattended -FullUnitTests -FullCheckConfig @childArguments 2>&1)
     $exitCode = $LASTEXITCODE
+    $importFailed = $true
     $ErrorActionPreference = 'Stop'
     if (Test-Path -LiteralPath $importFile) {
         try {
@@ -424,12 +431,12 @@ if ($extensionsRepo -and (Test-Path -LiteralPath (Join-Path $Root 'deploy.ps1'))
                 if ($import.PSObject.Properties['run']) { $importRun = [string]$import.run }
             }
             $output += ('Загрузка из git: {0}' -f [string]$import.note)
+            $importFailed = (-not $gitRan -and $exitCode -ne 0)
         }
         catch { $output += ('Не удалось прочитать итог загрузки из Git. Проверьте файл {0} и вывод импорта в {1}. {2}' -f $importFile, $logFile, $_.Exception.Message) }
     }
     else { $output += 'Загрузка из git не дошла до итога (см. вывод выше): ночной прогон - «как есть».' }
-    if (-not $gitRan -and $exitCode -ne 0) {
-        $importFailed = $true
+    if ($importFailed) {
         Write-OperationEvent $nightOperation 'fail' @{stage='import';status='failed';exitCode=$exitCode}
     }
 }
@@ -458,12 +465,20 @@ if (Test-Path -LiteralPath $runsRoot) {
         }
     }
 }
+$baseVerdict = $verdict
+if ($importFailed) {
+    $mode = 'Ошибка загрузки из Git. Отдельно проверено текущее состояние базы'
+    $verdict = 'RED'
+    $exitCode = 1
+}
 $record = [ordered]@{
     time     = $started.ToString('yyyy-MM-dd HH:mm:ss')
     finished = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
     runId    = $runId
     verdict  = $verdict
     mode     = $mode
+    importFailed = $importFailed
+    baseVerdict = $baseVerdict
     commit   = $commit
     exitCode = $exitCode
     log      = $logFile
@@ -484,7 +499,7 @@ exit $exitCode
     throw
 } finally {
     if ($nightOutcome -eq 'warning') { Write-OperationEvent $nightOperation 'warn' @{status='warning';exitCode=$exitCode} }
-    if ($nightOutcome -eq 'failed') { Write-OperationEvent $nightOperation 'fail' @{status='failed';exitCode=$exitCode} }
+    if ($nightOutcome -eq 'failed' -and -not $importFailed) { Write-OperationEvent $nightOperation 'fail' @{status='failed';exitCode=$exitCode} }
     $fields = @{status=$nightOutcome;exitCode=$exitCode}
     if ($runId) {
         $fields['run'] = $runId

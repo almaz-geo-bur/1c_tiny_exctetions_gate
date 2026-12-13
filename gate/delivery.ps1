@@ -1448,6 +1448,8 @@ function Invoke-DeliveryVerifyRun {
     # Прогон гейта на temp как есть (всё уже загружено, итога нет): -KitSource - тот же коммит.
     param($D, $State, $Setup, [string]$Commit)
     $runArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $Root 'run.ps1')), '-KitSource', ('"git {0}@{1}"' -f $Setup.Repo, $Commit), '-KitBranch', ('"{0}"' -f $Setup.Branch), '-OnSessions', 'Continue')
+    $verificationId = [guid]::NewGuid().ToString('N')
+    $runArgs += @('-VerificationId', $verificationId, '-OnNotGreen', 'Keep')
     if ($Config) { $runArgs += @('-Config', ('"{0}"' -f $Config)) }
     if ($UiChannel) { $runArgs += @('-UiChannel', ('"{0}"' -f $UiChannel)) }
     $before = @{}
@@ -1458,10 +1460,19 @@ function Invoke-DeliveryVerifyRun {
     $null = $process.Handle
     $process.WaitForExit()
     Test-UiStop
-    $fresh = @()
-    if (Test-Path -LiteralPath $runsRoot) { $fresh = @(Get-ChildItem -LiteralPath $runsRoot -Directory | Where-Object { -not $before.ContainsKey($_.Name) -and $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name | Select-Object -Last 1) }
-    if ($fresh.Count -eq 0) { return [pscustomobject]@{ outcome = 'nostart'; run = ''; note = 'прогон проверки не начался' } }
-    return [pscustomobject]@{ outcome = 'verified'; run = $fresh[0].Name; note = 'проверка temp как есть' }
+    foreach ($dir in @(Get-ChildItem -LiteralPath $runsRoot -Directory -ErrorAction SilentlyContinue)) {
+        if ($before.ContainsKey($dir.Name) -or $dir.Name -notmatch '^\d{8}-\d{6}$') { continue }
+        $file = Join-Path $dir.FullName 'verdict.json'
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        try { $v = [IO.File]::ReadAllText($file) | ConvertFrom-Json } catch { continue }
+        if ((Get-JsonValue $v 'verificationId' '') -cne $verificationId) { continue }
+        $codes = @{ GREEN=0; RED=1; YELLOW=2 }
+        if ($v.runId -ne $dir.Name -or $v.kitSource -cne ("git {0}@{1}" -f $Setup.Repo,$Commit) -or
+            $v.server -ine $script:Server -or $v.baseKey -ine $script:TempBase -or
+            -not $codes.ContainsKey($v.verdict) -or $codes[$v.verdict] -ne $process.ExitCode) { break }
+        return [pscustomobject]@{ outcome = 'verified'; run = $dir.Name; note = 'проверка temp как есть' }
+    }
+    return [pscustomobject]@{ outcome = 'noverdict'; run = ''; note = 'нет подтверждённого итога собственного прогона' }
 }
 
 function Complete-DeliveryRun {
@@ -1864,14 +1875,14 @@ function Invoke-Delivery {
     $D = Get-DeliverySetup
     if (-not (Test-Path -LiteralPath $D.Merge)) { throw ("нет {0} (merge1c - объединение поставок): поставь гейт из релиза или задай DeliveryMergeExe" -f $D.Merge) }
     $passLock = Join-Path $D.Root 'pass.lock'
-    if (Test-Path -LiteralPath $passLock) {
-        $owner = ([System.IO.File]::ReadAllText($passLock)).Trim()
-        $alive = $false
-        try { $alive = $null -ne (Get-Process -Id ([int]$owner) -ErrorAction Stop) } catch { $alive = $false }
-        if ($alive -and [int]$owner -ne $PID) { Write-Line ("Приёмка поставок уже идёт (процесс {0}): выхожу." -f $owner) 'Yellow'; return 0 }
-    }
-    [System.IO.File]::WriteAllText($passLock, [string]$PID)
+    try { $passGuard = [IO.File]::Open($passLock, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { throw 'Приёмка поставок уже идёт или файл pass.lock недоступен.' }
     try {
+        # Пока удерживается дескриптор, второй процесс не сможет открыть файл. После сбоя ОС освободит его.
+        $passGuard.SetLength(0)
+        $ownerBytes = [Text.Encoding]::ASCII.GetBytes([string]$PID)
+        $passGuard.Write($ownerBytes, 0, $ownerBytes.Length)
+        $passGuard.Flush()
         $setup = Get-GitSetup
         $gitState = Read-GitState $setup
         Write-UiSection ("ПРИЁМКА ПОСТАВОК: «Входящие» {0} -> {1} ({2}) -> {3}" -f $D.Inbox, $setup.Repo, $setup.Branch, $script:TempBase)
@@ -1929,7 +1940,7 @@ function Invoke-Delivery {
     }
     finally {
         if ($null -ne $script:DeliveryTempLock) { Unlock-DeliveryTemp $script:DeliveryTempLock }
-        Remove-Item -LiteralPath $passLock -Force -ErrorAction SilentlyContinue
+        $passGuard.Dispose()
     }
 }
 

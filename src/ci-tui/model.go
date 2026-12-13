@@ -921,8 +921,13 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "k":
 		if m.running && !m.stopAsked.IsZero() && time.Since(m.stopAsked) > 20*time.Second {
-			m.eng.kill()
-			m.notice = "процесс снят. Проверь блокировки базы в консоли кластера"
+			if err := m.eng.kill(); err != nil {
+				m.notice = "Не удалось остановить процесс. " + err.Error()
+			} else {
+				m.notice = "Запрошена остановка гейта. Проверь процессы 1С и блокировки базы перед повтором."
+			}
+			m.appendLine(m.notice)
+			m.refreshLog()
 		}
 		return m, nil
 	case "enter", "r", "esc":

@@ -30,6 +30,9 @@ function Read-PublishConfig {
     # config.psd1 и config.site.psd1 - как в run.ps1: ключа нет в config.psd1 или он там пустой - из config.site.psd1.
     param([string]$Path)
     $read = Import-PowerShellDataFile -LiteralPath $Path
+    if (Test-Path -LiteralPath (Join-Path $script:GateReportSettingsRoot 'stand-only.psd1') -PathType Leaf) {
+        return @{ PublishOperations=$false; RunProgressToGit=$false; RunFilesRepo=''; RunReportRepo='' }
+    }
     $sitePath = Join-Path $script:GateReportSettingsRoot 'config.site.psd1'
     if (Test-Path -LiteralPath $sitePath) {
         $site = Import-PowerShellDataFile -LiteralPath $sitePath
