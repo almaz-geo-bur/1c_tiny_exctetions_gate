@@ -10149,6 +10149,72 @@ exit 0
         }
     },
     @{
+        Name = 'diagnostics-cross-extension'
+        Text = 'Вызов из соседнего расширения требует подтверждения модуля, экспорта и контекста'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'run.ps1'), [ref]$null, [ref]$null)
+            $code = $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -in @('Test-KitModuleCall','ConvertTo-CheckRecords','Compare-SelfCheck','Format-SelfCheckText',
+                    'Add-CheckStep','Compare-WithBaseline','Get-RecordKind','Get-CheckRecordTelemetryKey','Test-DesignerBusy')}, $false)
+            foreach ($fn in $code) { . ([scriptblock]::Create($fn.Extent.Text)) }
+            $ref = Join-Path $sb 'ref.txt'
+            $warning = '[ВНИМАНИЕ] ОтменаПроведенияДокументов/Документ|Заказ :: заказ № ТЕ000020 от <дата>, есть этапы'
+            Set-Content -LiteralPath $ref -Value $warning -Encoding UTF8
+            $next = $warning.Replace('ТЕ000020','ТЕ000021')
+            $changed = $next.Replace('есть этапы','нет доступа')
+            $cmp = Compare-SelfCheck @($next, $changed, $next.Replace('ВНИМАНИЕ','ОШИБКА')) $ref
+            Check ($cmp.NewWarnings.Count -eq 1 -and $cmp.NewWarnings[0].Contains('нет доступа')) 'Номер заказа меняется, новая причина должна остаться'
+            Check ($cmp.NewErrors.Count -eq 1) 'Ошибку по тому же заказу нельзя скрывать'
+            Check ((Format-SelfCheckText 'Ошибка № ТЕ000020 от <дата>') -match 'ТЕ000020') 'Нельзя менять номера в произвольной диагностике'
+            $dir = Join-Path $sb 'library'
+            $module = Join-Path $dir 'CommonModules\Поставщик\Ext'
+            $null = New-Item -ItemType Directory -Path $module -Force
+            $xml = Join-Path $dir 'CommonModules\Поставщик.xml'
+            $bsl = Join-Path $module 'Module.bsl'
+            Set-Content -LiteralPath (Join-Path $dir 'Configuration.xml') -Value '<MetaDataObject><Configuration><Properties><Name>Библиотека</Name></Properties><ChildObjects><CommonModule>Поставщик</CommonModule></ChildObjects></Configuration></MetaDataObject>' -Encoding UTF8
+            Set-Content -LiteralPath $xml -Value '<MetaDataObject><CommonModule><Properties><Name>Поставщик</Name><Global>false</Global><Server>true</Server><ExternalConnection>false</ExternalConnection></Properties></CommonModule></MetaDataObject>' -Encoding UTF8
+            Set-Content -LiteralPath $bsl -Value "Процедура Отбор(Форма) Экспорт`nКонецПроцедуры`nПроцедура Скрыт()`nКонецПроцедуры`n// Процедура Обман() Экспорт" -Encoding UTF8
+            $items = @([pscustomobject]@{Name='Библиотека';Path=$dir;Kind='files';Loaded=$true}, [pscustomobject]@{Name='Список';Kind='cfe';Loaded=$true})
+            $msg = '{Список ОбщийМодуль.Формы.Модуль(190,2)}: Переменная не определена (Поставщик)'
+            $where = '<<?>>Поставщик.Отбор(Форма); (Проверка: Сервер)'
+            $call = @(ConvertTo-CheckRecords @($msg,$where))[0]
+            Check (Test-KitModuleCall $call $items @{}) 'Экспорт доступен на сервере'
+            foreach ($bad in @($call.Replace('Сервер','Внешнее соединение'),$call.Replace('Отбор','НетМетода'),
+                $call.Replace('Отбор','Обман'),$call.Replace('Отбор','Скрыт'),$call.Replace('Список','Библиотека'),
+                $call.Replace('Поставщик.','Чужой.'),$call.Replace('Поставщик.Отбор(', 'Поставщик.Поле + ('),
+                $call.Replace('Переменная не определена','Синтаксическая ошибка'))) {
+                Check (-not (Test-KitModuleCall $bad $items @{})) ('Не подтверждено: ' + $bad)
+            }
+            # Проверяем весь шаг. При недоступной обработке одной настройки RunSelfCheck недостаточно.
+            $RunDir = $sb
+            $baselineDir = Join-Path $sb 'baseline'
+            $null = New-Item -ItemType Directory -Path $baselineDir -Force
+            $key = 'checkconfig_Список'
+            [IO.File]::WriteAllText((Join-Path $baselineDir "$key.norm.txt"), '')
+            $kitItems = $items
+            $script:UtCheckIgnore = ''
+            $runSelfCheck = $true
+            $SkipSelfCheck = $false
+            $result = [pscustomobject]@{ Lines=@($msg,$where); TimedOut=$false; ExitCode=101; Log='check.log'; Seconds=1 }
+            function Write-RunLog { param($Message) }
+            function New-StepTelemetryDiagnostic { param($Kind,$Code,$Counts,$Items) return $Counts }
+            function Add-StepResult { param($Name,$Status,$Detail,$Log,$Seconds,$Diagnostic) return $Status }
+            $selfCheckOff = ''
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'OK') 'Метод подтверждён в загруженной библиотеке'
+            $selfCheckOff = 'нет тонкого клиента'
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'FAIL') 'Без тонкого клиента проверка должна увидеть ошибку'
+            $items[0].Loaded = $false
+            Check (-not (Test-KitModuleCall $call $items @{})) 'Незагруженная библиотека'
+            $items[0].Loaded = $true
+            Set-Content -LiteralPath $bsl -Value "#Если Клиент Тогда`nПроцедура Отбор(Форма) Экспорт`nКонецПроцедуры`n#КонецЕсли" -Encoding UTF8
+            Check (-not (Test-KitModuleCall $call $items @{})) 'Условный экспорт требует проверки'
+            Remove-Item -LiteralPath $xml
+            Check (-not (Test-KitModuleCall $call $items @{})) 'Нет описания модуля'
+        }
+    },
+    @{
         Name = 'git-processing-ibcmd-canonical-match'
         Text = 'Test-GitProcessingIbcmdMatch через ibcmd снимает ложный дрифт обработки, кэширует каноническую выгрузку, ловит реальные правки и безопасно деградирует при ошибке ibcmd'
         Run = {
