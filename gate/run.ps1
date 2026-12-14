@@ -9159,7 +9159,9 @@ function Stop-TestBaseSessions {
                 if ($id -and $user -and $session.AppID -ne 'Designer' -and
                     @($Approved | Where-Object { $_.Id -eq $id -and $_.User -ceq $user }).Count) { continue }
                 if ($session.AppID -ne 'COMConsole') {
-                    throw ('Состав сеансов изменился. Автозавершение отменено. Сеанс {0} ({1}, начало {2}).' -f $id, $session.AppID, $session.StartedAt)
+                    $started = 'не указано'
+                    if ($session.PSObject.Properties['StartedAt']) { $started = [string]$session.StartedAt }
+                    throw ('Состав сеансов изменился. Автозавершение отменено. Сеанс {0} ({1}, начало {2}).' -f $id, $session.AppID, $started)
                 }
                 $pending = $true
             }
