@@ -204,7 +204,7 @@ function New-FakeComAgent {
                 $pending = $true
             }
             $list.Add([pscustomobject]@{
-                    SessionID = [int]$session.id; AppID = [string]$session.app; StartedAt = '17.11.2026 10:00:00'
+                    SessionID = [int]$session.id; AppID = [string]$session.app; StartedAt = $(if ($session.PSObject.Properties['started']) { $session.started } else { '17.11.2026 10:00:00' })
                     userName = [string]$session.user; Host = [string]$session.host; infoBase = [pscustomobject]@{ Name = [string]$session.base }
                 })
         }
@@ -297,6 +297,14 @@ function New-FakeComProcess {
         if ($null -ne $InfoBase.DeniedTo) { $toText = ([datetime]$InfoBase.DeniedTo).ToString('s'); $toSec = [string][int](([datetime]$InfoBase.DeniedTo) - (Get-Date)).TotalSeconds }
         $base | Add-Member -NotePropertyName deniedFrom -NotePropertyValue $fromText -Force
         $base | Add-Member -NotePropertyName deniedTo -NotePropertyValue $toText -Force
+        if ($InfoBase.SessionsDenied -and $state.PSObject.Properties['lateClient'] -and $state.lateClient -and
+            $state.lateClient.base -eq $InfoBase.Name) {
+            $client = $state.lateClient
+            $client | Add-Member -NotePropertyName started -NotePropertyValue (([datetime]$InfoBase.DeniedFrom).AddSeconds(-6).ToString('s'))
+            $state.sessions += $client
+            $state.lateClient = $null
+            Write-FakeComLog $this.StateFile ("LateClient {0}" -f $client.id)
+        }
         Save-FakeComState $this.StateFile $state
         Write-FakeComLog $this.StateFile ("UpdateInfoBase {0} scheduledJobsDenied={1} sessionsDenied={2} deniedFromSec={3} deniedToSec={4} message={5}" -f $InfoBase.Name, [int][bool]$InfoBase.ScheduledJobsDenied, [int][bool]$InfoBase.SessionsDenied, $fromSec, $toSec, [string]$InfoBase.DeniedMessage)
     }

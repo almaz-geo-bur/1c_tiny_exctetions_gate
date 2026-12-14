@@ -2905,6 +2905,7 @@ exit 0
             $config['SessionLockHours'] = 3
             $sb = New-Sandbox $Name -Config $config
             $com = New-ComState -Sessions @(@{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Пользователь'; host = 'pc1' }, @{ id = 6; base = 'erp_temp_test'; app = '1CV8C'; user = 'Тест'; host = 'pc2' })
+            $com.lateClient = @{ id = 154; base = 'erp_base'; app = '1CV8C'; user = 'Late'; host = 'pc4' }
             $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Com $com -Answers @(
                 @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить выбранные' },
                 @{ Kind = 'many'; Header = 'необновлённые расширения'; Indexes = @(0) },
@@ -2933,6 +2934,7 @@ exit 0
             }
             Check (@($r.Questions | Where-Object { $_ -match 'Пользователи erp_base предупреждены' }).Count -eq 1) 'не было ожидания закрытия базы'
             Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 5$' }).Count -eq 1) 'сеанс рабочей не завершён после предупреждения'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 154$' }).Count -eq 1) 'пропустили вход во время предупреждения рабочей базы'
             Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 6$' }).Count -eq 0) 'завершён сеанс тестовой базы'
             Check ((Get-Calls $r @('/LoadCfg', '-Extension Адаптация', 'fake\erp_base')).Count -eq 1) 'Адаптация не загружена в рабочую'
             Check ((Get-Calls $r @('/UpdateDBCfg', '-Extension Адаптация', 'fake\erp_base')).Count -eq 1) 'конфигурация БД рабочей не обновлена'

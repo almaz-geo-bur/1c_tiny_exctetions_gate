@@ -8802,14 +8802,16 @@ function Restore-TestBaseLocks {
 function Get-TestBaseSessions {
     # Сеансы тестовой базы по данным агента сервера: имя базы сравнивается целиком.
     # Возвращает объекты: Text - для человека, User - имя пользователя 1С, IsDesigner - конфигуратор, IsError - не получилось прочитать.
-    param($Link)
+    param($Link, [switch]$IncludeHandle)
     $list = New-Object System.Collections.Generic.List[object]
     try {
         $target = Get-TestSessionAddress $Link
         foreach ($session in @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))) {
             $userName = ''
             try { $userName = [string]$session.userName } catch { $userName = '' }
-            $list.Add([pscustomobject]@{ Text = (Format-ClusterSession $session); Id = [string]$session.SessionID; App = [string]$session.AppID; Started = [string]$session.StartedAt; User = $userName; IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false })
+            $entry = [pscustomobject]@{ Text = (Format-ClusterSession $session); Id = [string]$session.SessionID; App = [string]$session.AppID; Started = [string]$session.StartedAt; User = $userName; IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false }
+            if ($IncludeHandle) { $entry | Add-Member -NotePropertyName Handle -NotePropertyValue $session }
+            $list.Add($entry)
         }
     }
     catch { $list.Add([pscustomobject]@{ Text = $_.Exception.Message; User = ''; IsDesigner = $false; IsError = $true }) }
@@ -8898,23 +8900,52 @@ function Wait-TestSessionWarning {
     if ($answer -ne 'ready') { throw [OperationCanceledException]::new('Предупреждение отменено. Загрузку не начинаю.') }
 }
 
+function Stop-WarnedTestSessions {
+    param($Link, [object[]]$Sessions, [hashtable]$Sent)
+    # После отсчёта действует запрет на вход в эту базу. Агент может показать
+    # последний вход только при повторном чтении. Каждому сеансу даём одну команду.
+    if (@($Sessions | Where-Object { $_.IsDesigner }).Count) {
+        throw 'Во время предупреждения открыли конфигуратор. Закрой его и повтори запуск.'
+    }
+    $target = Get-TestSessionAddress $Link
+    foreach ($entry in $Sessions) {
+        # Чтение свойств само создаёт COMConsole. Не отключаем такую консоль принудительно.
+        if ($entry.App -eq 'COMConsole' -and -not @($script:TestWindow.Approved | Where-Object {
+            $_.App -eq 'COMConsole' -and $_.Id -eq $entry.Id -and $_.User -ceq $entry.User -and $_.Started -eq $entry.Started
+        }).Count) { continue }
+        $key = '{0}/{1}/{2}/{3}' -f $entry.Id, $entry.Started, $entry.App, $entry.User
+        if ($Sent.ContainsKey($key)) { continue }
+        Test-UiStop
+        Assert-TestWriteLock
+        $Sent[$key] = $true
+        try {
+            $Link.Agent.TerminateSession($target.Cluster, $entry.Handle)
+            $line = '{0} - команда завершения принята' -f $entry.Text
+        }
+        catch { $line = '{0} - не завершился: {1}' -f $entry.Text, $_.Exception.Message }
+        Write-RunLog ('Завершение сеансов: ' + $line)
+        Add-PrepLine $line
+    }
+}
+
 function Wait-TestSessionExit {
-    param($Link, [int]$TimeoutSec = 60)
+    param($Link, [int]$TimeoutSec = 60, [switch]$AfterWarning)
     # TerminateSession подтверждает приём команды. Не повторяем её даже при задержке кластера.
-    $clock = [Diagnostics.Stopwatch]::StartNew()
     $readErrors = 0
     $lastCount = -1
     $title = 'Жду завершения сеансов ' + $script:Base
     # Пока сеансы уходят, опрашиваем только агент. Повторное чтение свойств
     # через рабочий процесс само может создавать новые COMConsole.
     Assert-TestWriteLock
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $sent = @{}
     $waited = $false
     $confirmedAfterWait = $false
     try {
         while ($true) {
             Test-UiStop
             Assert-TestLockTime
-            $sessions = @(Get-TestBaseSessions $Link)
+            $sessions = @(Get-TestBaseSessions $Link -IncludeHandle:$AfterWarning)
             $errors = @($sessions | Where-Object { $_.IsError })
             if ($errors.Count) {
                 $readErrors++
@@ -8933,14 +8964,21 @@ function Wait-TestSessionExit {
                     continue
                 }
                 $readErrors = 0
-                foreach ($entry in $sessions) {
-                    # Служебный сеанс может закрываться с задержкой. Его не отключаем
-                    # и не считаем базу свободной, пока он виден агенту.
-                    if ($entry.App -eq 'COMConsole') { continue }
-                    if ($entry.IsDesigner -or -not @($script:TestWindow.Approved | Where-Object {
-                        $_.Id -eq $entry.Id -and $_.User -ceq $entry.User
-                    }).Count) {
-                        throw ('Появился новый сеанс {0} ({1}, начало {2}). Его не отключаю, загрузку не начинаю.' -f $entry.Id, $entry.App, $entry.Started)
+                if ($AfterWarning) {
+                    if ($clock.Elapsed.TotalSeconds -lt $TimeoutSec) {
+                        Stop-WarnedTestSessions $Link $sessions $sent
+                        # Минуту на подтверждение считаем после первой серии команд.
+                        if (-not $waited -and $sent.Count) { $clock.Restart() }
+                    }
+                }
+                else {
+                    foreach ($entry in $sessions) {
+                        if ($entry.App -eq 'COMConsole') { continue }
+                        if ($entry.IsDesigner -or -not @($script:TestWindow.Approved | Where-Object {
+                            $_.Id -eq $entry.Id -and $_.User -ceq $entry.User
+                        }).Count) {
+                            throw ('Появился новый сеанс {0} ({1}, начало {2}). Его не отключаю, загрузку не начинаю.' -f $entry.Id, $entry.App, $entry.Started)
+                        }
                     }
                 }
                 $ids = $sessions.Id -join ', '
@@ -9047,7 +9085,7 @@ function Start-TestWriteWindow {
                     'Выйти',
                     ("Поставить блокировку начала сеансов на {0} ч и завершить сеансы сейчас" -f $tempSessionLockHours),
                     ("Предупредить пользователей за {0} мин и закрыть вход на указанный срок" -f $tempWarnMinutes))
-                Notes = @('После предупреждения гейт завершит оставшиеся сеансы. Как только обновление закончится, вход откроется.')
+                Notes = @('После отсчёта гейт закроет вход и отключит всех пользователей, включая вошедших во время предупреждения. Сразу после обновления вход откроется.')
                 SessionLines = @($sessions | ForEach-Object { $_.Text })
                 CancelKey = '2'
                 DefaultKey = '4'
@@ -9086,28 +9124,33 @@ function Start-TestWriteWindow {
         if (-not $sessions.Count) { return }
     }
     $window.Approved = $sessions
-    if ($choice -eq 'Warn') {
-        $plan = New-GateTempWarning $tempWarnMinutes $minutes
-        $window.From = $plan.From
-        $window.Until = $plan.Until
-        $message = $plan.Message
-    }
-    else {
-        $now = Get-Date
-        $window.From = $now.AddMinutes(-30)
-        $window.Until = $now.AddMinutes($minutes)
-        $message = 'Идёт обновление. Вход закрыт до {0}.' -f $window.Until.ToString('HH:mm:ss')
-    }
     try {
         $target = Get-TestBaseInfoBase $link
+        if ($choice -eq 'Warn') {
+            $plan = New-GateTempWarning $tempWarnMinutes $minutes
+            $window.From = $plan.From
+            $window.Until = $plan.Until
+            $message = $plan.Message
+        }
+        else {
+            $now = Get-Date
+            $window.From = $now.AddMinutes(-30)
+            $window.Until = $now.AddMinutes($minutes)
+            $message = 'Идёт обновление. Вход закрыт до {0}.' -f $window.Until.ToString('HH:mm:ss')
+        }
         Set-GateSessionLock $window.State $target $window.From $window.Until $script:UnlockCode $message { param($t) Read-TestBaseInfoBase $t } -ReplaceExpiredTemp
     }
     finally { Close-TestWorkerConnection $link }
     Add-PrepLine $message 'Yellow'
-    if ($choice -eq 'Warn') { Wait-TestSessionWarning }
-    Assert-TestWriteLock
-    foreach ($line in @(Stop-TestBaseSessions -Link $link -Approved $window.Approved)) { Add-PrepLine $line }
-    Wait-TestSessionExit -Link $link
+    if ($choice -eq 'Warn') {
+        Wait-TestSessionWarning
+        Wait-TestSessionExit -Link $link -AfterWarning
+    }
+    else {
+        Assert-TestWriteLock
+        foreach ($line in @(Stop-TestBaseSessions -Link $link -Approved $window.Approved)) { Add-PrepLine $line }
+        Wait-TestSessionExit -Link $link
+    }
 }
 
 function Clear-TestBaseLocks {
