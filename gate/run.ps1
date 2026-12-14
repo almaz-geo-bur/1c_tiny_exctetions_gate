@@ -35,7 +35,7 @@
         Keep - оставить без вопроса, Ask - спросить (так по умолчанию).
 
     .\run.ps1 -Kit D:\ci\inbox\20261114 -OnSessions Terminate
-        Если в базе перед началом есть сеансы: Ask - спросить (так по умолчанию), Continue - работать
+        Если перед изменением расширений есть сеансы: Ask - спросить (так по умолчанию), Continue - работать
         как есть, Exit - выйти, Terminate - поставить блокировку сеансов и завершить их.
 
     .\run.ps1 -Kit D:\ci\inbox\20261114 -ReleaseJobsLock
@@ -61,7 +61,7 @@
     Опрос сеансов при монопольной блокировке (канарейка 20261117 и новее) на деле ещё не выполнялся.
     Чтение сеансов erp_temp через V83.COMConnector проверено 17.11.2026; завершение (TerminateSession) ещё нет.
     Подготовка базы перед прогоном (блокировка регламентных заданий, проверка сеансов, блокировка
-    начала сеансов на время прогона) на деле ещё не выполнялась.
+    начала сеансов на время обновления) на деле ещё не выполнялась.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Run')]
 param(
@@ -187,8 +187,8 @@ if ($UiChannel) {
     $ProgressPreference = 'SilentlyContinue'
 }
 
-# Блокировку начала сеансов на время прогона ставит гейт (ответ «завершить и продолжить» перед началом).
-# Снимает её в конце прогона и при остановке; если скрипт оборвали, она кончится сама через SessionLockHours.
+# Запрет входа действует только во время изменения расширений, в том числе при откате.
+$script:TestWindow = $null
 $script:TestLockState = $null
 # Блокировку регламентных заданий гейт ставит в начале и обычно оставляет. С ключом -ReleaseJobsLock
 # (или настройкой ReleaseJobsLock) снимает в конце, но только если поставил её сам.
@@ -4477,6 +4477,7 @@ function Invoke-UtLoad {
     $stepName = 'Тесты: загрузить {0}' -f $Extension
     $utDumpDir = Get-UtTempDir $Extension
     $partial = Get-PartialLoadListFile -SourceDir $Source -DumpDir $utDumpDir -OutListPath (Join-Path $RunDir ("ut_load_list_{0}.txt" -f $Extension)) -SkipHashCheck
+    try {
     $result = $null
     if ($null -ne $partial) {
         Write-RunLog ("Тесты {0}: частичная загрузка ({1} ф.) через -listFile" -f $Extension, $partial.Count)
@@ -4499,6 +4500,7 @@ function Invoke-UtLoad {
     }
     $update = Invoke-Designer -Command @('/UpdateDBCfg', '-Extension', $Extension) -LogName ("ut_update_{0}.log" -f $Extension) `
         -TimeoutSec $timeoutUpdateSec -Title ("Обновить конфигурацию БД {0}" -f $Extension)
+    } finally { Exit-TestWriteWindow }
     if ($update.ExitCode -ne 0) {
         $why = 'таймаут, процесс снят'
         if (-not $update.TimedOut) { $why = 'код {0}: {1}' -f $update.ExitCode, (Get-LogTail $update.Lines) }
@@ -5779,7 +5781,7 @@ if ($showMainMenu) {
             }
             # ** Хлебников С.Ю. 20261120 конец
             # Блокировки руками (deploy.ps1 -ManualLocks): поставить или снять, каждое изменение - выбором человека.
-            $menu.Add((New-MenuItem 'templocks' 'Блокировки тестовой базы' ('{0}: поставить или снять начало сеансов, регламентные задания' -f $script:Base)))
+            $menu.Add((New-MenuItem 'templocks' 'Блокировки тестовой базы' ('{0}: предупредить пользователей, закрыть или открыть вход, управлять заданиями' -f $script:Base)))
             $menu.Add((New-MenuItem 'prodlocks' 'Блокировки рабочей базы' ('{0}: поставить или снять начало сеансов, регламентные задания' -f [string](Get-Setting $cfg 'ProdBase' 'рабочая'))))
             # Автоматическое обновление типовой конфигурации (deploy.ps1 -ErpUpdateTemp / -ErpUpdateProd).
             $erpUpdRel = [string](Get-Setting $cfg 'ErpUpdatesDir' 'erp-updates')
@@ -6312,6 +6314,7 @@ if (@('Ask', 'Continue', 'Exit', 'Terminate') -notcontains $sessionPolicy) {
 }
 $sessionLockHours = [int](Get-Setting $cfg 'SessionLockHours' 2)
 $tempSessionLockHours = [int](Get-Setting $cfg 'TempSessionLockHours' 1)
+$tempWarnMinutes = Get-GateTempWarnMinutes $cfg
 $autoTerminateTempUsers = @((Get-Setting $cfg 'AutoTerminateTempUsers' @()) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
 $script:JobsLockRelease = ([bool]$ReleaseJobsLock -or [bool](Get-Setting $cfg 'ReleaseJobsLock' $false))
 if ($sessionLockHours -lt 1) { $sessionLockHours = 1 }
@@ -6388,12 +6391,16 @@ function Invoke-Designer {
     # Пакетный конфигуратор тестовой базы. Она открыта в другом конфигураторе - вопрос (Resolve-TestDesignerBusy)
     # и повтор той же команды.
     param([string[]]$Command, [string]$LogName, [int]$TimeoutSec, [string]$Title = '')
+    $changesExtension = ($null -ne $script:TestLockState -and $Command -contains '-Extension' -and
+        $Command[0] -in @('/LoadCfg', '/LoadConfigFromFiles', '/UpdateDBCfg', '/DeleteCfg'))
     $logPath = Join-Path $RunDir $LogName
     $argList = $designerBase + $Command + @('/Out', ('"{0}"' -f $logPath))
     while ($true) {
+        if ($changesExtension) { Enter-TestWriteWindow }
         $result = Invoke-V8 -Exe $v8 -Arguments $argList -TimeoutSec $TimeoutSec -Title $Title
         $lines = @(Read-V8Log $logPath)
         if ($result.ExitCode -eq 0 -or $result.TimedOut -or -not (Test-DesignerBusy $lines)) { break }
+        if ($changesExtension) { Exit-TestWriteWindow }
         $busyTitle = $Title
         if (-not $busyTitle) { $busyTitle = $LogName }
         if (-not (Resolve-TestDesignerBusy -Title $busyTitle)) { break }
@@ -8615,6 +8622,7 @@ function Invoke-KitRollback {
         if ([string]::IsNullOrWhiteSpace($entry.Name)) { throw 'Откат: пустое имя расширения.' }
 
         if ($entry.Action -eq 'epfrestore' -or $entry.Action -eq 'epfremove') {
+            Exit-TestWriteWindow
             # Внешняя обработка: прежняя версия записывается в справочник тем же режимом regepf, новая
             # снимается режимом unregepf - по имени объекта и ссылке элемента вместе, чужой элемент не заденет.
             $proc = $entry.Processing
@@ -8780,25 +8788,156 @@ function Read-TestBaseInfoBase {
     return (Read-ClusterBaseAgain $Target $script:Base)
 }
 
-function Set-TestBaseSessionLock {
-    # Блокировка начала сеансов тестовой базы на время прогона, с кодом разрешения входа.
-    # Срок - SessionLockHours: если скрипт оборвут, блокировка кончится сама.
-    # Чужую блокировку (стояла до гейта) не трогаем.
-    param($Target, [string]$Code, [int]$Hours)
-    $infoBase = Read-TestBaseInfoBase $Target
-    if ([bool]$infoBase.SessionsDenied) {
-        $existing = [string]$infoBase.PermissionCode
-        if ($existing -cne $Code) {
-            return ("блокировка сеансов уже стоит, не моя, код разрешения у неё другой: впиши его в UnlockCode, иначе гейт в базу не войдёт")
-        }
-        return 'блокировка сеансов уже стоит, не моя: не трогаю и в конце не снимаю'
+# Для предупреждения и фактического запрета входа используется одна запись в кластере.
+# Состояние запрета регламентных заданий хранится отдельно и живёт до конца прогона.
+function Get-TestLockTime { Get-Date }
+
+function Assert-TestWriteLock {
+    $window = $script:TestWindow
+    $info = Read-TestBaseInfoBase $window.Target
+    if (-not (Test-GateSessionLock $window.State $info) -or
+        -not (Test-GateSameMoment $window.From $info.DeniedFrom) -or
+        -not (Test-GateSameMoment $window.Until $info.DeniedTo)) {
+        throw 'Кластер не подтвердил наш запрет входа с указанным сроком. Обновление остановлено.'
     }
-    $until = (Get-Date).AddHours($Hours)
-    # С запасом назад: часы сервера 1С и этой машины могут расходиться на минуты.
-    $message = "Идёт проверка расширений, база заблокирована до {0}" -f $until.ToString('HH:mm')
-    Set-GateSessionLock $script:TestLockState $Target ((Get-Date).AddMinutes(-30)) $until $Code $message { param($t) Read-TestBaseInfoBase $t }
-    Write-RunLog ("Блокировка начала сеансов {0} поставлена до {1}" -f $script:Base, $until.ToString('yyyy-MM-dd HH:mm'))
-    return ("поставил блокировку начала сеансов до {0} (код разрешения из UnlockCode); сниму в конце прогона" -f $until.ToString('HH:mm'))
+    $now = Get-TestLockTime
+    if ($now -lt $window.From -or $now -ge $window.Until) {
+        throw 'Время блокировки за пределами заданного интервала. Обновление остановлено, срок не продлеваю.'
+    }
+}
+
+function Wait-TestSessionWarning {
+    $window = $script:TestWindow
+    $header = 'Предупреждение для {0}. Вход закроется в {1} максимум до {2}.'
+    $title = $header -f $script:Base, $window.From.ToString('HH:mm:ss'), $window.Until.ToString('dd.MM HH:mm:ss')
+    $warning = @{
+        Header = $title
+        Keys = @('0')
+        Labels = @('Отменить предупреждение и остановить прогон')
+        CancelKey = '0'
+        SessionLines = @($window.Approved | ForEach-Object { $_.Text })
+        Poll = {
+            try {
+                $remaining = $window.From - (Get-TestLockTime)
+                if ($remaining.TotalSeconds -le 0) { return 'ready' }
+                $info = Read-TestBaseInfoBase $window.Target
+                if (-not (Test-GateSessionLock $window.State $info)) { return 'changed' }
+                $list = @(Get-TestBaseSessions $window.Link)
+                if (@($list | Where-Object { $_.IsError }).Count) { return 'error' }
+                $status = 'До закрытия {0}. Сеансов осталось {1}' -f (Format-UiDuration $remaining.TotalSeconds), $list.Count
+                Update-UiSessionList -Header $title -Lines (@($status) + @($list | ForEach-Object { $_.Text }))
+                return ''
+            }
+            catch { return 'error' }
+        }
+    }
+    Write-RunLog $title
+    $answer = Read-UiChoice @warning
+    if ($answer -eq 'changed') { throw 'Запрет входа изменили во время предупреждения. Прогон остановлен.' }
+    if ($answer -eq 'error') { throw 'Не удалось проверить предупреждение или сеансы. Прогон остановлен.' }
+    if ($answer -ne 'ready') { throw [OperationCanceledException]::new('Предупреждение отменено. Загрузку не начинаю.') }
+}
+
+function Exit-TestWriteWindow {
+    $window = $script:TestWindow
+    if ($null -eq $window) { return }
+    if ($window.State.Expected.Count) {
+        # Свежая связь с кластером на случай долгой загрузки или потери соединения.
+        $target = Get-TestBaseInfoBase (Connect-TestBaseAgent)
+        $released = Restore-GateLocks $window.State $target $false { param($t) Read-TestBaseInfoBase $t }
+        if ($released) { Add-PrepLine ("Снял у {0} {1}." -f $script:Base, $released) 'Green' }
+    }
+    $script:TestWindow = $null
+}
+
+function Enter-TestWriteWindow {
+    # Несколько подряд идущих команд одного обновления не требуют повторного отсчёта.
+    if ($null -ne $script:TestWindow) {
+        if ($script:TestWindow.State.Expected.Count) { Assert-TestWriteLock }
+        return
+    }
+    if ($script:FileBase -or $sessionPolicy -eq 'Continue') { return }
+    $link = Connect-TestBaseAgent
+    $window = @{ Link = $link; State = New-GateLockState }
+    $script:TestWindow = $window
+    $sessions = @(Get-TestBaseSessions $link)
+    if (@($sessions | Where-Object { $_.IsError }).Count) {
+        if ($sessionPolicy -ne 'Ask') { throw 'Перед обновлением не удалось проверить сеансы.' }
+        Add-PrepLine 'Не удалось прочитать сеансы. Продолжаю без блокировки и завершения сеансов.' 'Yellow'
+        return
+    }
+    if (-not $sessions.Count) { return }
+    if (@($sessions | Where-Object { $_.IsDesigner }).Count) { throw 'Перед обновлением открыли конфигуратор. Закрой его и повтори запуск.' }
+    $choice = $sessionPolicy
+    if ($choice -eq 'Ask') {
+        if (Test-AutoTerminateTempSessions -Sessions $sessions -Patterns $autoTerminateTempUsers) {
+            Add-PrepLine 'В базе только сеансы, разрешённые для автозавершения.' 'Yellow'
+            $choice = 'Terminate'
+        }
+        elseif (Test-UiCanAsk) {
+            $question = @{
+                Header = 'В {0} есть сеансы ({1}). Перед загрузкой можно дождаться выхода пользователей.' -f $script:Base, $sessions.Count
+                Keys = @('1', '2', '3', '4')
+                Labels = @(
+                    'Продолжить так, без блокировки',
+                    'Выйти',
+                    ("Поставить блокировку начала сеансов на {0} ч и завершить сеансы сейчас" -f $tempSessionLockHours),
+                    ("Предупредить пользователей за {0} мин и закрыть вход на указанный срок" -f $tempWarnMinutes))
+                Notes = @('После предупреждения гейт завершит оставшиеся сеансы. Как только обновление закончится, вход откроется.')
+                SessionLines = @($sessions | ForEach-Object { $_.Text })
+                CancelKey = '2'
+                DefaultKey = '4'
+                Danger = @(2)
+                Poll = {
+                    $current = @(Get-TestBaseSessions $window.Link)
+                    if (@($current | Where-Object { $_.IsError }).Count) { return '' }
+                    if (-not $current.Count) { return 'empty' }
+                    Update-UiSessionList -Lines @($current | ForEach-Object { $_.Text }) -Header ("В {0} есть сеансы ({1})" -f $script:Base, $current.Count)
+                    return ''
+                }
+            }
+            $answer = Read-UiChoice @question
+            if ($answer -eq 'empty') { return }
+            $choice = @{ '1' = 'Continue'; '2' = 'Exit'; '3' = 'Terminate'; '4' = 'Warn' }[$answer]
+        }
+        else { $choice = 'Continue' }
+    }
+    if ($choice -eq 'Continue') {
+        Add-PrepLine 'Продолжаю без блокировки. Обновлению БД могут помешать открытые сеансы.'
+        return
+    }
+    if ($choice -notin @('Terminate', 'Warn')) { throw ("в {0} есть сеансы, выход по ответу" -f $script:Base) }
+
+    $minutes = $tempSessionLockHours * 60
+    if ($choice -eq 'Warn') {
+        $minutes = Read-GateTempLockMinutes $script:Base $tempWarnMinutes $minutes
+        if ($null -eq $minutes) { throw [OperationCanceledException]::new('Отмена до предупреждения пользователей.') }
+        # За время ответа список мог измениться. Учитываем всех, кто работает к моменту предупреждения.
+        $sessions = @(Get-TestBaseSessions $link)
+        if (@($sessions | Where-Object { $_.IsError -or $_.IsDesigner }).Count) { throw 'Нельзя подтвердить список сеансов для предупреждения. Повтори проверку.' }
+        if (-not $sessions.Count) { return }
+    }
+    $window.Approved = $sessions
+    $window.Target = Get-TestBaseInfoBase $link
+    if ($choice -eq 'Warn') {
+        $plan = New-GateTempWarning $tempWarnMinutes $minutes
+        $window.From = $plan.From
+        $window.Until = $plan.Until
+        $message = $plan.Message
+    }
+    else {
+        $now = Get-Date
+        $window.From = $now.AddMinutes(-30)
+        $window.Until = $now.AddMinutes($minutes)
+        $message = 'Идёт обновление. Вход закрыт до {0}.' -f $window.Until.ToString('HH:mm:ss')
+    }
+    Set-GateSessionLock $window.State $window.Target $window.From $window.Until $script:UnlockCode $message { param($t) Read-TestBaseInfoBase $t }
+    Add-PrepLine $message 'Yellow'
+    if ($choice -eq 'Warn') { Wait-TestSessionWarning }
+    Assert-TestWriteLock
+    foreach ($line in @(Stop-TestBaseSessions -Link $link -Approved $window.Approved)) { Add-PrepLine $line }
+    if (@(Get-TestBaseSessions $link).Count) { throw 'Остались сеансы или не удалось прочитать их список. Загрузку не начинаю.' }
+    Assert-TestWriteLock
 }
 
 function Clear-TestBaseLocks {
@@ -8858,6 +8997,7 @@ function Stop-TestBaseSessions {
         }
         try {
             Test-UiStop
+            if ($Approved.Count) { Assert-TestWriteLock }
             $Link.Agent.TerminateSession($target.Cluster, $session)
             $killed++
             $lines.Add(("{0} - завершён" -f $description))
@@ -10148,104 +10288,15 @@ else {
         }
     }
 
+    # При явном запрете продолжать проверяем занятость уже здесь. На прочих путях
+    # выбор и повторное чтение сеансов нужны только перед изменением расширений.
+    if ($prepErrors.Count -and $sessionPolicy -eq 'Exit') { throw 'Не удалось убедиться, что тестовая база свободна.' }
     $prepOthers = @($prepSessions | Where-Object { -not $_.IsError -and -not $_.IsDesigner })
-    if ($prepErrors.Count -eq 0 -and $prepOthers.Count -eq 0) {
-        Add-PrepLine ("в {0} других сеансов нет" -f $script:Base) 'Green'
+    if ($prepOthers.Count) {
+        Add-PrepLine ("В {0} открыто сеансов — {1}. Проверки и резервное копирование не требуют закрытия входа." -f $script:Base, $prepOthers.Count)
+        if ($sessionPolicy -eq 'Exit') { throw ("в {0} есть сеансы, выход по ответу" -f $script:Base) }
     }
-    elseif ($prepOthers.Count -gt 0 -and $processingOnly -and $script:GateActions.Count -eq 0) {
-        # Одну регистрацию обработок можно выполнять при работающих пользователях.
-        Add-PrepLine ("в {0} есть сеансы: {1}; комплекту из одних обработок они не мешают" -f $script:Base, $prepOthers.Count)
-    }
-    elseif ($prepOthers.Count -gt 0) {
-        Add-PrepLine ("в {0} есть сеансы: {1}" -f $script:Base, $prepOthers.Count) 'Yellow'
-        foreach ($entry in $prepOthers) { Add-PrepLine ('  ' + $entry.Text) 'Yellow' }
-
-        $script:AutoApprovedSessions = @()
-        $choice = $sessionPolicy
-        if ($choice -eq 'Ask') {
-            if ($prepErrors.Count -eq 0 -and (Test-AutoTerminateTempSessions -Sessions $prepOthers -Patterns $autoTerminateTempUsers)) {
-                $script:AutoApprovedSessions = @($prepOthers)
-                $matchedUsers = @($prepOthers | ForEach-Object { ([string]$_.User).Trim() } | Sort-Object -Unique)
-                $choice = 'Terminate'
-                Add-PrepLine ("в {0} только разрешённые для автозавершения сеансы ({1}): ставлю блокировку на {2} ч и завершаю их автоматически; блокировку сниму после обновления" -f $script:Base, ($matchedUsers -join ', '), $tempSessionLockHours) 'Cyan'
-            }
-            elseif ($prepCanAsk) {
-                # Пока ждём ответа, раз в 3 секунды смотрим сеансы: ушли сами - блокировка и дальше без ответа.
-                $script:PrepLastCount = $prepOthers.Count
-                $sessionHeader = 'В {0} есть сеансы: {1}. Можно дождаться, пока закончатся сами, или:'
-                $answer = Read-UiChoice -Header ($sessionHeader -f $script:Base, $prepOthers.Count) `
-                    -Keys @('1', '2', '3') -CancelKey '2' -SessionLines @($prepOthers | ForEach-Object { $_.Text }) -Labels @(
-                    'Продолжить так',
-                    'Выйти',
-                    ("Поставить блокировку начала сеансов на {0} ч, завершить сеансы и продолжить" -f $tempSessionLockHours)) -Poll {
-                    $nowSessions = @(Get-TestBaseSessions $prepLink)
-                    # Список не прочитался - это не «никого нет», ждём дальше. Конфигуратор тоже считается.
-                    if (@($nowSessions | Where-Object { $_.IsError }).Count -gt 0) { return '' }
-                    if ($nowSessions.Count -eq 0) { return 'empty' }
-                    if (@($nowSessions | Where-Object { $_.IsDesigner }).Count -eq 0 -and (Test-AutoTerminateTempSessions -Sessions $nowSessions -Patterns $autoTerminateTempUsers)) { $script:AutoApprovedSessions = @($nowSessions); return 'auto' }
-                    Update-UiSessionList -Lines @($nowSessions | ForEach-Object { $_.Text }) -Header ($sessionHeader -f $script:Base, $nowSessions.Count)
-                    if ($nowSessions.Count -ne $script:PrepLastCount) {
-                        $script:PrepLastCount = $nowSessions.Count
-                        Write-Host ("  сеансов осталось: {0}" -f $nowSessions.Count) -ForegroundColor DarkGray
-                    }
-                    return ''
-                }
-                $choice = @{ '1' = 'Continue'; '2' = 'Exit'; '3' = 'Terminate'; 'empty' = 'Emptied'; 'auto' = 'AutoTerminate' }[$answer]
-                if ($choice -eq 'AutoTerminate') {
-                    Add-PrepLine ("посторонние сеансы {0} ушли, остались только разрешённые для автозавершения: ставлю блокировку на {1} ч и завершаю их автоматически" -f $script:Base, $tempSessionLockHours) 'Cyan'
-                    $choice = 'Terminate'
-                }
-            }
-            else {
-                $choice = 'Continue'
-                Add-PrepLine 'спросить некого, запуск без консоли: продолжаю так'
-            }
-        }
-        else {
-            Add-PrepLine ("ответ задан ключом -OnSessions или настройкой OnSessions: {0}" -f $choice)
-        }
-
-        if ($choice -eq 'Exit') {
-            Write-RunLog 'Выход: в базе есть сеансы'
-            throw ("в {0} есть сеансы, выход по ответу. Сеансы перечислены выше и в {1}" -f $script:Base, $script:RunLogPath)
-        }
-        if ($choice -eq 'Continue') {
-            Add-PrepLine 'продолжаю с сеансами в базе: обновление БД может упереться в монопольную блокировку'
-        }
-        if ($choice -eq 'Emptied') {
-            Add-PrepLine ("сеансы {0} закончились сами" -f $script:Base) 'Green'
-            Write-RunLog 'Сеансы закончились, пока ждали ответа'
-        }
-        if ($choice -eq 'Terminate' -or $choice -eq 'Emptied') {
-            $lockCode = $script:UnlockCode
-            if ([string]::IsNullOrEmpty($lockCode)) {
-                # Без кода гейт сам в заблокированную базу не войдёт. Код дальше используется во всех запусках.
-                $lockCode = '123'
-                $script:UnlockCode = $lockCode
-                $designerBase = @('DESIGNER') + @(Get-ConnectionArgs -User $adminUser -Password $adminPassword) +
-                    @('/DisableStartupDialogs', '/DisableStartupMessages')
-                Add-PrepLine 'UnlockCode пустой: на этот прогон взят код разрешения входа по умолчанию; задай свой в Настройки, Базы, UnlockCode'
-            }
-            $lockedForStop = $false
-            if ($null -eq $prepTarget) {
-                Add-PrepLine 'блокировку начала сеансов поставить не смог (нет входа в свойства базы, см. выше): сеансы могут вернуться' 'Yellow'
-            }
-            else {
-                try { Add-PrepLine (Set-TestBaseSessionLock -Target $prepTarget -Code $lockCode -Hours $tempSessionLockHours) 'Green'; $lockedForStop = ($script:TestLockState.Expected.Count -gt 0) }
-                catch { Add-PrepLine ("блокировку начала сеансов поставить не смог: {0}. Сеансы могут вернуться" -f $_.Exception.Message) 'Yellow' }
-            }
-            if ($choice -eq 'Terminate') {
-                if ($script:AutoApprovedSessions.Count -and -not $lockedForStop) { throw 'Автозавершение отменено. Не удалось запретить новые сеансы.' }
-                foreach ($line in @(Stop-TestBaseSessions -Link $prepLink -Approved $script:AutoApprovedSessions)) { Add-PrepLine $line }
-            }
-            $leftSessions = @(Get-TestBaseSessions $prepLink)
-            if ($script:AutoApprovedSessions.Count -and $leftSessions.Count) { throw 'После автозавершения остались сеансы или не удалось прочитать их список.' }
-            if ($leftSessions.Count -eq 0) { Add-PrepLine ("в {0} сеансов больше нет" -f $script:Base) 'Green' }
-            else {
-                foreach ($entry in $leftSessions) { Add-PrepLine ('осталось: ' + $entry.Text) 'Yellow' }
-            }
-        }
-    }
+    elseif (-not $prepErrors.Count) { Add-PrepLine ("в {0} других сеансов нет" -f $script:Base) 'Green' }
 }
 
 $proceed = $true
@@ -10412,6 +10463,7 @@ $script:UpdateBlockers = @()
 $script:StepPhase = 'load'
 # Загрузка взята готовой из прежнего прогона: комплект уже в базе, грузить нечего.
 $loadReused = Restore-Phase 'load'
+try {
 foreach ($item in $kitItems) {
     if ($loadReused) { break }
     if (-not $proceed) {
@@ -10461,6 +10513,7 @@ foreach ($item in $kitItems) {
             -LogName $logName -TimeoutSec $timeoutUpdateSec -Title ("Обновить конфигурацию БД {0}" -f $item.Name)
         $lockedOut = ($result.ExitCode -ne 0 -and -not $result.TimedOut -and (($result.Lines -join ' ').Contains('исключительной блокировки')))
         if (-not $lockedOut) { break }
+        Exit-TestWriteWindow
 
         # Обновлению нужен монопольный доступ, а в базе кто-то есть. Выясняем кто и пишем, что с этим делать.
         $who = @(Get-BlockingSessions -FileName ("sessions_{0}_{1}.txt" -f $item.Name, $attempt))
@@ -10478,18 +10531,9 @@ foreach ($item in $kitItems) {
         $script:UpdateBlockers = $who
 
         if (-not (Test-UiCanAsk)) { break }
-        $canTerminate = [string]::IsNullOrEmpty($script:FileBase)
         $lockKeys = @('1', '2')
-        $lockLabels = @('Повторить обновление БД (сначала убери мешающие сеансы сам)', 'Не повторять, прогон дальше не идёт')
-        if ($canTerminate) {
-            $lockKeys += '3'
-            $lockLabels += ("Завершить сеансы {0} (кроме конфигураторов) и сразу повторить" -f $script:Base)
-        }
+        $lockLabels = @('Проверить сеансы заново и повторить обновление БД', 'Не повторять, прогон дальше не идёт')
         $answer = Read-UiChoice -Header ("Обновлению БД {0} мешают другие сеансы {1}" -f $item.Name, $script:Base) -Keys $lockKeys -Labels $lockLabels -CancelKey '2'
-        if ($answer -eq '3') {
-            foreach ($line in @(Stop-TestBaseSessions)) { Write-Host ('         ' + $line) }
-            continue
-        }
         if ($answer -ne '1') { break }
     }
     $proceed = Add-SimpleStep -Name ("Обновить конфигурацию БД {0}" -f $item.Name) -Result $result -Blocking $true
@@ -10501,6 +10545,7 @@ foreach ($item in $kitItems) {
         $lastStep.detail = $lastStep.detail + '. Мешали: ' + (@($script:UpdateBlockers) -join '; ')
     }
 }
+} finally { Exit-TestWriteWindow }
 
 # 3а. Внешние обработки и отчёты: запись в справочник «Дополнительные отчёты и обработки». Выгрузку в файлы
 # сначала собирает конфигуратор. Запись делает «Выполнить после обновления» (режим regepf) через БСП, как
@@ -11570,7 +11615,8 @@ elseif ($anyTouched -gt 0) {
         }
 
         if ($rollback) {
-            $outcome = Invoke-KitRollback -Plan $plan.ToArray()
+            try { $outcome = Invoke-KitRollback -Plan $plan.ToArray() }
+            finally { Exit-TestWriteWindow }
             if ($outcome.Done) {
                 $decision = 'rolledBack'
                 $aftermath.Add('Откат выполнен: комплект возвращён к состоянию до загрузки.')
@@ -11677,7 +11723,10 @@ if ($decision -ne 'rolledBack' -and $decision -ne 'rollbackFailed') {
 
 }
 finally {
-    try { Stop-ProcessingBuild } finally { try { Stop-CheckedStateSnapshot } finally { Clear-TestBaseLocks } }
+    try { Exit-TestWriteWindow }
+    finally {
+        try { Stop-ProcessingBuild } finally { try { Stop-CheckedStateSnapshot } finally { Clear-TestBaseLocks } }
+    }
 }
 if ($useIbcmdMetaIb -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {
     try {

@@ -10361,6 +10361,7 @@ $tests = @($tests) + @(. (Join-Path $here 'action-no-transaction.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'extension-dump-clean.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'erp-update.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'review.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'temp-sessions.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'install-migration-cleanup.tests.ps1'))
 foreach ($suite in 'telemetry-legacy','telemetry-sender','telemetry-ui','telemetry-entry','telemetry-other') {
     $tests = @($tests) + @(. (Join-Path $here ($suite + '.tests.ps1')))

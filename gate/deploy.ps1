@@ -3615,6 +3615,47 @@ function Get-NextClockTime {
     return $at
 }
 
+function Invoke-ManualTempWarning {
+    # Ручная блокировка не завершает сеансы и не меняет режим регламентных заданий.
+    param($Target, [int]$Lead)
+    $minutes = Read-GateTempLockMinutes $script:TempBase $Lead ($tempSessionLockHours * 60)
+    if ($null -eq $minutes) { return }
+    $plan = New-GateTempWarning $Lead $minutes
+    $state = New-GateLockState
+    $read = { param($t) Read-BaseInfoAgain $t $script:TempBase }
+    try {
+        Set-GateSessionLock $state $Target $plan.From $plan.Until $script:UnlockCode $plan.Message $read
+        $live = & $read $Target
+        if (-not (Test-GateSessionLock $state $live) -or -not (Test-GateSameMoment $plan.From $live.DeniedFrom) -or
+            -not (Test-GateSameMoment $plan.Until $live.DeniedTo)) { throw 'Кластер не подтвердил срок запрета входа в тестовую базу.' }
+        $title = 'Вход в {0} закроется с {1} до {2}. Сеансы вручную не завершаю.' -f $script:TempBase, $plan.From.ToString('HH:mm:ss'), $plan.Until.ToString('dd.MM HH:mm:ss')
+        Write-RunLog $title
+        $question = @{
+            Header = $title
+            Keys = @('0')
+            Labels = @('Отменить запрет и открыть вход сейчас')
+            CancelKey = '0'
+            SessionLines = @('Ожидаю начала блокировки')
+            Poll = {
+                $now = Get-Date
+                if ($now -ge $plan.Until) { return 'done' }
+                $line = 'До закрытия входа {0}' -f (Format-UiDuration ($plan.From - $now).TotalSeconds)
+                if ($now -ge $plan.From) { $line = 'Вход закрыт. До открытия {0}' -f (Format-UiDuration ($plan.Until - $now).TotalSeconds) }
+                Update-UiSessionList -Header $title -Lines @($line)
+                return ''
+            }
+        }
+        $null = Read-UiChoice @question
+    }
+    finally {
+        if ($state.Expected.Count) {
+            $fresh = Get-BaseInfo -Link (Connect-ClusterAgent) -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
+            $released = Restore-GateLocks $state $fresh $false $read
+            if ($released) { Write-Line ("  Снял у {0} {1}." -f $script:TempBase, $released) 'Green' }
+        }
+    }
+}
+
 function Invoke-ManualLocks {
     # Блокировки базы руками: показать, что стоит, и по выбору человека поставить или снять блокировку начала сеансов
     # и блокировку регламентных заданий. Сеансы не завершаются. Каждое изменение - запись свойств базы в кластере и
@@ -3642,6 +3683,11 @@ function Invoke-ManualLocks {
             $labels = @('Поставить блокировку начала сеансов', 'Поставить блокировку регламентных заданий', 'Готово, выйти')
             if ($sessionsOn) { $labels[0] = 'Снять блокировку начала сеансов' }
             if ($jobsOn) { $labels[1] = 'Снять блокировку регламентных заданий' }
+            if (-not $isProd -and -not $sessionsOn) {
+                $lead = Get-GateTempWarnMinutes $cfg
+                $keys = @('1', '2', '3', '0')
+                $labels = @($labels[0], $labels[1], ("Предупредить пользователей за {0} мин и закрыть вход на указанный срок" -f $lead), $labels[2])
+            }
             # ** Хлебников С.Ю. 20261120 База закрыта пунктом «Закрыть»: открывать лучше им - снимется и его запрет регламентных.
             $lockNotes = New-Object System.Collections.Generic.List[string]
             $lockNotes.Add('Сеансы, которые уже открыты, не завершаются.')
@@ -3652,6 +3698,10 @@ function Invoke-ManualLocks {
             catch { $lockNotes.Add($_.Exception.Message) }
             $answer = Read-UiChoice -Header ("Блокировки {0}: что сделать?" -f $baseName) -Keys $keys -Labels $labels -CancelKey '0' -DefaultKey '0' `
                 -Notes $lockNotes.ToArray()
+            if ($answer -eq '3' -and -not $isProd -and -not $sessionsOn) {
+                Invoke-ManualTempWarning $target $lead
+                continue
+            }
             if ($answer -ne '1' -and $answer -ne '2') { break }
             $done = ''
             if ($answer -eq '1' -and -not $sessionsOn) {
