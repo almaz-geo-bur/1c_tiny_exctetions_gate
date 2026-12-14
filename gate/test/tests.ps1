@@ -10194,6 +10194,7 @@ exit 0
             $key = 'checkconfig_Список'
             [IO.File]::WriteAllText((Join-Path $baselineDir "$key.norm.txt"), '')
             $kitItems = $items
+            $script:ExtensionDumps = $null
             $script:UtCheckIgnore = ''
             $runSelfCheck = $true
             $SkipSelfCheck = $false
@@ -10205,6 +10206,39 @@ exit 0
             Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'OK') 'Метод подтверждён в загруженной библиотеке'
             $selfCheckOff = 'нет тонкого клиента'
             Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'FAIL') 'Без тонкого клиента проверка должна увидеть ошибку'
+            # Повторный прогон без загрузки. Учитываем только подтверждённые в этом прогоне выгрузки.
+            Remove-Item -LiteralPath (Join-Path $sb "$key.resolved.txt")
+            $kitItems = @()
+            $selfCheckOff = ''
+            $caller = Join-Path $sb 'caller'
+            $null = New-Item -ItemType Directory -Path $caller -Force
+            Set-Content -LiteralPath (Join-Path $caller 'Configuration.xml') -Value '<MetaDataObject><Configuration><Properties><Name>Список</Name></Properties></Configuration></MetaDataObject>' -Encoding UTF8
+            $script:ExtensionDumps = [pscustomobject]@{ Dirs=[ordered]@{ Список=$caller; Библиотека=$dir }; Problems=@() }
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'OK') 'Без комплекта нужен экспорт из текущей выгрузки'
+            Check ((Get-Content (Join-Path $sb "$key.resolved.txt") -Encoding UTF8 -Raw).Trim() -eq $call) 'Вызов записан отдельно'
+            $selfCheckOff = 'проверка выключена'
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'FAIL') 'Без самопроверки выгрузки недостаточно'
+            $selfCheckOff = ''
+            $kitItems = @($items[1])
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'OK') 'В комплекте только вызывающее расширение'
+            $items[0].Loaded = $false
+            $kitItems = $items
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'FAIL') 'Выгрузка не подменяет незагруженную библиотеку комплекта'
+            $kitItems = @()
+            $items[0].Loaded = $true
+            $script:ExtensionDumps.Dirs['ВтораяБиблиотека'] = $dir
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'FAIL') 'Два поставщика одного модуля'
+            $script:ExtensionDumps.Dirs.Remove('ВтораяБиблиотека')
+            $script:ExtensionDumps.Problems = @('Ошибка выгрузки')
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'FAIL') 'Неполная выгрузка не подтверждает вызов'
+            $script:ExtensionDumps.Problems = @()
+            $result.Lines = @($msg,$where.Replace('Отбор','НетМетода'))
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'FAIL') 'Неизвестный метод остаётся ошибкой'
+            $result.Lines = @($msg,$where)
+            $script:ExtensionDumps.Dirs.Remove('Библиотека')
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'FAIL') 'Старая папка на диске не подтверждает вызов'
+            $script:ExtensionDumps = $null
+            $kitItems = $items
             $items[0].Loaded = $false
             Check (-not (Test-KitModuleCall $call $items @{})) 'Незагруженная библиотека'
             $items[0].Loaded = $true

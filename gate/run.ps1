@@ -7512,7 +7512,7 @@ function Add-SimpleStep {
 }
 
 function Test-KitModuleCall {
-    # Конфигуратор проверяет одно расширение. Подтверждаем только прямой вызов из загруженного комплекта.
+    # Конфигуратор проверяет одно расширение. Сверяем прямой вызов с исходниками этого прогона.
     param([string]$Record, [object[]]$Items, [hashtable]$Cache)
     if ($Record -notmatch '^\{(?<caller>\w+) [^{}]+\}: Переменная не определена \((?<module>\w+)\) :: .*?<<\?>>\k<module>\.(?<method>\w+)\s*\(.*\(Проверка: (?<mode>Сервер|Внешнее соединение)\)$') { return $false }
     $caller = $Matches.caller
@@ -7594,11 +7594,22 @@ function Add-CheckStep {
         Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
         return
     }
-    if ($FileKey -like 'checkconfig_*' -and $kitItems.Count -gt 1 -and -not $selfCheckOff) {
+    if ($FileKey -like 'checkconfig_*' -and -not $selfCheckOff -and $records.Count -gt 0) {
+        # В прогоне без загрузки комплект пуст. Берём только выгрузки, подтверждённые в этом
+        # прогоне, без поиска старых каталогов на диске. Состав комплекта имеет приоритет.
+        $sources = @($kitItems)
+        if ($null -ne $script:ExtensionDumps -and $script:ExtensionDumps.Problems.Count -eq 0) {
+            $inKit = @($kitItems | ForEach-Object { $_.Name })
+            foreach ($extension in $script:ExtensionDumps.Dirs.Keys) {
+                if ($extension -in $inKit) { continue }
+                $dir = $script:ExtensionDumps.Dirs[$extension]
+                $sources += [pscustomobject]@{ Name=$extension; Kind='files'; Loaded=$true; Path=$dir }
+            }
+        }
         $cache = @{}
         $confirmed = New-Object System.Collections.Generic.List[string]
         $records = @(foreach ($entry in $records) {
-            if (Test-KitModuleCall $entry $kitItems $cache) { $confirmed.Add($entry) }
+            if ($sources.Count -gt 1 -and (Test-KitModuleCall $entry $sources $cache)) { $confirmed.Add($entry) }
             else { $entry }
         })
         if ($confirmed.Count) {
@@ -11135,6 +11146,12 @@ else {
     $runCheckModules = [bool](Get-Setting $cfg 'RunCheckModules' $false)
     $runCheckConfig = [bool](Get-Setting $cfg 'RunCheckConfig' $true)
 
+    # Фоновая проверка и так стартует после выгрузки. При последовательной проверке
+    # получаем те же исходники заранее и повторно для обмена и покрытия не выгружаем.
+    if ($runCheckConfig -and -not $parallelCheckConfig -and -not $selfCheckOff -and
+        ($runCoverage -or $runExchangeRules) -and $knownExtensions.Count -gt 1 -and -not $script:StopRun) {
+        $script:ExtensionDumps = Invoke-ExtensionDumps
+    }
     foreach ($target in $targets) {
         if ($runCheckModules -and -not $script:StopRun) {
             $result = Invoke-Designer -Command (@('/CheckModules', $checkModulesFlags) + $target.Selector) `
@@ -11345,7 +11362,7 @@ if (Restore-Phase 'dumps') {
     }
 }
 elseif (-not $processingOnly -and $proceed -and -not $script:StopRun -and (($runCoverage -and -not $SkipSelfCheck) -or $runExchangeRules)) {
-    $script:ExtensionDumps = Invoke-ExtensionDumps
+    if ($null -eq $script:ExtensionDumps) { $script:ExtensionDumps = Invoke-ExtensionDumps }
     if ($runExchangeRules) { Invoke-ExchangeRulesStep -Dumps $script:ExtensionDumps }
     Set-PhaseState 'dumps' 'done'
 }
