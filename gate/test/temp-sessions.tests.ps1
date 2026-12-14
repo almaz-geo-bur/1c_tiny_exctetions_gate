@@ -25,7 +25,82 @@ function New-TempSessionCase {
     }
 }
 
+# В копии гейта имитируем открытие COMConsole при чтении свойств рабочего процесса.
+# Маркером владеет конкретное соединение. У чужой консоли могут совпасть имя и компьютер.
+function Enable-WorkerConsoleCase {
+    param($Params)
+    $Params.Com.workerConsoleId = 70
+    $path = Join-Path $Params.Sandbox 'run.ps1'
+    $code = [IO.File]::ReadAllText($path)
+    $code = $code.Replace('[Runtime.InteropServices.Marshal]::IsComObject($value)', '$value.PSObject.Properties["ConsoleId"]')
+    $code = $code.Replace('[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($value)', 'Close-FakeWorkerConsole $value')
+    [IO.File]::WriteAllText($path, $code, $utf8Bom)
+}
+
+
 @(
+    @{
+        Name = 'gate-temp-sessions-console-empty'
+        Text = 'пустая база остаётся пустой после чтения свойств, проверка гейта не вызывает отключения'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            Enable-WorkerConsoleCase $params
+            $params.Com.sessions = @()
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Terminate'
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            $log = $r.ComLog -join ' '
+            Check ($log -match 'OpenWorker 71 .*CloseWorker 71 .*Designer /LoadCfg' -and $log -notmatch 'TerminateSession|sessionsDenied=1') 'гейт принял свою консоль за пользователя'
+            Check (@($r.ComState.sessions).Count -eq 0) 'после проверки осталась собственная консоль'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-console-late'
+        Text = 'новую консоль после отключения не трогаем, дожидаемся выхода и только тогда загружаем'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            Enable-WorkerConsoleCase $params
+            $path = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $inject = 'if ($Session.SessionID -eq 7) { $left += [pscustomobject]@{ id=99; base="erp_temp_test"; app="COMConsole"; user="UserB"; host="pc2"; remainingReads=2 } }'
+            $save = '$state | Add-Member -NotePropertyName sessions -NotePropertyValue $left'
+            $code = [IO.File]::ReadAllText($path).Replace($save, ($inject + '; ' + $save))
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            $log = $r.ComLog -join ' '
+            Check ($log -match 'TerminateSession 7 .*PendingSession 99 (?:(?!OpenWorker).)*PendingSession 99 .*CloseWorker .*Designer /LoadCfg') 'не дождались выхода через агент без повторного подключения'
+            Check ($log -notmatch 'TerminateSession 99') 'завершили новую консоль'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-console-warn'
+        Text = 'после предупреждения гейт освобождает свои соединения, чужая консоль с тем же именем попадает в обычный список'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            Enable-WorkerConsoleCase $params
+            $params.Com.sessions[1].app = 'COMConsole'
+            $params.Com.terminateDelayReads = 1
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            $log = $r.ComLog -join ' '
+            Check ($log -match 'sessionsDenied=1 .*TerminateSession 4 .*TerminateSession 7 .*PendingSession 7 .*Designer /LoadCfg .*Designer /UpdateDBCfg .*sessionsDenied=0 ') 'порядок завершения сеансов и загрузки нарушен'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession ' }).Count -eq 2) 'свои соединения гейт должен закрывать сам'
+            $open = 0
+            foreach ($line in $r.ComLog) {
+                if ($line -match 'OpenWorker ') { $open++ }
+                if ($line -match 'CloseWorker ') { $open-- }
+                if ($line -match 'Designer |TerminateSession |PendingSession ') { Check ($open -eq 0) "Собственная консоль открыта при $line" }
+            }
+            Check ($open -eq 0 -and $log -match 'OpenWorker 71') 'собственная консоль не освобождена'
+        }
+    },
     @{
         Name = 'gate-temp-sessions-confirm-expiry'
         Text = 'пока кластер завершал сеансы, время закрытия истекло. Гейт не продлевает запрет и не загружает комплект'
@@ -61,7 +136,7 @@ if (Test-Path $log) {
             [IO.File]::WriteAllText($path, $code, $utf8Bom)
             $r = Invoke-Script @params
             $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
-            Check ($r.ExitCode -ne 0 -and $report -match 'Появился новый сеанс 9') 'пропустили новый сеанс'
+            Check ($r.ExitCode -ne 0 -and $report -match 'Появился новый сеанс 9 .*1CV8C, начало') 'пропустили новый сеанс'
             Check (($r.ComLog -join ' ') -notmatch 'TerminateSession 9|Designer /LoadCfg' -and -not $r.ComState.bases.erp_temp_test.sessionsDenied) 'отключили новый сеанс, начали загрузку или оставили запрет'
         }
     },
@@ -91,6 +166,7 @@ if (Test-Path $log) {
             param($Name)
             $params = New-TempSessionCase $Name
             $params.Com.terminateDelayReads = 9999
+            $params.Com.sessions[1].app = 'COMConsole'
             $path = Join-Path $params.Sandbox 'run.ps1'
             $code = [IO.File]::ReadAllText($path).Replace('Wait-TestSessionExit -Link $link', 'Wait-TestSessionExit -Link $link -TimeoutSec 1')
             [IO.File]::WriteAllText($path, $code, $utf8Bom)

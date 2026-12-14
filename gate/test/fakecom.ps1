@@ -235,13 +235,30 @@ function New-FakeComAgent {
     return $agent
 }
 
+function Close-FakeWorkerConsole {
+    param($Worker)
+    $state = Read-FakeComState $Worker.StateFile
+    $state.sessions = @($state.sessions | Where-Object { $_.id -ne $Worker.ConsoleId })
+    Save-FakeComState $Worker.StateFile $state
+    Write-FakeComLog $Worker.StateFile ("CloseWorker {0}" -f $Worker.ConsoleId)
+}
+
 function New-FakeComProcess {
     param([string]$File)
-    $process = [pscustomobject]@{ StateFile = $File }
+    $process = [pscustomobject]@{ StateFile = $File; ConsoleId = -1 }
     $process | Add-Member -MemberType ScriptMethod -Name AuthenticateAdmin -Value { param($User, $Password) }
     $process | Add-Member -MemberType ScriptMethod -Name AddAuthentication -Value { param($User, $Password) }
     $process | Add-Member -MemberType ScriptMethod -Name GetInfoBases -Value {
         $state = Read-FakeComState $this.StateFile
+        if ($state.PSObject.Properties['workerConsoleId'] -and
+            -not @($state.sessions | Where-Object { $_.id -eq $this.ConsoleId }).Count) {
+            $state.workerConsoleId++
+            $this.ConsoleId = $state.workerConsoleId
+            $state.sessions = @($state.sessions) + @([pscustomobject]@{
+                id=$this.ConsoleId; base='erp_temp_test'; app='COMConsole'; user='UserB'; host='pc2' })
+            Save-FakeComState $this.StateFile $state
+            Write-FakeComLog $this.StateFile ("OpenWorker {0}" -f $this.ConsoleId)
+        }
         $list = New-Object System.Collections.Generic.List[object]
         foreach ($property in $state.bases.PSObject.Properties) {
             $base = $property.Value
