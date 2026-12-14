@@ -27,6 +27,93 @@ function New-TempSessionCase {
 
 @(
     @{
+        Name = 'gate-temp-sessions-confirm-expiry'
+        Text = 'пока кластер завершал сеансы, время закрытия истекло. Гейт не продлевает запрет и не загружает комплект'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Com.terminateDelayReads = 1
+            $path = Join-Path $params.Sandbox 'run.ps1'
+            $code = [IO.File]::ReadAllText($path).Replace('(Get-Date).AddSeconds(601)', @'
+$log = Join-Path (Split-Path $env:CI_FAKE_COM) 'com.log'
+if (Test-Path $log) {
+    if ([IO.File]::ReadAllText($log) -match 'PendingSession') { return (Get-Date).AddSeconds(1700) }
+}
+(Get-Date).AddSeconds(601)
+'@)
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($r.ExitCode -ne 0 -and $report -match 'Время блокировки за пределами') 'проигнорировали истечение срока'
+            Check (($r.ComLog -join ' ') -match 'PendingSession.*sessionsDenied=0 ' -and ($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg') 'не сняли запрет или начали загрузку'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-confirm-new'
+        Text = 'новое подключение после команды завершения не отключаем, в базу не пишем'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $path = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $inject = 'if ($Session.SessionID -eq 7) { $left += [pscustomobject]@{ id=9; base="erp_temp_test"; app="1CV8C"; user="Late"; host="pc4" } }'
+            $save = '$state | Add-Member -NotePropertyName sessions -NotePropertyValue $left'
+            $code = [IO.File]::ReadAllText($path).Replace($save, ($inject + '; ' + $save))
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($r.ExitCode -ne 0 -and $report -match 'Появился новый сеанс 9') 'пропустили новый сеанс'
+            Check (($r.ComLog -join ' ') -notmatch 'TerminateSession 9|Designer /LoadCfg' -and -not $r.ComState.bases.erp_temp_test.sessionsDenied) 'отключили новый сеанс, начали загрузку или оставили запрет'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-confirm-delay'
+        Text = 'команды приняты, два чтения ещё возвращают старые сеансы, затем загрузка без повторного отключения'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Com.terminateDelayReads = 2
+            $params.Com.failReadsAfterTerminate = 1
+            $params.Com.sessions[1].app = 'COMConsole'
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            $log = $r.ComLog -join ' '
+            Check ($log -match 'TerminateSession 4 .*TerminateSession 7 .*PendingSession 7 .*PendingSession 7 .*Designer /LoadCfg .*sessionsDenied=0 .*Designer /Check') 'не дождались исчезновения сеансов перед загрузкой'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession ' }).Count -eq 2) 'повторно отключали сеансы'
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($report -match 'Повторяю проверку' -and $report -match 'команда завершения принята' -and $report -match 'сеансов не осталось') 'нет раздельного подтверждения команды и выхода'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-confirm-timeout'
+        Text = 'при зависшем сеансе гейт указывает номера, открывает вход и не загружает комплект'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Com.terminateDelayReads = 9999
+            $path = Join-Path $params.Sandbox 'run.ps1'
+            $code = [IO.File]::ReadAllText($path).Replace('Wait-TestSessionExit -Link $link', 'Wait-TestSessionExit -Link $link -TimeoutSec 1')
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($r.ExitCode -ne 0 -and -not $r.TimedOut -and $report -match 'остались сеансы.*4, 7') 'не показаны оставшиеся сеансы'
+            Check (($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg' -and -not $r.ComState.bases.erp_temp_test.sessionsDenied) 'начали загрузку или оставили запрет входа'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-confirm-error'
+        Text = 'если нельзя прочитать список после отключения, гейт сообщает об ошибке чтения и освобождает базу'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Com.failReadsAfterTerminate = 3
+            $r = Invoke-Script @params
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($r.ExitCode -ne 0 -and -not $r.TimedOut -and $report -match 'Не удалось прочитать сеансы.*Список сеансов временно недоступен') 'ошибка чтения потеряна'
+            Check (($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg' -and -not $r.ComState.bases.erp_temp_test.sessionsDenied) 'начали загрузку или оставили запрет входа'
+        }
+    },
+    @{
         Name = 'gate-temp-sessions-stale-race'
         Text = 'пока вводили срок, другой оператор запланировал окно. Ничего не перезаписываем и даём выбор'
         Run = {

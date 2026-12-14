@@ -190,19 +190,44 @@ function New-FakeComAgent {
         $state = Read-FakeComState $this.StateFile
         if ((Get-FakeComList $state 'failSessions') -contains [string]$ShortBase.Name) { throw ("подставной COM: сеансы {0} не отдаются по сценарию" -f $ShortBase.Name) }
         $list = New-Object System.Collections.Generic.List[object]
+        if ($state.PSObject.Properties['failedReadsLeft'] -and $state.failedReadsLeft -gt 0) {
+            $state.failedReadsLeft--
+            Save-FakeComState $this.StateFile $state
+            throw 'Список сеансов временно недоступен'
+        }
+        $pending = $false
         foreach ($session in (Get-FakeComList $state 'sessions')) {
             if ($session.base -ine $ShortBase.Name) { continue }
+            if ($session.PSObject.Properties['remainingReads']) {
+                $session.remainingReads--
+                Write-FakeComLog $this.StateFile ("PendingSession {0}" -f $session.id)
+                $pending = $true
+            }
             $list.Add([pscustomobject]@{
                     SessionID = [int]$session.id; AppID = [string]$session.app; StartedAt = '17.11.2026 10:00:00'
                     userName = [string]$session.user; Host = [string]$session.host; infoBase = [pscustomobject]@{ Name = [string]$session.base }
                 })
+        }
+        if ($pending) {
+            $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties['remainingReads'] -or $_.remainingReads -gt 0 })
+            Save-FakeComState $this.StateFile $state
         }
         return , $list.ToArray()
     }
     $agent | Add-Member -MemberType ScriptMethod -Name TerminateSession -Value {
         param($Cluster, $Session)
         $state = Read-FakeComState $this.StateFile
-        $left = @((Get-FakeComList $state 'sessions') | Where-Object { [int]$_.id -ne [int]$Session.SessionID })
+        $all = Get-FakeComList $state 'sessions'
+        if ($state.PSObject.Properties['failReadsAfterTerminate']) {
+            $state | Add-Member -NotePropertyName failedReadsLeft -NotePropertyValue $state.failReadsAfterTerminate -Force
+        }
+        if ($state.PSObject.Properties['terminateDelayReads']) {
+            # Приём команды и исчезновение записи в кластере происходят в разное время.
+            $item = $all | Where-Object { [int]$_.id -eq [int]$Session.SessionID }
+            $item | Add-Member -NotePropertyName remainingReads -NotePropertyValue $state.terminateDelayReads
+            $left = $all
+        }
+        else { $left = @($all | Where-Object { [int]$_.id -ne [int]$Session.SessionID }) }
         $state | Add-Member -NotePropertyName sessions -NotePropertyValue $left -Force
         Save-FakeComState $this.StateFile $state
         Write-FakeComLog $this.StateFile ("TerminateSession {0}" -f $Session.SessionID)
