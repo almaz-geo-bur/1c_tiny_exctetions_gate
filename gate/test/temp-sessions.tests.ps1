@@ -144,7 +144,7 @@ if (Test-Path $log) {
     },
     @{
         Name = 'gate-temp-sessions-confirm-new'
-        Text = 'новое подключение после команды завершения не отключаем, в базу не пишем'
+        Text = 'под запретом кластер показал ещё один клиент после команды завершения. Его тоже отключаем до записи'
         Run = {
             param($Name)
             $params = New-TempSessionCase $Name
@@ -154,9 +154,10 @@ if (Test-Path $log) {
             $code = [IO.File]::ReadAllText($path).Replace($save, ($inject + '; ' + $save))
             [IO.File]::WriteAllText($path, $code, $utf8Bom)
             $r = Invoke-Script @params
-            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
-            Check ($r.ExitCode -ne 0 -and $report -match 'Появился новый сеанс 9 .*1CV8C, начало') 'пропустили новый сеанс'
-            Check (($r.ComLog -join ' ') -notmatch 'TerminateSession 9|Designer /LoadCfg' -and -not $r.ComState.bases.erp_temp_test.sessionsDenied) 'отключили новый сеанс, начали загрузку или оставили запрет'
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check (($r.ComLog -join ' ') -match 'TerminateSession 7 .*TerminateSession 9 .*Designer /LoadCfg .*sessionsDenied=0 ') 'пропустили поздно показанный сеанс или не сняли запрет'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession ' }).Count -eq 3) 'повторно отключили один из сеансов'
         }
     },
     @{
@@ -394,19 +395,19 @@ if (Test-Path $log) {
     },
     @{
         Name = 'gate-temp-sessions-new-user'
-        Text = 'при подключении нового сеанса за время предупреждения нельзя отключить даже часть пользователей'
+        Text = 'вход за шесть секунд до запрета. После отсчёта завершаем всех, включая новый сеанс, один раз'
         Run = {
             param($Name)
-            $params = New-TempSessionCase $Name 601
-            $path = Join-Path $params.Sandbox 'test\fakecom.ps1'
-            $inject = '$state.sessions += [pscustomobject]@{ id=8; base="erp_temp_test"; app="1CV8C"; user="Late"; host="pc4" }'
-            $save = 'Save-FakeComState $this.StateFile $state'
-            $code = [IO.File]::ReadAllText($path).Replace($save, ('if ($InfoBase.SessionsDenied) { ' + $inject + ' }; ' + $save))
-            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $params = New-TempSessionCase $Name
+            $params.Com.lateClient = @{ id = 154; base = 'erp_temp_test'; app = '1CV8C'; user = 'Late'; host = 'pc4' }
+            $params.Com.terminateDelayReads = 2
             $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
             $log = $r.ComLog -join ' '
-            Check ($r.ExitCode -ne 0 -and -not $r.Unexpected.Count -and $log -match 'sessionsDenied=1 .*sessionsDenied=0 ') 'изменение состава сеансов не остановило прогон'
-            Check ($log -notmatch 'TerminateSession|Designer /LoadCfg' -and @($r.ComState.sessions).Count -eq 4) 'гейт завершил сеанс или начал загрузку'
+            Check ($log -match 'LateClient 154 .*sessionsDenied=1 .*TerminateSession 4 .*TerminateSession 7 .*TerminateSession 154 .*PendingSession 154 .*Designer /LoadCfg .*sessionsDenied=0 ') 'поздний вход помешал загрузке'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession ' }).Count -eq 3) 'лишняя команда завершения'
+            Check (@($r.ComState.sessions).Count -eq 1 -and $r.ComState.sessions[0].id -eq 5) 'нарушены границы базы'
         }
     },
     @{
