@@ -7594,7 +7594,7 @@ function Add-CheckStep {
         Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
         return
     }
-    if ($FileKey -like 'checkconfig_*' -and $kitItems.Count -gt 1 -and $runSelfCheck -and -not $SkipSelfCheck) {
+    if ($FileKey -like 'checkconfig_*' -and $kitItems.Count -gt 1 -and -not $selfCheckOff) {
         $cache = @{}
         $confirmed = New-Object System.Collections.Generic.List[string]
         $records = @(foreach ($entry in $records) {

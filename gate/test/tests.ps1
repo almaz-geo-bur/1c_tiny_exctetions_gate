@@ -10156,7 +10156,8 @@ exit 0
             $sb = New-Sandbox $Name
             $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'run.ps1'), [ref]$null, [ref]$null)
             $code = $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                $n.Name -in @('Test-KitModuleCall','ConvertTo-CheckRecords','Compare-SelfCheck','Format-SelfCheckText')}, $false)
+                $n.Name -in @('Test-KitModuleCall','ConvertTo-CheckRecords','Compare-SelfCheck','Format-SelfCheckText',
+                    'Add-CheckStep','Compare-WithBaseline','Get-RecordKind','Get-CheckRecordTelemetryKey','Test-DesignerBusy')}, $false)
             foreach ($fn in $code) { . ([scriptblock]::Create($fn.Extent.Text)) }
             $ref = Join-Path $sb 'ref.txt'
             $warning = '[ВНИМАНИЕ] ОтменаПроведенияДокументов/Документ|Заказ :: заказ № ТЕ000020 от <дата>, есть этапы'
@@ -10186,6 +10187,24 @@ exit 0
                 $call.Replace('Переменная не определена','Синтаксическая ошибка'))) {
                 Check (-not (Test-KitModuleCall $bad $items @{})) ('Не подтверждено: ' + $bad)
             }
+            # Проверяем весь шаг. При недоступной обработке одной настройки RunSelfCheck недостаточно.
+            $RunDir = $sb
+            $baselineDir = Join-Path $sb 'baseline'
+            $null = New-Item -ItemType Directory -Path $baselineDir -Force
+            $key = 'checkconfig_Список'
+            [IO.File]::WriteAllText((Join-Path $baselineDir "$key.norm.txt"), '')
+            $kitItems = $items
+            $script:UtCheckIgnore = ''
+            $runSelfCheck = $true
+            $SkipSelfCheck = $false
+            $result = [pscustomobject]@{ Lines=@($msg,$where); TimedOut=$false; ExitCode=101; Log='check.log'; Seconds=1 }
+            function Write-RunLog { param($Message) }
+            function New-StepTelemetryDiagnostic { param($Kind,$Code,$Counts,$Items) return $Counts }
+            function Add-StepResult { param($Name,$Status,$Detail,$Log,$Seconds,$Diagnostic) return $Status }
+            $selfCheckOff = ''
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'OK') 'Метод подтверждён в загруженной библиотеке'
+            $selfCheckOff = 'нет тонкого клиента'
+            Check ((Add-CheckStep 'Проверка' $result $key $true) -eq 'FAIL') 'Без тонкого клиента проверка должна увидеть ошибку'
             $items[0].Loaded = $false
             Check (-not (Test-KitModuleCall $call $items @{})) 'Незагруженная библиотека'
             $items[0].Loaded = $true
