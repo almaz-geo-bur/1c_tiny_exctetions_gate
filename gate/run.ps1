@@ -948,6 +948,10 @@ function Format-SelfCheckText {
     # запусков и время последнего, и без этой замены каждый прогон давал бы её как новую ошибку.
     $result = [regex]::Replace($result, '\d{1,2}\.\d{1,2}\.\d{4}(\s+\d{1,2}:\d{2}(:\d{2})?)?', '<дата>')
     $result = [regex]::Replace($result, '\d{1,2}:\d{2}:\d{2}', '<время>')
+    # В предупреждении об отмене проведения номер меняется вместе с последним документом. Причина остаётся в ключе.
+    if ($result.StartsWith('[ВНИМАНИЕ] ОтменаПроведенияДокументов/', [StringComparison]::Ordinal)) {
+        $result = [regex]::Replace($result, '(№\s*)[\p{L}\d-]*\d(?=\s+от\s+<дата>)', '$1<номер>')
+    }
     $result = [regex]::Replace($result, '\b\d+\b', 'N')
     return $result
 }
@@ -7507,6 +7511,44 @@ function Add-SimpleStep {
     return $false
 }
 
+function Test-KitModuleCall {
+    # Конфигуратор проверяет одно расширение. Подтверждаем только прямой вызов из загруженного комплекта.
+    param([string]$Record, [object[]]$Items, [hashtable]$Cache)
+    if ($Record -notmatch '^\{(?<caller>\w+) [^{}]+\}: Переменная не определена \((?<module>\w+)\) :: .*?<<\?>>\k<module>\.(?<method>\w+)\s*\(.*\(Проверка: (?<mode>Сервер|Внешнее соединение)\)$') { return $false }
+    $caller = $Matches.caller
+    $module = $Matches.module
+    $method = $Matches.method
+    $mode = $Matches.mode
+    if (-not $Cache.ContainsKey($module)) {
+        $Cache[$module] = $null
+        try {
+            $providers = @($Items | Where-Object { $_.Loaded -and $_.Kind -eq 'files' -and
+                (Test-Path -LiteralPath (Join-Path $_.Path "CommonModules\$module.xml") -PathType Leaf) })
+            if ($providers.Count -ne 1) { return $false }
+            $owner = $providers[0]
+            $root = $owner.Path
+            [xml]$config = [IO.File]::ReadAllText((Join-Path $root 'Configuration.xml'))
+            $cfg = $config.MetaDataObject.Configuration
+            if ($cfg.Properties.Name -ne $owner.Name -or $module -notin $cfg.ChildObjects.CommonModule) { return $false }
+            [xml]$meta = [IO.File]::ReadAllText((Join-Path $root "CommonModules\$module.xml"))
+            $props = $meta.MetaDataObject.CommonModule.Properties
+            if ($props.Name -ne $module -or $props.Global -ne 'false') { return $false }
+            $code = [IO.File]::ReadAllText((Join-Path $root "CommonModules\$module\Ext\Module.bsl"))
+            # Не угадываем состав условно компилируемого модуля и доступность его методов.
+            if ($code -match '(?im)^\s*#\s*(Если|If)\b') { return $false }
+            $exports = @{}
+            foreach ($decl in [regex]::Matches($code, '(?im)^[ \t]*(?:Процедура|Функция|Procedure|Function)\s+(\w+)\s*\([^()]*\)\s+(?:Экспорт|Export)\b')) {
+                $exports[$decl.Groups[1].Value] = $true
+            }
+            $Cache[$module] = @{ Owner = $owner.Name; Methods = $exports; Сервер = $props.Server; 'Внешнее соединение' = $props.ExternalConnection }
+        }
+        catch { return $false }
+    }
+    $library = $Cache[$module]
+    return ($null -ne $library -and $caller -ne $library.Owner -and $library[$mode] -eq 'true' -and
+        $library.Methods.ContainsKey($method) -and $caller -in @($Items | Where-Object { $_.Loaded } | ForEach-Object { $_.Name }))
+}
+
 function Add-CheckStep {
     # Шаг проверки. Оценивается не код возврата, а новые относительно эталона записи:
     # ошибки компиляции, неразрешимые ссылки и всё незнакомое блокируют, «возможно ошибочное» только предупреждает.
@@ -7551,6 +7593,18 @@ function Add-CheckStep {
         $chkDiag = New-StepTelemetryDiagnostic -Kind 'config_check' -Code 'exec_failed' -Counts @{ exitCode = $Result.ExitCode }
         Add-StepResult -Name $Name -Status $badStatus -Detail $detail -Log $Result.Log -Seconds $Result.Seconds -Diagnostic $chkDiag
         return
+    }
+    if ($FileKey -like 'checkconfig_*' -and $kitItems.Count -gt 1 -and $runSelfCheck -and -not $SkipSelfCheck) {
+        $cache = @{}
+        $confirmed = New-Object System.Collections.Generic.List[string]
+        $records = @(foreach ($entry in $records) {
+            if (Test-KitModuleCall $entry $kitItems $cache) { $confirmed.Add($entry) }
+            else { $entry }
+        })
+        if ($confirmed.Count) {
+            [IO.File]::WriteAllLines((Join-Path $RunDir ($FileKey + '.resolved.txt')), $confirmed.ToArray(), $Utf8Bom)
+            Write-RunLog ("{0}: подтверждено обращений к экспортным методам других расширений: {1} ({2}.resolved.txt)" -f $Name, $confirmed.Count, $FileKey)
+        }
     }
     # Записи - только у проверки, которая выполнилась: иначе разбор (report.ps1) сравнивал бы с эталоном текст
     # ошибки запуска и писал «исправлено» всё, что в эталоне (прогон 19.11: «исправлено 1399»).
