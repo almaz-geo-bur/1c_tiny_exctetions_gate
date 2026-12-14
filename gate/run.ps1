@@ -8861,13 +8861,53 @@ function Enter-TestWriteWindow {
         return
     }
     if ($script:FileBase -or $sessionPolicy -eq 'Continue') { return }
-    $link = Connect-TestBaseAgent
-    $window = @{ Link = $link; State = New-GateLockState }
-    $script:TestWindow = $window
+    # При конфликте повторяется только получение доступа. Все решения о завершении
+    # сеансов принимаются заново, по свежему списку, без повторного запуска прогона.
+    while ($true) {
+        Test-UiStop
+        $window = @{ Link = Connect-TestBaseAgent; State = New-GateLockState }
+        $script:TestWindow = $window
+        try { Start-TestWriteWindow -Window $window -ForActions:$ForActions }
+        catch {
+            # Только подтверждённый конфликт ДО записи. Потеря ответа, ошибка доступа
+            # и отмена не дают права продолжить с неопределённым состоянием кластера.
+            if (-not $window.State.Conflict -or $window.State.Expected.Count) { throw }
+        }
+        if (-not $window.State.Conflict) { return }
+        $reason = 'Блокировка входа в {0} — {1}.' -f $script:Base, $window.State.Conflict
+        Add-PrepLine $reason 'Yellow'
+        if ($sessionPolicy -ne 'Ask' -or -not (Test-UiCanAsk)) { throw $reason }
+        $conflictQuestion = @{
+            Header = $reason
+            Keys = @('1', '2')
+            Labels = @('Проверить ещё раз', 'Остановить прогон')
+            Notes = @('Жду освобождения базы. Выполненные шаги сохранены. Чужой запрет и сеансы не трогаю.')
+            CancelKey = '2'
+            DefaultKey = '1'
+            Poll = {
+                $live = Read-TestBaseInfoBase $window.Target
+                if ((Get-GateSessionPeriod $live) -in @('Open', 'Expired')) { return 'ready' }
+                return ''
+            }
+        }
+        $answer = Read-UiChoice @conflictQuestion
+        if ($answer -notin @('1', 'ready')) { throw [OperationCanceledException]::new('Ожидание освобождения базы отменено оператором.') }
+    }
+}
+
+function Start-TestWriteWindow {
+    param($Window, [switch]$ForActions)
+    $link = $Window.Link
     $sessions = @(Get-TestBaseSessions $link)
     if (@($sessions | Where-Object { $_.IsError }).Count) {
         if ($sessionPolicy -ne 'Ask') { throw 'Перед обновлением не удалось проверить сеансы.' }
         Add-PrepLine 'Не удалось прочитать сеансы. Продолжаю без блокировки и завершения сеансов.' 'Yellow'
+        return
+    }
+    $window.Target = Get-TestBaseInfoBase $link
+    $info = $window.Target.InfoBase
+    if ((Get-GateSessionPeriod $info) -notin @('Open', 'Expired')) {
+        $window.State.Conflict = Get-GateSessionPeriodText $info
         return
     }
     if (-not $sessions.Count) { return }
@@ -8926,7 +8966,6 @@ function Enter-TestWriteWindow {
         if (-not $sessions.Count) { return }
     }
     $window.Approved = $sessions
-    $window.Target = Get-TestBaseInfoBase $link
     if ($choice -eq 'Warn') {
         $plan = New-GateTempWarning $tempWarnMinutes $minutes
         $window.From = $plan.From
@@ -8939,7 +8978,7 @@ function Enter-TestWriteWindow {
         $window.Until = $now.AddMinutes($minutes)
         $message = 'Идёт обновление. Вход закрыт до {0}.' -f $window.Until.ToString('HH:mm:ss')
     }
-    Set-GateSessionLock $window.State $window.Target $window.From $window.Until $script:UnlockCode $message { param($t) Read-TestBaseInfoBase $t }
+    Set-GateSessionLock $window.State $window.Target $window.From $window.Until $script:UnlockCode $message { param($t) Read-TestBaseInfoBase $t } -ReplaceExpiredTemp
     Add-PrepLine $message 'Yellow'
     if ($choice -eq 'Warn') { Wait-TestSessionWarning }
     Assert-TestWriteLock
@@ -10246,6 +10285,9 @@ else {
         Add-PrepLine ("блокировку регламентных заданий поставить не смог: {0}. Поставь её в консоли кластера (erp_temp - Свойства) или задай AdminUser с паролем" -f $_.Exception.Message) 'Yellow'
     }
 
+    if ($null -ne $prepTarget -and [bool]$prepTarget.InfoBase.SessionsDenied) {
+        Add-PrepLine ("Вход в {0} — {1}." -f $script:Base, (Get-GateSessionPeriodText $prepTarget.InfoBase))
+    }
     $prepCanAsk = Test-UiCanAsk
 
     $prepSessions = @(Get-TestBaseSessions $prepLink)

@@ -16,6 +16,7 @@ function New-GateLockState {
     return @{
         JobsSet = $false
         JobsUncertain = $false
+        Conflict = $null
         Before = $null
         Expected = @()
         # Метка запуска в сообщении блокировки: его видят пользователи, поэтому она короткая.
@@ -76,16 +77,57 @@ function Set-GateJobsLock {
     return $true
 }
 
+# Флаг в кластере может пережить срок запрета. Пустая дата 1С (0001 или 0100 год)
+# не задаёт границу. Сомнительный интервал никогда не даёт разрешения на замену.
+function Get-GateSessionPeriod {
+    param($InfoBase, [datetime]$Now = (Get-Date))
+    if (-not [bool]$InfoBase.SessionsDenied) { return 'Open' }
+    $from = $InfoBase.DeniedFrom
+    $until = $InfoBase.DeniedTo
+    if (($null -ne $from -and $from -isnot [datetime]) -or
+        ($null -ne $until -and $until -isnot [datetime])) { return 'Unknown' }
+    $hasStart = ($null -ne $from -and $from.Year -ge 1900)
+    $hasEnd = ($null -ne $until -and $until.Year -ge 1900)
+    if ($hasStart -and $hasEnd -and $from -ge $until) { return 'Unknown' }
+    if ($hasStart -and $from -gt $Now) { return 'Scheduled' }
+    if ($hasEnd -and $until -lt $Now) { return 'Expired' }
+    return 'Active'
+}
+
+function Get-GateSessionPeriodText {
+    param($InfoBase)
+    $period = Get-GateSessionPeriod $InfoBase
+    if ($period -eq 'Open') { return 'вход открыт' }
+    if ($period -eq 'Unknown') { return 'срок запрета не удалось подтвердить' }
+    if ($period -eq 'Expired') { return ('срок запрета истёк {0:dd.MM.yyyy HH:mm:ss}' -f $InfoBase.DeniedTo) }
+    $text = 'запрет действует'
+    if ($period -eq 'Scheduled') { $text = 'запрет запланирован с {0:dd.MM.yyyy HH:mm:ss}' -f $InfoBase.DeniedFrom }
+    if ($null -ne $InfoBase.DeniedTo -and $InfoBase.DeniedTo.Year -ge 1900) {
+        return ('{0} до {1:dd.MM.yyyy HH:mm:ss}' -f $text, $InfoBase.DeniedTo)
+    }
+    return ($text + ', окончание не задано')
+}
+
 function Set-GateSessionLock {
-    param($State, $Target, [datetime]$From, [datetime]$Until, [string]$Code, [string]$Message, [scriptblock]$ReadAgain)
+    param($State, $Target, [datetime]$From, [datetime]$Until, [string]$Code, [string]$Message, [scriptblock]$ReadAgain, [switch]$ReplaceExpiredTemp)
     if (Get-Variable UiStopState -ErrorAction SilentlyContinue) { Test-UiStop }
     $infoBase = & $ReadAgain $Target
     if ($State.Expected.Count) {
         if (-not (Test-GateSessionLock $State $InfoBase)) { throw 'Блокировка начала сеансов изменилась во время обновления. Сверьте срок и сообщение блокировки в консоли кластера и согласуйте продолжение с её владельцем.' }
     }
     else {
-        if ([bool]$InfoBase.SessionsDenied) { throw 'Блокировка начала сеансов уже установлена. Проверьте срок и сообщение блокировки в консоли кластера. Согласуйте время повтора с её владельцем.' }
+        if ([bool]$InfoBase.SessionsDenied) {
+            if (-not $ReplaceExpiredTemp) { throw 'Блокировка начала сеансов уже установлена. Проверьте срок и сообщение блокировки в консоли кластера. Согласуйте время повтора с её владельцем.' }
+            # Проверка свежих свойств здесь обязательна и после вопроса оператору.
+            if ((Get-GateSessionPeriod $InfoBase) -ne 'Expired') {
+                $State.Conflict = Get-GateSessionPeriodText $InfoBase
+                throw ('Блокировка начала сеансов уже установлена. ' + $State.Conflict)
+            }
+        }
         $State.Before = Get-GateSessionSettings $InfoBase
+        # Заменяем истёкший запрет в той же записи. После обновления восстанавливаем
+        # реквизиты выключенной блокировки, не включая старый флаг снова.
+        $State.Before.SessionsDenied = $false
     }
 
     # Кластер хранит время с точностью до секунды. Метка отличает два запуска с одним кодом разрешения.

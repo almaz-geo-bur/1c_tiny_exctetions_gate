@@ -27,6 +27,157 @@ function New-TempSessionCase {
 
 @(
     @{
+        Name = 'gate-temp-sessions-stale-race'
+        Text = 'пока вводили срок, другой оператор запланировал окно. Ничего не перезаписываем и даём выбор'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $base = $params.Com.bases.erp_temp_test
+            $base.scheduledJobsDenied = $true
+            $base.sessionsDenied = $true
+            $base.deniedFrom = (Get-Date).AddDays(-3).ToString('s')
+            $base.deniedTo = (Get-Date).AddDays(-2).ToString('s')
+            $params.Answers[3] = @{ Kind='one'; Header='Блокировка входа.*запланирован'; Item='^Остановить прогон' }
+            $path = Join-Path $params.Sandbox 'run.ps1'
+            $beforeWrite = '$plan = New-GateTempWarning $tempWarnMinutes $minutes'
+            $inject = '$m=Read-FakeComState $env:CI_FAKE_COM; $b=$m.bases.erp_temp_test; $b.deniedFrom=(Get-Date).AddMinutes(5).ToString("s"); $b.deniedTo=(Get-Date).AddHours(1).ToString("s"); $b.deniedMessage="Scheduled"; Save-FakeComState $env:CI_FAKE_COM $m'
+            $code = [IO.File]::ReadAllText($path).Replace($beforeWrite, ($beforeWrite + '; ' + $inject))
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            Check ($r.ExitCode -ne 0 -and -not $r.Unexpected.Count -and -not $r.UnusedAnswers) 'не предложен выбор при смене блокировки'
+            Check ($r.ComState.bases.erp_temp_test.deniedMessage -eq 'Scheduled' -and ($r.ComLog -join ' ') -notmatch 'UpdateInfoBase|TerminateSession|Designer /LoadCfg') 'изменили будущую блокировку или начали загрузку'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-stale-resume'
+        Text = 'после обновления гейта продолжаем остановленный прогон с загрузки, без новой самопроверки до загрузки и без нового копирования'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $original = $params.Answers
+            $params.Answers = @(@{ Kind='one'; Header='есть сеансы'; Item='^Выйти' })
+            $first = Invoke-Script @params
+            $file = Join-Path $first.RunDir 'resume.json'
+            $state = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+            Check ($first.ExitCode -ne 0 -and $state.phases.before.state -eq 'done' -and $state.phases.backup.state -eq 'done') 'до остановки не сохранены этапы'
+            $state.gateVersion = '20261214.102318'
+            [IO.File]::WriteAllText($file, (ConvertTo-Json $state -Depth 20), $utf8Bom)
+            $params.Arguments = '-Resume last -FromStep load -OnNotGreen Keep'
+            $params.Answers = $original
+            $base = $params.Com.bases.erp_temp_test
+            $base.scheduledJobsDenied = $true
+            $base.sessionsDenied = $true
+            $base.deniedFrom = (Get-Date).AddDays(-3).ToString('s')
+            $base.deniedTo = (Get-Date).AddDays(-2).ToString('s')
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            $log = @($r.ComLog | Select-Object -Skip @($first.ComLog).Count) -join ' '
+            Check ($log -notmatch 'Designer /DumpCfg' -and $log -match 'sessionsDenied=1 .*17 мин.*Designer /LoadCfg .*sessionsDenied=0 ') 'потеряли копию или не обновили базу'
+            $next = [IO.File]::ReadAllText((Join-Path $r.RunDir 'resume.json')) | ConvertFrom-Json
+            Check ($next.phases.before.from -eq $state.runId -and $next.phases.backup.from -eq $state.runId) 'готовые этапы выполнены повторно'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-stale-load'
+        Text = 'старый флажок с истёкшим сроком заменяется за одну запись и после обновления не возвращается'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $base = $params.Com.bases.erp_temp_test
+            $base.scheduledJobsDenied = $true
+            $base.sessionsDenied = $true
+            $base.deniedFrom = (Get-Date).AddDays(-12).Date.AddHours(4).ToString('s')
+            $base.deniedTo = (Get-Date).AddDays(-12).Date.AddHours(8).ToString('s')
+            $base.deniedMessage = 'Окно закончилось'
+            $base.permissionCode = 'prior'
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            $log = $r.ComLog -join ' '
+            Check ($log -match 'Designer /DumpCfg .*sessionsDenied=1 .*17 мин.*TerminateSession 4 .*TerminateSession 7 .*Designer /LoadCfg .*Designer /UpdateDBCfg .*sessionsDenied=0 .*Designer /Check') 'старый запрет помешал предупреждению или нарушен порядок открытия'
+            Check (@($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_temp_test' }).Count -eq 2) 'ожидали только запись предупреждения и снятие, без промежуточного сброса'
+            $after = $r.ComState.bases.erp_temp_test
+            Check (-not $after.sessionsDenied -and $after.scheduledJobsDenied -and $after.permissionCode -eq 'prior') 'неверное восстановление параметров тестовой базы'
+            Check ($log -notmatch 'UpdateInfoBase erp_base|TerminateSession 5') 'затронута другая база'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-stale-manual'
+        Text = 'предупреждение доступно в ручном меню при истёкшем сроке, отмена не включает старый запрет'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $deployConfig
+            $com = New-ComState
+            $base = $com.bases.erp_temp_test
+            $base.sessionsDenied = $true
+            $base.deniedFrom = (Get-Date).AddDays(-3).ToString('s')
+            $base.deniedTo = (Get-Date).AddDays(-2).ToString('s')
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-ManualLocks -LocksBase Temp' -Com $com -Answers @(
+                @{ Kind = 'one'; Header = 'Блокировки erp_temp_test'; Item = '^Предупредить пользователей' },
+                @{ Kind = 'text'; Header = 'На сколько минут'; Text = '7' },
+                @{ Kind = 'one'; Header = 'Вход в erp_temp_test'; Cancel = $true },
+                @{ Kind = 'one'; Header = 'Блокировки erp_temp_test'; Item = '^Готово' })
+            Check-DeployCommon $r
+            Check ($r.ExitCode -eq 0 -and ($r.ComLog -join ' ') -match 'sessionsDenied=1 .*7 мин.*sessionsDenied=0 ' -and -not $r.ComState.bases.erp_temp_test.sessionsDenied) 'старый запрет не заменён или включился снова'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-stale-boundaries'
+        Text = 'даты из остановленного прогона и защита бессрочного, будущего, некорректного и чужого запретов'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            . (Join-Path $sb 'locks.ps1')
+            $now = [datetime]'2026-12-14T11:02:30'
+            $info = [pscustomobject]@{ SessionsDenied=$true; DeniedFrom=[datetime]'2026-12-02T04:21:24'; DeniedTo=[datetime]'2026-12-02T08:00:00'; PermissionCode='prior'; DeniedMessage='Старое окно' }
+            Check ((Get-GateSessionPeriod $info $now) -eq 'Expired') 'запрет от 2 декабря не признан закончившимся'
+            Check ((Get-GateSessionPeriod $info $info.DeniedTo) -ne 'Expired') 'преждевременная замена на граничной секунде'
+            foreach ($value in @($null, [datetime]::MinValue, [datetime]'0100-01-01', '', 'ошибка', $now.AddDays(1), $info.DeniedFrom.AddMinutes(-1))) {
+                $info.DeniedTo = $value
+                Check ((Get-GateSessionPeriod $info $now) -notin @('Expired','Open')) 'не подтверждено окончание запрета, а замена разрешена'
+            }
+            $info.DeniedFrom = $now.AddMinutes(1)
+            Check ((Get-GateSessionPeriod $info $now) -ne 'Expired') 'будущий запрет принят за истёкший'
+            $info.DeniedTo = $now.AddHours(2)
+            Check ((Get-GateSessionPeriod $info $now) -eq 'Scheduled') 'будущий запрет не распознан'
+            $info.DeniedFrom = $now.AddHours(-2)
+            Check ((Get-GateSessionPeriod $info $now) -eq 'Active') 'действующий запрет не распознан'
+            $info.DeniedFrom = (Get-Date).AddDays(-3)
+            $info.DeniedTo = (Get-Date).AddDays(-2)
+            $state = New-GateLockState
+            $refused = $false
+            try { Set-GateSessionLock $state $null $now $now.AddMinutes(10) 'test' 'Проверка' { $info } }
+            catch { $refused = $_.Exception.Message -like '*уже установлена*' }
+            Check ($refused -and -not $state.Expected.Count -and $info.PermissionCode -eq 'prior') 'вне тестового режима истёкшую запись изменили'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-stale-retry'
+        Text = 'при конфликте можно дождаться освобождения базы, перечитать сеансы и продолжить с готовой копией'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $base = $params.Com.bases.erp_temp_test
+            $base.scheduledJobsDenied = $true
+            $base.sessionsDenied = $true
+            $base.deniedFrom = (Get-Date).AddMinutes(-25).ToString('s')
+            $base.deniedTo = (Get-Date).AddMinutes(20).ToString('s')
+            $params.Answers = @(@{ Kind='one'; Header='Блокировка входа.*erp_temp_test'; Item='^Проверить ещё раз' }) + $params.Answers
+            # Имитируем снятие владельцем при перепроверке. Повторить резервное копирование нельзя.
+            $path = Join-Path $params.Sandbox 'run.ps1'
+            $ask = '$answer = Read-UiChoice @conflictQuestion'
+            $release = '$mock = Read-FakeComState $env:CI_FAKE_COM; $mock.bases.erp_temp_test.sessionsDenied = $false; Save-FakeComState $env:CI_FAKE_COM $mock'
+            $code = [IO.File]::ReadAllText($path).Replace($ask, ($ask + '; ' + $release))
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check (@($r.ComLog | Where-Object { $_ -match 'Designer /DumpCfg' }).Count -eq 1) 'при повторе потеряна готовая копия'
+            Check (($r.ComLog -join ' ') -match 'sessionsDenied=1 .*17 мин.*TerminateSession 4 .*Designer /LoadCfg .*sessionsDenied=0 ') 'после освобождения не продолжили с предупреждением'
+        }
+    },
+    @{
         Name = 'gate-temp-sessions-update-error'
         Text = 'при ошибке обновления вход открыт до отката, запрет заданий живёт отдельно до завершения прогона'
         Run = {
@@ -82,7 +233,7 @@ function New-TempSessionCase {
         Run = {
             param($Name)
             $params = New-TempSessionCase $Name
-            $params.Answers = @($params.Answers[0..2])
+            $params.Answers = @(@{ Kind = 'one'; Header = 'Блокировка входа.*erp_temp_test'; Item = '^Остановить прогон' })
             $base = $params.Com.bases.erp_temp_test
             $base.sessionsDenied = $true
             $base.deniedMessage = 'Обслуживание'

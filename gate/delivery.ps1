@@ -1319,12 +1319,12 @@ function Lock-DeliveryTemp {
     $target = Get-BaseInfo -Link $link -BaseName $script:TempBase -User $script:TempUser -Password $script:TempPassword
     $info = Read-BaseInfoAgain $target $script:TempBase
     $lock = [pscustomobject]@{ Ok = $true; Why = ''; Own = $false; Link = $link; Target = $target; State = (New-GateLockState) }
-    if ([bool]$info.SessionsDenied) {
+    if ([bool]$info.SessionsDenied -and (Get-GateSessionPeriod $info) -ne 'Expired') {
         if ([string]$info.PermissionCode -cne $script:UnlockCode) { return [pscustomobject]@{ Ok = $false; Why = 'в temp чужая блокировка начала сеансов с другим кодом разрешения'; Own = $false } }
     }
     else {
         $until = (Get-Date).AddHours($tempSessionLockHours)
-        Set-GateSessionLock $lock.State $target ((Get-Date).AddMinutes(-30)) $until $script:UnlockCode 'Идёт приёмка поставки в temp' { param($t) Read-BaseInfoAgain $t $script:TempBase }
+        Set-GateSessionLock $lock.State $target ((Get-Date).AddMinutes(-30)) $until $script:UnlockCode 'Идёт приёмка поставки в temp' { param($t) Read-BaseInfoAgain $t $script:TempBase } -ReplaceExpiredTemp
         $lock.Own = $true
         $script:DeliveryTempLock = $lock
     }
