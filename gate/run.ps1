@@ -8747,17 +8747,69 @@ function Connect-TestBaseAgent {
     return $link
 }
 
+# Чтение свойств через рабочий процесс открывает COMConsole даже при запрете входа.
+# Для списка сеансов и их завершения агенту достаточно проверенной короткой регистрации.
+function Close-TestWorkerConnection {
+    param($Link)
+    if (-not $Link.PSObject.Properties['Targets'] -or -not $Link.Targets.ContainsKey($script:Base)) { return }
+    $target = $Link.Targets[$script:Base]
+    $Link.Targets.Remove($script:Base)
+    $address = [pscustomobject]@{ Cluster = $target.Cluster; ShortBase = $target.ShortBase }
+    $Link | Add-Member -NotePropertyName SessionAddress -NotePropertyValue $address -Force
+    foreach ($key in 'InfoBase', 'Process') {
+        $value = $target.$key
+        $target.$key = $null
+        if ($null -ne $value -and [Runtime.InteropServices.Marshal]::IsComObject($value)) {
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($value)
+            if ($key -eq 'Process') {
+                # Освобождаем и временные COM-объекты, полученные при чтении свойств.
+                [GC]::Collect()
+                [GC]::WaitForPendingFinalizers()
+            }
+        }
+    }
+}
+
+function Get-TestSessionAddress {
+    param($Link)
+    if (-not $Link.PSObject.Properties['SessionAddress']) {
+        $null = Resolve-ClusterBase $Link $script:Base $adminUser $adminPassword
+    }
+    Close-TestWorkerConnection $Link
+    if ($Link.SessionAddress.ShortBase.Name -ine $script:Base) { throw 'Изменилась регистрация тестовой базы.' }
+    return $Link.SessionAddress
+}
+
+function Get-TestSessionSettings {
+    param($Link)
+    try {
+        $target = Get-TestBaseInfoBase $Link
+        return (Get-GateSessionSettings $target.InfoBase)
+    }
+    finally { Close-TestWorkerConnection $Link }
+}
+
+function Restore-TestBaseLocks {
+    param($State, [bool]$ReleaseJobs)
+    $link = Connect-TestBaseAgent
+    try {
+        $target = Get-TestBaseInfoBase $link
+        return (Restore-GateLocks $State $target $ReleaseJobs { param($t) Read-TestBaseInfoBase $t })
+    }
+    finally { Close-TestWorkerConnection $link }
+}
+
 function Get-TestBaseSessions {
     # Сеансы тестовой базы по данным агента сервера: имя базы сравнивается целиком.
     # Возвращает объекты: Text - для человека, User - имя пользователя 1С, IsDesigner - конфигуратор, IsError - не получилось прочитать.
     param($Link)
     $list = New-Object System.Collections.Generic.List[object]
     try {
-        $target = Resolve-ClusterBase $Link $script:Base $adminUser $adminPassword
+        $target = Get-TestSessionAddress $Link
         foreach ($session in @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))) {
             $userName = ''
             try { $userName = [string]$session.userName } catch { $userName = '' }
-            $list.Add([pscustomobject]@{ Text = (Format-ClusterSession $session); Id = [string]$session.SessionID; User = $userName; IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false })
+            $list.Add([pscustomobject]@{ Text = (Format-ClusterSession $session); Id = [string]$session.SessionID; App = [string]$session.AppID; Started = [string]$session.StartedAt; User = $userName; IsDesigner = ([string]$session.AppID -eq 'Designer'); IsError = $false })
         }
     }
     catch { $list.Add([pscustomobject]@{ Text = $_.Exception.Message; User = ''; IsDesigner = $false; IsError = $true }) }
@@ -8797,12 +8849,17 @@ function Get-TestLockTime { Get-Date }
 
 function Assert-TestWriteLock {
     $window = $script:TestWindow
-    $info = Read-TestBaseInfoBase $window.Target
+    $info = Get-TestSessionSettings $window.Link
     if (-not (Test-GateSessionLock $window.State $info) -or
         -not (Test-GateSameMoment $window.From $info.DeniedFrom) -or
         -not (Test-GateSameMoment $window.Until $info.DeniedTo)) {
         throw 'Кластер не подтвердил наш запрет входа с указанным сроком. Обновление остановлено.'
     }
+    Assert-TestLockTime
+}
+
+function Assert-TestLockTime {
+    $window = $script:TestWindow
     $now = Get-TestLockTime
     if ($now -lt $window.From -or $now -ge $window.Until) {
         throw 'Время блокировки за пределами заданного интервала. Обновление остановлено, срок не продлеваю.'
@@ -8823,7 +8880,7 @@ function Wait-TestSessionWarning {
             try {
                 $remaining = $window.From - (Get-TestLockTime)
                 if ($remaining.TotalSeconds -le 0) { return 'ready' }
-                $info = Read-TestBaseInfoBase $window.Target
+                $info = Get-TestSessionSettings $window.Link
                 if (-not (Test-GateSessionLock $window.State $info)) { return 'changed' }
                 $list = @(Get-TestBaseSessions $window.Link)
                 if (@($list | Where-Object { $_.IsError }).Count) { return 'error' }
@@ -8848,10 +8905,15 @@ function Wait-TestSessionExit {
     $readErrors = 0
     $lastCount = -1
     $title = 'Жду завершения сеансов ' + $script:Base
+    # Пока сеансы уходят, опрашиваем только агент. Повторное чтение свойств
+    # через рабочий процесс само может создавать новые COMConsole.
+    Assert-TestWriteLock
+    $waited = $false
+    $confirmedAfterWait = $false
     try {
         while ($true) {
             Test-UiStop
-            Assert-TestWriteLock
+            Assert-TestLockTime
             $sessions = @(Get-TestBaseSessions $Link)
             $errors = @($sessions | Where-Object { $_.IsError })
             if ($errors.Count) {
@@ -8862,13 +8924,23 @@ function Wait-TestSessionExit {
                 $detail = 'Повторяю чтение списка сеансов'
             }
             else {
-                if (-not $sessions.Count) { break }
+                if (-not $sessions.Count) {
+                    if (-not $waited -or $confirmedAfterWait) { break }
+                    # Только одно повторное чтение свойств. Если оно породит ещё одну
+                    # консоль, далее ждём её выхода исключительно через агент.
+                    Assert-TestWriteLock
+                    $confirmedAfterWait = $true
+                    continue
+                }
                 $readErrors = 0
                 foreach ($entry in $sessions) {
+                    # Служебный сеанс может закрываться с задержкой. Его не отключаем
+                    # и не считаем базу свободной, пока он виден агенту.
+                    if ($entry.App -eq 'COMConsole') { continue }
                     if ($entry.IsDesigner -or -not @($script:TestWindow.Approved | Where-Object {
                         $_.Id -eq $entry.Id -and $_.User -ceq $entry.User
                     }).Count) {
-                        throw ('Появился новый сеанс {0}. Его не отключаю, загрузку не начинаю.' -f $entry.Id)
+                        throw ('Появился новый сеанс {0} ({1}, начало {2}). Его не отключаю, загрузку не начинаю.' -f $entry.Id, $entry.App, $entry.Started)
                     }
                 }
                 $ids = $sessions.Id -join ', '
@@ -8877,10 +8949,12 @@ function Wait-TestSessionExit {
                 }
                 $detail = 'Осталось сеансов — {0}' -f $sessions.Count
                 if ($sessions.Count -ne $lastCount) {
-                    Write-RunLog ('{0}. {1}. Номера — {2}' -f $title, $detail, $ids)
+                    $types = @($sessions | ForEach-Object { '{0} ({1}, начало {2})' -f $_.Id, $_.App, $_.Started })
+                    Write-RunLog ('{0}. {1}. {2}' -f $title, $detail, ($types -join ', '))
                     $lastCount = $sessions.Count
                 }
             }
+            $waited = $true
             Write-UiProgress -Title $title -Elapsed $clock.Elapsed.TotalSeconds -Detail $detail
             Start-Sleep -Milliseconds 500
         }
@@ -8894,8 +8968,7 @@ function Exit-TestWriteWindow {
     if ($null -eq $window) { return }
     if ($window.State.Expected.Count) {
         # Свежая связь с кластером на случай долгой загрузки или потери соединения.
-        $target = Get-TestBaseInfoBase (Connect-TestBaseAgent)
-        $released = Restore-GateLocks $window.State $target $false { param($t) Read-TestBaseInfoBase $t }
+        $released = Restore-TestBaseLocks $window.State $false
         if ($released) { Add-PrepLine ("Снял у {0} {1}." -f $script:Base, $released) 'Green' }
     }
     $script:TestWindow = $null
@@ -8905,7 +8978,7 @@ function Enter-TestWriteWindow {
     param([switch]$ForActions)
     # Несколько подряд идущих команд одного обновления не требуют повторного отсчёта.
     if ($null -ne $script:TestWindow) {
-        if ($script:TestWindow.State.Expected.Count) { Assert-TestWriteLock }
+        if ($script:TestWindow.State.Expected.Count) { Wait-TestSessionExit -Link $script:TestWindow.Link }
         return
     }
     if ($script:FileBase -or $sessionPolicy -eq 'Continue') { return }
@@ -8933,7 +9006,7 @@ function Enter-TestWriteWindow {
             CancelKey = '2'
             DefaultKey = '1'
             Poll = {
-                $live = Read-TestBaseInfoBase $window.Target
+                $live = Get-TestSessionSettings $window.Link
                 if ((Get-GateSessionPeriod $live) -in @('Open', 'Expired')) { return 'ready' }
                 return ''
             }
@@ -8952,8 +9025,7 @@ function Start-TestWriteWindow {
         Add-PrepLine 'Не удалось прочитать сеансы. Продолжаю без блокировки и завершения сеансов.' 'Yellow'
         return
     }
-    $window.Target = Get-TestBaseInfoBase $link
-    $info = $window.Target.InfoBase
+    $info = Get-TestSessionSettings $link
     if ((Get-GateSessionPeriod $info) -notin @('Open', 'Expired')) {
         $window.State.Conflict = Get-GateSessionPeriodText $info
         return
@@ -9026,13 +9098,16 @@ function Start-TestWriteWindow {
         $window.Until = $now.AddMinutes($minutes)
         $message = 'Идёт обновление. Вход закрыт до {0}.' -f $window.Until.ToString('HH:mm:ss')
     }
-    Set-GateSessionLock $window.State $window.Target $window.From $window.Until $script:UnlockCode $message { param($t) Read-TestBaseInfoBase $t } -ReplaceExpiredTemp
+    try {
+        $target = Get-TestBaseInfoBase $link
+        Set-GateSessionLock $window.State $target $window.From $window.Until $script:UnlockCode $message { param($t) Read-TestBaseInfoBase $t } -ReplaceExpiredTemp
+    }
+    finally { Close-TestWorkerConnection $link }
     Add-PrepLine $message 'Yellow'
     if ($choice -eq 'Warn') { Wait-TestSessionWarning }
     Assert-TestWriteLock
     foreach ($line in @(Stop-TestBaseSessions -Link $link -Approved $window.Approved)) { Add-PrepLine $line }
     Wait-TestSessionExit -Link $link
-    Assert-TestWriteLock
 }
 
 function Clear-TestBaseLocks {
@@ -9040,8 +9115,7 @@ function Clear-TestBaseLocks {
     $releaseJobs = $script:JobsLockRelease -or $UiStopState.Stopping
     if ($null -eq $state -or (-not $state.Expected.Count -and -not ($state.JobsSet -and $releaseJobs))) { return }
     try {
-        $target = Get-TestBaseInfoBase (Connect-TestBaseAgent)
-        $released = Restore-GateLocks $state $target $releaseJobs { param($t) Read-TestBaseInfoBase $t }
+        $released = Restore-TestBaseLocks $state $releaseJobs
         if ($released) {
             $text = "Снял у {0}: {1}." -f $script:Base, $released
             Write-Host $text
@@ -9068,20 +9142,39 @@ function Stop-TestBaseSessions {
         return $lines.ToArray()
     }
     if ($null -eq $Link) { $Link = Connect-TestBaseAgent }
-    $target = Resolve-ClusterBase $Link $script:Base $adminUser $adminPassword
+    $target = Get-TestSessionAddress $Link
     $killed = 0
-    $current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))
-    # Сначала проверить весь перечень. Завершаем именно эти объекты сеансов, без повторного запроса.
-    if ($Approved.Count) {
-        foreach ($session in $current) {
-            $id = [string]$session.SessionID
-            $user = [string]$session.userName
-            if (-not $id -or -not $user -or $session.AppID -eq 'Designer' -or
-                -not @($Approved | Where-Object { $_.Id -eq $id -and $_.User -ceq $user }).Count) {
-                throw 'Состав сеансов изменился. Автозавершение отменено, повторите проверку.'
+    # При проверке запрета только что закрытая консоль может ещё быть видна.
+    # Новую консоль не отключаем. Перед первой командой заново сверяем весь список.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $waiting = $false
+    try {
+        while ($true) {
+            $current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))
+            if (-not $Approved.Count) { break }
+            $pending = $false
+            foreach ($session in $current) {
+                $id = [string]$session.SessionID
+                $user = [string]$session.userName
+                if ($id -and $user -and $session.AppID -ne 'Designer' -and
+                    @($Approved | Where-Object { $_.Id -eq $id -and $_.User -ceq $user }).Count) { continue }
+                if ($session.AppID -ne 'COMConsole') {
+                    $started = 'не указано'
+                    if ($session.PSObject.Properties['StartedAt']) { $started = [string]$session.StartedAt }
+                    throw ('Состав сеансов изменился. Автозавершение отменено. Сеанс {0} ({1}, начало {2}).' -f $id, $session.AppID, $started)
+                }
+                $pending = $true
             }
+            if (-not $pending) { break }
+            Test-UiStop
+            Assert-TestLockTime
+            if ($clock.Elapsed.TotalSeconds -ge 60) { throw 'Новая служебная консоль осталась в базе через 60 с. Автозавершение отменено.' }
+            $waiting = $true
+            Write-UiProgress -Title 'Жду выхода служебной консоли перед завершением сеансов' -Elapsed $clock.Elapsed.TotalSeconds
+            Start-Sleep -Milliseconds 500
         }
     }
+    finally { if ($waiting) { Complete-UiProgress } }
     foreach ($session in $current) {
         $description = Format-ClusterSession $session
         $isDesigner = ([string]$session.AppID -eq 'Designer')
@@ -10097,7 +10190,7 @@ if ($Tests) {
     if (-not $script:FileBase -and $Tests -ne 'Take') {
         # Цель в кластере запоминается с начала запуска. Не определилась - как и в прогоне: стоп только на двух
         # регистрациях одного имени, в остальном гейт в кластере ничего не трогает и идёт дальше.
-        try { $null = Get-TestBaseInfoBase (Connect-TestBaseAgent) }
+        try { $null = Get-TestSessionSettings (Connect-TestBaseAgent) }
         catch { if ($_.Exception.Message -match '^Неоднозначная цель') { throw } }
     }
     if ($unitTestExtensions.Count -eq 0) { throw 'модульных тестов нет: в config.psd1 пустой UnitTestExtensions' }
