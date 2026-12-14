@@ -1458,7 +1458,7 @@ function Invoke-ErpUpdateTemp {
             $null = Set-GateJobsLock $tempLockState $tempTarget { param($t) Read-BaseInfoAgain $t $script:TempBase }
             $until = (Get-Date).AddHours([Math]::Max(2, [int](Get-Setting $cfg 'TempSessionLockHours' 2)))
             $msg = "Идёт обновление конфигурации {0} до версии {1}" -f $script:TempBase, $kit.TargetVersion
-            Set-GateSessionLock $tempLockState $tempTarget ((Get-Date).AddMinutes(-30)) $until $script:UnlockCode $msg { param($t) Read-BaseInfoAgain $t $script:TempBase }
+            Set-GateSessionLock $tempLockState $tempTarget ((Get-Date).AddMinutes(-30)) $until $script:UnlockCode $msg { param($t) Read-BaseInfoAgain $t $script:TempBase } -ReplaceExpiredTemp
             $sessions = @(Get-BaseSessions $tempLink $script:TempBase)
             if ($sessions.Count) { throw 'Есть сеансы или не удалось прочитать их список. Согласуйте окно и освободите тестовую базу.' }
             Close-DeployWorkerConnection $tempLink $script:TempBase

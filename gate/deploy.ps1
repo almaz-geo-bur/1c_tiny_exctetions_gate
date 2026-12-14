@@ -3566,7 +3566,10 @@ function Show-BaseState {
     try { $info = (Get-BaseInfo -Link $Link -BaseName $BaseName -User $User -Password $Password).InfoBase }
     catch { Write-Line ("  свойства базы в кластере не прочитал: {0}" -f $_.Exception.Message) 'Yellow'; $info = $null }
     if ($null -ne $info) {
-        if ([bool]$info.SessionsDenied) {
+        if ($BaseName -ieq $script:TempBase -and (Get-GateSessionPeriod $info) -eq 'Expired') {
+            Write-Line ("  Вход открыт, {0}. Старый флажок не мешает предупреждению." -f (Get-GateSessionPeriodText $info)) 'Green'
+        }
+        elseif ([bool]$info.SessionsDenied) {
             $now = Get-Date
             $fromText = Format-LockDate $info.DeniedFrom
             $toText = Format-LockDate $info.DeniedTo
@@ -3624,7 +3627,7 @@ function Invoke-ManualTempWarning {
     $state = New-GateLockState
     $read = { param($t) Read-BaseInfoAgain $t $script:TempBase }
     try {
-        Set-GateSessionLock $state $Target $plan.From $plan.Until $script:UnlockCode $plan.Message $read
+        Set-GateSessionLock $state $Target $plan.From $plan.Until $script:UnlockCode $plan.Message $read -ReplaceExpiredTemp
         $live = & $read $Target
         if (-not (Test-GateSessionLock $state $live) -or -not (Test-GateSameMoment $plan.From $live.DeniedFrom) -or
             -not (Test-GateSameMoment $plan.Until $live.DeniedTo)) { throw 'Кластер не подтвердил срок запрета входа в тестовую базу.' }
@@ -3683,7 +3686,8 @@ function Invoke-ManualLocks {
             $labels = @('Поставить блокировку начала сеансов', 'Поставить блокировку регламентных заданий', 'Готово, выйти')
             if ($sessionsOn) { $labels[0] = 'Снять блокировку начала сеансов' }
             if ($jobsOn) { $labels[1] = 'Снять блокировку регламентных заданий' }
-            if (-not $isProd -and -not $sessionsOn) {
+            $canWarnTemp = ($Which -eq 'Temp' -and (Get-GateSessionPeriod $info) -in @('Open', 'Expired'))
+            if ($canWarnTemp) {
                 $lead = Get-GateTempWarnMinutes $cfg
                 $keys = @('1', '2', '3', '0')
                 $labels = @($labels[0], $labels[1], ("Предупредить пользователей за {0} мин и закрыть вход на указанный срок" -f $lead), $labels[2])
@@ -3698,7 +3702,7 @@ function Invoke-ManualLocks {
             catch { $lockNotes.Add($_.Exception.Message) }
             $answer = Read-UiChoice -Header ("Блокировки {0}: что сделать?" -f $baseName) -Keys $keys -Labels $labels -CancelKey '0' -DefaultKey '0' `
                 -Notes $lockNotes.ToArray()
-            if ($answer -eq '3' -and -not $isProd -and -not $sessionsOn) {
+            if ($answer -eq '3' -and $canWarnTemp) {
                 Invoke-ManualTempWarning $target $lead
                 continue
             }
@@ -3884,7 +3888,7 @@ function Invoke-CloseBase {
         Show-BaseState -Link $link -BaseName $baseName -User $user -Password $password
         $target = Get-BaseInfo -Link $link -BaseName $baseName -User $user -Password $password
         $current = Read-BaseInfoAgain $target $baseName
-        if ([bool]$current.SessionsDenied) {
+        if ([bool]$current.SessionsDenied -and ($Which -ne 'Temp' -or (Get-GateSessionPeriod $current) -ne 'Expired')) {
             $script:DeployBranchOutcome = 'blocked'
             Write-Line ("  на {0} уже стоит блокировка начала сеансов: закрываю только базу без неё. Сними её («Блокировки рабочей базы» или консоль кластера) и закрой снова." -f $baseName) 'Yellow'
             return
@@ -3941,7 +3945,7 @@ function Invoke-CloseBase {
             $from = $lockAt.AddMinutes(-30)
             $message = "Технические работы, вход в программу закрыт до {0}" -f $until.ToString('dd.MM HH:mm')
         }
-        try { Set-GateSessionLock $state $target $from $until $script:UnlockCode $message { param($t) Read-BaseInfoAgain $t $script:CloseBaseName } }
+        try { Set-GateSessionLock $state $target $from $until $script:UnlockCode $message { param($t) Read-BaseInfoAgain $t $script:CloseBaseName } -ReplaceExpiredTemp:($Which -eq 'Temp') }
         finally { Save-CloseRecord $baseName $state $info }
         if ($warn) {
             Write-Line ("  поставил блокировку начала сеансов с {0} до {1}: пользователи видят предупреждение, в {0} их программы закроются сами" -f $lockAt.ToString('HH:mm'), $until.ToString('dd.MM HH:mm')) 'Green'
