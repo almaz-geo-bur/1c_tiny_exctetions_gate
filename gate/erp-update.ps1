@@ -1667,7 +1667,7 @@ function Invoke-ErpUpdateProd {
         $lockHours = [Math]::Max(2, [int](Get-Setting $cfg 'SessionLockHours' 2))
 
         if ($activeUsers.Count -gt 0 -and $deployWarnMinutes -gt 0 -and -not $Unattended) {
-            $start = (Get-Date).AddMinutes($deployWarnMinutes)
+            $start = Get-SessionWarningEnd $deployWarnMinutes
             $until = $start.AddHours($lockHours)
             $script:WarnDurationMinutes = $lockHours * 60
             $msg = "В {0} база закроется для обновления конфигурации до {1}. Сохраните работу и выйдите до {0}." -f $start.ToString('HH:mm'), $kit.TargetVersion

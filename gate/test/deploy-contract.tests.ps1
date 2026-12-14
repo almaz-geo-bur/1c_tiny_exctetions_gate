@@ -366,6 +366,93 @@ function New-ActionsKit {
     },
     # ** Хлебников С.Ю. 20261120 Закрыть базу для пользователей и открыть её (-CloseBase/-OpenBase).
     @{
+        Name = 'deploy-warning-expired'
+        Text = 'если к концу подготовки срок запрета истёк, пользователям нельзя отправлять команду завершения'
+        Run = {
+            param($Name)
+            $mod = New-ContractDeployModule
+            $result = & $mod {
+                $script:ProdBase = 'fake_prod'
+                $script:ProdUser = 'fake'
+                $script:ProdPassword = ''
+                $script:ProdLockState = @{ Expected = @(@{}) }
+                $script:WarnLockAt = (Get-Date).AddMinutes(-20)
+                $script:WarnLockUntil = (Get-Date).AddMinutes(-1)
+                $probe = @{ Stopped = $false; Error = '' }
+                function Connect-ClusterAgent { return @{} }
+                function Write-UiSection {}
+                function Write-Line {}
+                function Set-DeployPipelineWait {}
+                function Set-DeployPipelineDowntime {}
+                function Read-UiChoice { return 'time' }
+                function Get-BaseInfo { return @{} }
+                function Read-BaseInfoAgain {
+                    return @{ SessionsDenied = $true; DeniedFrom = (Get-Date).AddMinutes(-20); DeniedTo = $script:WarnLockUntil }
+                }
+                function Test-GateSessionLock { return $true }
+                function Stop-ProdSessionsForDeploy { $probe.Stopped = $true }
+                try { Wait-ProdWarnLock } catch { $probe.Error = $_.Exception.Message }
+                return $probe
+            }
+            Check (-not $result.Stopped -and $result.Error -match 'запрет входа не действует') ('отключение при истёкшем запрете. ' + $result.Error)
+        }
+    },
+    @{
+        Name = 'deploy-warning-deadline'
+        Text = 'рабочая база. При обновлении и отдельном закрытии не сокращаем десять минут и не ждём после запрета'
+        Run = {
+            param($Name)
+            $mod = New-ContractDeployModule
+            $results = & $mod {
+                $script:ProdBase = 'fake_prod'
+                $script:CloseBaseName = $script:ProdBase
+                $script:ProdLockState = @{ Expected = @{} }
+                $deployWarnMinutes = 10
+                $closeWarnMinutes = 10
+                $start = [datetime]'2026-01-01 10:00:00'
+                $at = $start.AddMinutes(10)
+                function Get-Date { param($Format) if ($Format) { return $clock.Now.ToString($Format) }; return $clock.Now }
+                function Connect-ClusterAgent { return @{} }
+                function Write-UiSection {}
+                function Write-Line {}
+                function Set-DeployPipelineWait {}
+                function Stop-ProdSessionsForDeploy { $clock.Stopped = $clock.Now }
+                function Get-BaseSessions {
+                    if ($clock.Now -ge $at) { $clock.LateReads++ }
+                    if ($clock.Empty) { return }
+                    [pscustomobject]@{ IsError = $false; IsDesigner = $false }
+                }
+                function Read-UiChoice {
+                    param($Header, [switch]$Dock, $Keys, $CancelKey, $Labels, $Poll)
+                    $clock.Now = $at.AddSeconds(-1)
+                    $clock.Before = & $Poll
+                    $clock.Empty = $false
+                    $clock.Now = $at
+                    $clock.At = & $Poll
+                    return 'time'
+                }
+                foreach ($empty in @($true, $false)) {
+                    foreach ($mode in 'deploy', 'close') {
+                        $clock = @{ Mode = $mode; Empty = $empty; Now = $start; LateReads = 0; Stopped = $null }
+                        if ($mode -eq 'deploy') {
+                            $script:WarnLockAt = $at
+                            $null = Wait-ProdWarnLock
+                        }
+                        else { $null = Wait-CloseWarning $at }
+                        $clock
+                    }
+                }
+            }
+            Check (@($results).Count -eq 4) 'не все варианты проверены'
+            foreach ($case in $results) {
+                Check (-not $case.Before) ($case.Mode + ' — завершение до конца десяти минут')
+                Check ($case.At -eq 'time') ($case.Mode + ' — в момент блокировки гейт продолжил ожидание')
+                Check ($case.LateReads -eq 0) ($case.Mode + ' — в момент блокировки гейт ещё раз опросил список для экрана')
+                if ($case.Mode -eq 'deploy') { Check ($case.Stopped -eq $case.Now) 'нет команды завершения' }
+            }
+        }
+    },
+    @{
         Name = 'deploy-close-prod-warn-open'
         Text = 'закрыть рабочую: предупреждение (блокировка сеансов с будущего времени), в срок - запрет регламентных, потом завершение сеансов, конфигуратор оставлен по ответу; блокировки остаются до «Открыть», оно снимает их и проверяет вход без кода'
         Run = {

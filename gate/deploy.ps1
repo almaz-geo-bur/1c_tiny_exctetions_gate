@@ -796,45 +796,48 @@ function Read-BaseInfoAgain {
     return (Read-ClusterBaseAgain $Target $BaseName)
 }
 
+function Get-SessionWarningEnd {
+    param([double]$Minutes)
+    # Кластер хранит начало запрета с точностью до секунды. Не сокращаем срок округлением.
+    $at = (Get-Date).AddMinutes($Minutes)
+    $fraction = $at.Ticks % [timespan]::TicksPerSecond
+    if ($fraction) { $at = $at.AddTicks([timespan]::TicksPerSecond - $fraction) }
+    return $at
+}
+
+function Get-SessionWarningStatus {
+    param([datetime]$LockAt, $Link, [string]$BaseName, [ref]$Shown)
+    # При наступлении срока нужен список для завершения сеансов, опрос экрана уже лишний.
+    if ((Get-Date) -ge $LockAt) { return 'time' }
+    $list = @(Get-BaseSessions $Link $BaseName)
+    $left = $LockAt - (Get-Date)
+    if ($left.TotalSeconds -le 0) { return 'time' }
+    if (@($list | Where-Object { $_.IsError }).Count) { return '' }
+    $count = @($list | Where-Object { -not $_.IsDesigner }).Count
+    $text = 'до закрытия {0} мин, сеансов: {1}' -f [Math]::Ceiling($left.TotalMinutes), $count
+    if ($Shown.Value -ne $text) { $Shown.Value = $text; Write-Host ('  ' + $text) -ForegroundColor DarkGray }
+    return ''
+}
+
 function Wait-ProdWarnLock {
-    # Вариант «Предупредить пользователей» в вопросе о сеансах: блокировка начала сеансов стоит с будущего
-    # времени, пользователи видят предупреждение, а deploy делает то, что рабочую не меняет (выгрузки,
-    # резервные копии, взять из temp). Загрузке и обновлению БД нужна закрытая база: здесь дождаться начала
-    # блокировки (или пока все выйдут сами), дать клиентам закрыться самим, оставшиеся сеансы завершить.
-    # Раньше времени (все вышли или «не ждать») начало блокировки переносится на сейчас - иначе в базу можно
-    # было бы войти посреди обновления.
+    # Выгрузки и резервные копии идут во время предупреждения. Когда запрет уже
+    # действует, сразу проверяем его и завершаем сеансы по текущему списку.
     $lockAt = [datetime]$script:WarnLockAt
     $script:WarnLockAt = $null
-    # Клиенты БСП проверяют блокировку раз в минуту: после её начала - минута с запасом, чтобы закрылись сами,
-    # но не дольше самого предупреждения.
-    $graceSec = [Math]::Min(70, [Math]::Max(3, [int]($deployWarnMinutes * 60)))
     $script:WarnLockStart = $lockAt
-    $script:WarnDeadline = $lockAt.AddSeconds($graceSec)
     $script:WarnLink = Connect-ClusterAgent
     $script:WarnShown = ''
     Write-UiSection 'Закрытие рабочей базы:' 'warn'
-    $header = "Пользователи {0} предупреждены: в {1} база закрывается, в {2} оставшиеся сеансы deploy завершит сам; все выйдут раньше - продолжит сразу. Или:" -f `
-        $script:ProdBase, $lockAt.ToString('HH:mm'), $script:WarnDeadline.ToString('HH:mm:ss')
+    $header = "Пользователи {0} предупреждены. В {1} закрою вход и завершу пользовательские сеансы." -f $script:ProdBase, $lockAt.ToString('HH:mm:ss')
     Set-DeployPipelineWait -Kind sessions -Active $true
     try {
         $answer = Read-UiChoice -Header $header -Dock -Keys @('1', '2') -CancelKey '2' -Labels @(
             'Не ждать: закрыть базу и завершить сеансы сейчас',
             'Отмена: в рабочую ничего не загружать, блокировки снять') -Poll {
-            $list = @(Get-BaseSessions $script:WarnLink $script:ProdBase)
-            $late = ((Get-Date) -ge $script:WarnDeadline)
-            if (@($list | Where-Object { $_.IsError }).Count -gt 0) { if ($late) { return 'time' }; return '' }
-            $users = @($list | Where-Object { -not $_.IsDesigner })
-            if ($users.Count -eq 0) { return 'empty' }
-            if ($late) { return 'time' }
-            $minutesLeft = [int][Math]::Ceiling(($script:WarnLockStart - (Get-Date)).TotalMinutes)
-            $shown = "база закрыта, сеансов осталось: {0}" -f $users.Count
-            if ($minutesLeft -gt 0) { $shown = "до закрытия {0} мин, сеансов: {1}" -f $minutesLeft, $users.Count }
-            if ($shown -ne $script:WarnShown) { $script:WarnShown = $shown; Write-Host ('  ' + $shown) -ForegroundColor DarkGray }
-            return ''
+            Get-SessionWarningStatus $script:WarnLockStart $script:WarnLink $script:ProdBase ([ref]$script:WarnShown)
         }
     } finally { Set-DeployPipelineWait -Kind sessions -Active $false }
     if ($answer -eq '2') { throw [OperationCanceledException]::new(("обновление {0} отменено во время предупреждения пользователей: в рабочую ничего не загружено" -f $script:ProdBase)) }
-    if ($answer -eq 'empty') { Write-Line ("  в {0} сеансов не осталось" -f $script:ProdBase) 'Green' }
     if ($answer -eq 'time') { Write-Line ("  {0}: завершаю оставшиеся сеансы" -f (Get-Date -Format 'HH:mm')) }
     if ($script:ProdLockState.Expected.Count) {
         $target = Get-BaseInfo -Link $script:WarnLink -BaseName $script:ProdBase -User $script:ProdUser -Password $script:ProdPassword
@@ -852,7 +855,12 @@ function Wait-ProdWarnLock {
             Write-RunLog 'Начало блокировки сеансов перенесено на сейчас'
             $script:ProdClosedAt = Get-Date
         }
-        else { $script:ProdClosedAt = $lockAt }
+        else {
+            if ((Get-GateSessionPeriod $infoBase) -ne 'Active' -or (Get-Date) -ge $script:WarnLockUntil) {
+                throw 'Согласованный запрет входа не действует. Сеансы не завершаю.'
+            }
+            $script:ProdClosedAt = $lockAt
+        }
         Set-DeployPipelineDowntime -Active $true -At $script:ProdClosedAt
     }
     Stop-ProdSessionsForDeploy $script:WarnLink
@@ -3822,30 +3830,15 @@ function Write-CloseHistory {
 }
 
 function Wait-CloseWarning {
-    # После предупреждения: ждать начала блокировки и ещё минуту (клиенты БСП проверяют её раз в минуту и закрываются
-    # сами), все вышли раньше - сразу. Ответ: '1' - не ждать, '2' - отмена, 'empty' - вышли все, 'time' - время вышло.
     param([datetime]$LockAt)
-    $graceSec = [Math]::Min(70, [Math]::Max(3, [int]($closeWarnMinutes * 60)))
     $script:CloseLockAt = $LockAt
-    $script:CloseDeadline = $LockAt.AddSeconds($graceSec)
     $script:CloseLink = Connect-ClusterAgent
     $script:CloseShown = ''
-    $header = "Пользователи {0} предупреждены: в {1} вход закрывается, в {2} оставшиеся сеансы завершу сам; все выйдут раньше - закрою сразу. Или:" -f `
-        $script:CloseBaseName, $LockAt.ToString('HH:mm'), $script:CloseDeadline.ToString('HH:mm:ss')
+    $header = "Пользователи {0} предупреждены. В {1} закрою вход и завершу пользовательские сеансы." -f $script:CloseBaseName, $LockAt.ToString('HH:mm:ss')
     return (Read-UiChoice -Header $header -Dock -Keys @('1', '2') -CancelKey '2' -Labels @(
             'Не ждать: закрыть сейчас и завершить сеансы',
             'Отмена: снять предупреждение, базу не закрывать') -Poll {
-            $list = @(Get-BaseSessions $script:CloseLink $script:CloseBaseName)
-            $late = ((Get-Date) -ge $script:CloseDeadline)
-            if (@($list | Where-Object { $_.IsError }).Count -gt 0) { if ($late) { return 'time' }; return '' }
-            $users = @($list | Where-Object { -not $_.IsDesigner })
-            if ($users.Count -eq 0) { return 'empty' }
-            if ($late) { return 'time' }
-            $minutesLeft = [int][Math]::Ceiling(($script:CloseLockAt - (Get-Date)).TotalMinutes)
-            $shown = "вход закрыт, сеансов осталось: {0}" -f $users.Count
-            if ($minutesLeft -gt 0) { $shown = "до закрытия {0} мин, сеансов: {1}" -f $minutesLeft, $users.Count }
-            if ($shown -ne $script:CloseShown) { $script:CloseShown = $shown; Write-Host ('  ' + $shown) -ForegroundColor DarkGray }
-            return ''
+            Get-SessionWarningStatus $script:CloseLockAt $script:CloseLink $script:CloseBaseName ([ref]$script:CloseShown)
         })
 }
 
@@ -3920,13 +3913,23 @@ function Invoke-CloseBase {
         if ($null -eq $until) { Write-Line '  отмена: ничего не менял'; $script:DeployBranchOutcome = 'cancelled'; return }
 
         $whenText = 'Сейчас вход закроется'
-        if ($warn) { $whenText = ('Сейчас пользователи увидят предупреждение, в {0} вход закроется' -f $lockAt.ToString('HH:mm')) }
+        if ($warn) { $whenText = ('После подтверждения пользователи получат {0} мин на сохранение работы. Затем вход закроется' -f (Format-CloseMinutes $closeWarnMinutes)) }
         if ($isProd) {
-            $question = "Закрыть {0}? {1} до {2} (кроме входа с кодом разрешения), регламентные задания будут запрещены, оставшиеся сеансы - завершены." -f `
-                $baseName, $whenText, $until.ToString('dd.MM HH:mm')
+            $periodText = 'до ' + $until.ToString('dd.MM HH:mm')
+            if ($warn -and $period -eq '1') { $periodText = 'на час' }
+            if ($warn -and $period -eq '2') { $periodText = 'на 3 часа' }
+            $question = "Закрыть {0}? {1} {2} (кроме входа с кодом разрешения), регламентные задания будут запрещены, оставшиеся сеансы - завершены." -f $baseName, $whenText, $periodText
             if (-not (Confirm-Ui -Question $question -Yes 'Да, закрыть' -No 'Нет' -DefaultNo)) { Write-Line '  отмена: ничего не менял'; $script:DeployBranchOutcome = 'cancelled'; return }
         }
 
+        # На выбор срока и подтверждение у оператора может уйти несколько минут.
+        # Отсчёт для пользователей начинается только после этих ответов.
+        if ($warn) {
+            $lockAt = Get-SessionWarningEnd $closeWarnMinutes
+            if ($period -eq '1') { $until = $lockAt.AddHours(1) }
+            if ($period -eq '2') { $until = $lockAt.AddHours(3) }
+            if ($until -le $lockAt) { throw 'Указанное время открытия уже прошло или попадает на предупреждение. Выбери срок заново.' }
+        }
         $state = New-GateLockState
         $info['base'] = $baseName
         $info['which'] = $Which
@@ -3948,11 +3951,10 @@ function Invoke-CloseBase {
         try { Set-GateSessionLock $state $target $from $until $script:UnlockCode $message { param($t) Read-BaseInfoAgain $t $script:CloseBaseName } -ReplaceExpiredTemp:($Which -eq 'Temp') }
         finally { Save-CloseRecord $baseName $state $info }
         if ($warn) {
-            Write-Line ("  поставил блокировку начала сеансов с {0} до {1}: пользователи видят предупреждение, в {0} их программы закроются сами" -f $lockAt.ToString('HH:mm'), $until.ToString('dd.MM HH:mm')) 'Green'
+            Write-Line ("  поставил блокировку начала сеансов с {0} до {1}: пользователи видят предупреждение, в {0} гейт завершит пользовательские сеансы" -f $lockAt.ToString('HH:mm'), $until.ToString('dd.MM HH:mm')) 'Green'
             Write-RunLog ("Предупреждение пользователей {0}: блокировка начала сеансов с {1}" -f $baseName, $lockAt.ToString('HH:mm:ss'))
             $answer = Wait-CloseWarning $lockAt
             if ($answer -eq '2') { Write-Line '  закрытие отменено: снимаю предупреждение, база остаётся открытой' 'Yellow'; $script:DeployBranchOutcome = 'cancelled'; return }
-            if ($answer -eq 'empty') { Write-Line ("  в {0} сеансов пользователей не осталось" -f $baseName) 'Green' }
             if ($answer -eq 'time') { Write-Line ("  {0}: время вышло" -f (Get-Date -Format 'HH:mm')) }
         }
 
@@ -3961,6 +3963,9 @@ function Invoke-CloseBase {
         $target = Get-BaseInfo -Link $link -BaseName $baseName -User $user -Password $password
         $current = Read-BaseInfoAgain $target $baseName
         if (-not (Test-GateSessionLock $state $current)) { throw 'блокировку начала сеансов изменили или сняли во время предупреждения: базу не закрываю' }
+        if ($warn -and $answer -eq 'time' -and ((Get-GateSessionPeriod $current) -ne 'Active' -or (Get-Date) -ge $until)) {
+            throw 'Согласованный запрет входа не действует. Сеансы не завершаю.'
+        }
         # Регламентные - до завершения сеансов: иначе фоновые задания запустятся снова.
         $jobsNew = $false
         try { $jobsNew = Set-GateJobsLock $state $target { param($t) Read-BaseInfoAgain $t $script:CloseBaseName } }
@@ -3968,8 +3973,7 @@ function Invoke-CloseBase {
         if ($jobsNew) { Write-Line '  поставил блокировку регламентных заданий' 'Green' }
         else { Write-Line '  регламентные задания были запрещены до закрытия: так и оставляю, при открытии этот запрет не снимется' }
         if ($warn) {
-            # Сообщение - уже не предупреждение, а «вход закрыт»: его видит тот, кто пробует войти. Все вышли раньше
-            # или «не ждать» - начало блокировки ещё и переносится на сейчас, иначе до него в базу можно было бы войти.
+            # Только явный ответ «Не ждать» переносит начало запрета на сейчас.
             $early = ((Get-Date) -lt $lockAt)
             $from = $lockAt
             if ($early) { $from = (Get-Date).AddMinutes(-30) }
@@ -5735,6 +5739,29 @@ function Clear-GitLoadedForChanges {
     }
 }
 
+function Get-GitTempAddition {
+    # Уточняем только один вид снимка. Карточка новая, вся её папка добавлена,
+    # других изменений нет. Правила отбора файлов от подписи не зависят.
+    param($Changes)
+    $manifest = @($Changes | Where-Object { $_.Path -ceq 'processings/manifest.json' })
+    if ($manifest.Count -ne 1 -or -not $manifest[0].PSObject.Properties['AddedCard']) { return }
+    $row = $manifest[0].AddedCard
+    if ($null -eq $row -or @($manifest[0].CardNotes).Count -ne 1) { return }
+    $folder = [string]$row.folder
+    if ($folder -notmatch '^[\p{L}_][\p{L}\p{Nd}_]{0,127}$' -or -not $row.PSObject.Properties['objectName'] -or
+        $row.objectName -cne $folder -or -not $row.PSObject.Properties['file']) { return }
+    $prefix = 'processings/' + $folder + '/'
+    $root = $false
+    foreach ($file in $Changes) {
+        if ($file.Path -ceq 'processings/manifest.json') { continue }
+        if ($file.Kind -ne 'add' -or -not $file.Path.StartsWith($prefix, [StringComparison]::Ordinal)) { return }
+        if ($file.Path -ceq ($prefix + $folder + '.xml')) { $root = $true }
+    }
+    if (-not $root) { return }
+    if ($row.file -match '\.erf$') { return "Добавление отчёта из temp — $folder" }
+    if ($row.file -match '\.epf$') { return "Добавление обработки из temp — $folder" }
+}
+
 function New-GitTempBranch {
     # Снимок temp поверх Base. Только новая ветка и PR. Отмечаем снимок в state.json после создания PR.
     # Открытый PR выгрузки, и снимок - поверх его же коммита: новый коммит в ту же ветку, второго PR нет.
@@ -5743,7 +5770,13 @@ function New-GitTempBranch {
     $manifestChange = @($Changes | Where-Object { $_.Path -ceq 'processings/manifest.json' -and $_.Kind -ne 'delete' })
     $subject = "Правки $script:TempBase"
     $titleSubject = 'Правки temp'
-    $intro = "Правки, сделанные прямо в $script:TempBase, - выгружены гейтом («Выгрузить temp в git»)."
+    $intro = "Снимок $script:TempBase отличается от сохранённой версии в Git. Различия перечислены ниже."
+    $addition = Get-GitTempAddition $Changes
+    if ($addition) {
+        $subject = $addition
+        $titleSubject = $addition
+        $intro = "В снимке $script:TempBase новая карточка и исходники. В основе снимка этих файлов нет. Проверь, нужно ли принять их в общую версию."
+    }
     if ($Changes.Count -eq 1 -and $Changes[0].Path -eq 'processings/manifest.json') {
         $subject = "Снимок карточек обработок $script:TempBase"
         $titleSubject = $subject
@@ -6303,6 +6336,8 @@ function Invoke-GitExport {
         return
     }
     if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ((Get-GitFileLines $changes -Limit ([int]::MaxValue)) -join "`n") }
+    $addition = Get-GitTempAddition $changes
+    if ($addition) { Write-Line ('  ' + $addition) 'Yellow' }
     foreach ($line in (Get-GitChangeLines $changes)) { Write-Line ('  ' + $line) }
     foreach ($mc in @($changes | Where-Object { $_.Path -ceq 'processings/manifest.json' -and $_.PSObject.Properties['CardNotes'] -and @($_.CardNotes).Count -gt 0 })) {
         Write-Line ('    карточки: ' + ((@($mc.CardNotes) | Select-Object -First 8) -join '; ')) 'DarkGray'
@@ -7045,6 +7080,7 @@ function Select-GitCardChanges {
     })
     $hasPublishedVersionFn = $null -ne (Get-Command -Name 'Get-GitPublishedProcessingVersions' -CommandType Function -ErrorAction SilentlyContinue)
     $cardNotes = New-Object System.Collections.Generic.List[string]
+    $addedCard = $null
     $result = [ordered]@{}
     $changed = $false
     foreach ($ref in $Cards.Before.Keys) {
@@ -7087,6 +7123,8 @@ function Select-GitCardChanges {
             }
             $result[$ref] = $row
             $changed = $true
+            if ($source -and $Cards.HasManifest -and $null -eq $head -and $Cards.ContainsKey('HeadFolders') -and
+                -not $Cards.HeadFolders.ContainsKey($folderName)) { $addedCard = $row }
             $cardNotes.Add(("{0}: новая карточка" -f $(if ($folderName) { $folderName } else { $ref })))
             continue
         }
@@ -7174,7 +7212,7 @@ function Select-GitCardChanges {
             $null -ne (Get-Variable -Name Utf8Bom -ErrorAction SilentlyContinue)) {
             Write-RunLog ("git: карточки manifest.json ({0}): {1}" -f $notesArray.Count, ($notesArray -join '; '))
         }
-        $changesOut += [pscustomobject]@{ Path=$manifest; Kind=$kind; File=$file; Sha=(Get-GitBlobSha $bytes); CardNotes=$notesArray }
+        $changesOut += [pscustomobject]@{ Path=$manifest; Kind=$kind; File=$file; Sha=(Get-GitBlobSha $bytes); CardNotes=$notesArray; AddedCard=$addedCard }
     }
     return ,@($changesOut)
 }
@@ -7956,6 +7994,8 @@ function Invoke-GitImport {
         Write-Line ("В {0} есть правки, которых нет в git (коммит {1}):" -f $script:TempBase, $knownName) 'Yellow'
         $allDriftFiles = [string[]](Get-GitFileLines $drift -Limit ([int]::MaxValue))
         if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ($allDriftFiles -join "`n") }
+        $addition = Get-GitTempAddition $drift
+        if ($addition) { Write-Line ('  ' + $addition) 'Yellow' }
         foreach ($line in (Get-GitChangeLines $drift)) { Write-Line ('  ' + $line) 'Yellow' }
         foreach ($mc in @($drift | Where-Object { $_.Path -ceq 'processings/manifest.json' -and $_.PSObject.Properties['CardNotes'] -and @($_.CardNotes).Count -gt 0 })) {
             Write-Line ('    карточки: ' + ((@($mc.CardNotes) | Select-Object -First 8) -join '; ')) 'Yellow'
@@ -11060,7 +11100,7 @@ if ($needExclusive) {
     function Set-ProdSessionLock {
         # Блокировка начала сеансов рабочей. С Warn - начало в будущем (предупреждение пользователям): до него
         # сеансы пускаются, клиенты БСП раз в минуту видят блокировку, показывают предупреждение со временем
-        # и в это время закрываются сами; оставшихся перед загрузкой завершает Wait-ProdWarnLock. Без предупреждения -
+        # и получают время для сохранения работы. Сеансы завершает Wait-ProdWarnLock. Без предупреждения -
         # сразу (начало на 30 минут назад: часы сервера и этой машины могут расходиться).
         param($Target, [switch]$Warn)
         if ($null -eq $Target) { Write-Line '  блокировку начала сеансов поставить не смог (нет входа в свойства базы): сеансы могут вернуться' 'Yellow'; return }
@@ -11088,7 +11128,7 @@ if ($needExclusive) {
         $start = Get-Date
         if ($Warn) {
             $script:WarnDurationMinutes = Read-ProdLockDurationMinutes -CancelMessage 'Предупреждение отменено до отправки.'
-            $start = (Get-Date).AddSeconds($deployWarnMinutes * 60)
+            $start = Get-SessionWarningEnd $deployWarnMinutes
         }
         $lockMinutes = $sessionLockHours * 60
         if ($Warn -and $script:WarnDurationMinutes -gt $lockMinutes) { $lockMinutes = $script:WarnDurationMinutes }
@@ -11124,7 +11164,7 @@ if ($needExclusive) {
         }
         $script:WarnLockAt = $start
         $script:WarnLockUntil = $until
-        Write-Line ("  поставил блокировку начала сеансов с {0} до {1}: пользователи видят предупреждение, в {0} их программы закроются сами; сниму в конце" -f $start.ToString('HH:mm'), $until.ToString('HH:mm')) 'Green'
+        Write-Line ("  поставил блокировку начала сеансов с {0} до {1}: пользователи видят предупреждение, в {0} гейт завершит пользовательские сеансы; сниму в конце" -f $start.ToString('HH:mm'), $until.ToString('HH:mm')) 'Green'
         Write-Line '  пока они сохраняются - выгрузки и резервные копии; загрузка в рабочую - после закрытия'
         Write-RunLog ("Предупреждение пользователей: блокировка начала сеансов с {0}, плановая длительность {1} мин" -f $start.ToString('HH:mm:ss'), $script:WarnDurationMinutes)
     }
@@ -11192,7 +11232,7 @@ if ($needExclusive) {
         $sessionDefault = ''
         if ($deployWarnMinutes -gt 0) {
             $sessionKeys += '4'
-            $sessionLabels += ("Предупредить пользователей и закрыть базу через {0} мин; пока они сохраняются - выгрузки и резервные копии, оставшиеся сеансы завершить перед загрузкой" -f $deployWarnMinutes)
+            $sessionLabels += ("Предупредить пользователей за {0} мин, затем закрыть вход и завершить все пользовательские сеансы" -f $deployWarnMinutes)
             $sessionDefault = '4'
         }
         $sessionHeader = 'В {0} есть сеансы: {1}. Можно дождаться, пока закончатся сами, или:'
@@ -11225,11 +11265,8 @@ if ($needExclusive) {
             if (-not $deferred) { Stop-ProdSessionsForDeploy $prepLink }
         }
         if ($answer -eq '4') {
-            if ($null -eq $prepTarget) {
-                Write-Line '  предупредить пользователей не могу (нет входа в свойства базы): оставшиеся сеансы завершу перед загрузкой' 'Yellow'
-                $script:WarnLockAt = Get-Date
-            }
-            else { Set-ProdSessionLock $prepTarget -Warn }
+            if ($null -eq $prepTarget) { throw 'Нет доступа к свойствам базы. Предупреждение и запрет входа не установлены, сеансы не завершаю.' }
+            Set-ProdSessionLock $prepTarget -Warn
         }
         if ($answer -eq '1') {
             $script:ContinueWithProdSessions = $true

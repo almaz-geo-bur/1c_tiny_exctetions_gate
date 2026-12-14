@@ -5769,6 +5769,42 @@ exit 0
         }
     },
     @{
+        Name = 'git-export-new-report'
+        Text = 'у нового отчёта отдельное пояснение. Повторный снимок при открытом PR и после принятия не создаёт ещё один PR'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $old = New-PrintProcessing '1' $printOld
+            $opts = @{ Sandbox = $sb; Script = 'deploy.ps1'; Arguments = '-GitExport'; Fake = @{ dumps = (New-GitDumps) } }
+            $boot = Invoke-Script @opts -Com (New-ComState -TempProcessings @($old)) -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $base = (Read-GitStateFile $sb).pendingCommit
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $base
+            $item = @{ objName = 'Отчет'; title = 'Отчёт по складу'; version = '1'; kind = 'Дополнительный отчет'
+                content = 'Процедура О() КонецПроцедуры'; use = 'Используется'; ref = 'cccccccc-0000-0000-0000-000000000033' }
+            $com = New-ComState -TempProcessings @($old, $item)
+            Reset-FakeState $sb
+            $pr = Invoke-Script @opts -Com $com -Answers @(@{ Kind = 'confirm'; Header = 'веткой temp/'; Yes = $true })
+            Check-DeployCommon $pr -LocksExpected $false
+            $state = Read-GitStateFile $sb
+            Check ($state.pendingNumber -eq 2 -and (Get-GhHead $gh 'main').Sha -eq $base) 'реальное добавление потерялось или изменило main'
+            $title = [IO.File]::ReadAllLines((Join-Path $sb 'fake-github\pulls.txt'), $utf8)[1]
+            $body = [IO.File]::ReadAllText((Join-Path $sb 'fake-github\pulls\2.md'), $utf8)
+            Check ($title -match 'Добавление отчёта из temp — Отчет' -and $body -match 'новая карточка и исходники') 'новый отчёт не отличить от обычной правки'
+            Check (($pr.Output -join ' ') -match 'Добавление отчёта из temp — Отчет') 'нет пояснения перед отправкой'
+            Check ($body -notmatch 'сделанные прямо') 'гейт без доказательств указал происхождение изменения'
+            foreach ($merged in $false, $true) {
+                if ($merged) { Set-GhBranch -Gh $gh -Branch 'main' -Sha $state.pendingCommit }
+                Reset-FakeState $sb
+                $same = Invoke-Script @opts -Com $com
+                Check-DeployCommon $same -LocksExpected $false
+                Check (($same.Output -join ' ') -match 'выгружать нечего') 'повтор нашли как новое изменение'
+                Check ([IO.File]::ReadAllLines((Join-Path $sb 'fake-github\pulls.txt'), $utf8).Count -eq 2) 'появился повторный PR'
+            }
+        }
+    },
+    @{
         Name = 'git-export'
         Text = '«Выгрузить temp в git»: первый снимок и следующая правка в отдельных PR, основная ветка сохраняет исходный коммит. Состав снимка, state.json и повтор без изменений.'
         Run = {
