@@ -8841,6 +8841,54 @@ function Wait-TestSessionWarning {
     if ($answer -ne 'ready') { throw [OperationCanceledException]::new('Предупреждение отменено. Загрузку не начинаю.') }
 }
 
+function Wait-TestSessionExit {
+    param($Link, [int]$TimeoutSec = 60)
+    # TerminateSession подтверждает приём команды. Не повторяем её даже при задержке кластера.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $readErrors = 0
+    $lastCount = -1
+    $title = 'Жду завершения сеансов ' + $script:Base
+    try {
+        while ($true) {
+            Test-UiStop
+            Assert-TestWriteLock
+            $sessions = @(Get-TestBaseSessions $Link)
+            $errors = @($sessions | Where-Object { $_.IsError })
+            if ($errors.Count) {
+                $readErrors++
+                $reason = 'Не удалось прочитать сеансы {0}. {1}' -f $script:Base, ($errors.Text -join ' ')
+                if ($readErrors -ge 3 -or $clock.Elapsed.TotalSeconds -ge $TimeoutSec) { throw $reason }
+                Add-PrepLine ($reason + ' Повторяю проверку.') 'Yellow'
+                $detail = 'Повторяю чтение списка сеансов'
+            }
+            else {
+                if (-not $sessions.Count) { break }
+                $readErrors = 0
+                foreach ($entry in $sessions) {
+                    if ($entry.IsDesigner -or -not @($script:TestWindow.Approved | Where-Object {
+                        $_.Id -eq $entry.Id -and $_.User -ceq $entry.User
+                    }).Count) {
+                        throw ('Появился новый сеанс {0}. Его не отключаю, загрузку не начинаю.' -f $entry.Id)
+                    }
+                }
+                $ids = $sessions.Id -join ', '
+                if ($clock.Elapsed.TotalSeconds -ge $TimeoutSec) {
+                    throw ('В {0} через {1} с остались сеансы {2}. Загрузку не начинаю.' -f $script:Base, $TimeoutSec, $ids)
+                }
+                $detail = 'Осталось сеансов — {0}' -f $sessions.Count
+                if ($sessions.Count -ne $lastCount) {
+                    Write-RunLog ('{0}. {1}. Номера — {2}' -f $title, $detail, $ids)
+                    $lastCount = $sessions.Count
+                }
+            }
+            Write-UiProgress -Title $title -Elapsed $clock.Elapsed.TotalSeconds -Detail $detail
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    finally { Complete-UiProgress }
+    Add-PrepLine ('В {0} сеансов не осталось.' -f $script:Base) 'Green'
+}
+
 function Exit-TestWriteWindow {
     $window = $script:TestWindow
     if ($null -eq $window) { return }
@@ -8983,7 +9031,7 @@ function Start-TestWriteWindow {
     if ($choice -eq 'Warn') { Wait-TestSessionWarning }
     Assert-TestWriteLock
     foreach ($line in @(Stop-TestBaseSessions -Link $link -Approved $window.Approved)) { Add-PrepLine $line }
-    if (@(Get-TestBaseSessions $link).Count) { throw 'Остались сеансы или не удалось прочитать их список. Загрузку не начинаю.' }
+    Wait-TestSessionExit -Link $link
     Assert-TestWriteLock
 }
 
@@ -9047,7 +9095,7 @@ function Stop-TestBaseSessions {
             if ($Approved.Count) { Assert-TestWriteLock }
             $Link.Agent.TerminateSession($target.Cluster, $session)
             $killed++
-            $lines.Add(("{0} - завершён" -f $description))
+            $lines.Add(("{0} - команда завершения принята" -f $description))
         }
         catch {
             $lines.Add(("{0} - не завершился: {1}" -f $description, $_.Exception.Message))
