@@ -88,8 +88,11 @@
                 '$current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase)) + @([pscustomobject]@{SessionID=22; userName="NewTester"; AppID="1CV8C"})')
             [IO.File]::WriteAllText($runScript, $code, $utf8Bom)
             $com = New-ComState -Sessions @(@{id=11; base='erp_temp_test'; app='1CV8C'; user='BotUser'; host='pc1'})
-            $r = Invoke-Script -Sandbox $sb -Com $com -Arguments '-OnNotGreen Keep'
-            Check ($r.ExitCode -ne 0 -and @($r.ComLog | Where-Object { $_ -match 'TerminateSession' }).Count -eq 0) 'новый пользователь не отменил завершение'
+            # Без комплекта прогон не запрашивает исключительный доступ и до автозавершения не доходит.
+            $file = Add-InboxFile $sb 'erp_temp_Адаптация_20261210.cfe'
+            $r = Invoke-Script -Sandbox $sb -Com $com -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file)
+            Check (@($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_temp_test .*sessionsDenied=1' }).Count -eq 1) 'не дошли до попытки автозавершения'
+            Check ($r.ExitCode -ne 0 -and ($r.Output -join ' ') -match 'Состав сеансов изменился' -and @($r.ComLog | Where-Object { $_ -match 'TerminateSession' }).Count -eq 0) 'новый пользователь не отменил завершение'
             Check (-not $r.ComState.bases.erp_temp_test.sessionsDenied) 'осталась блокировка сеансов'
         }
     }

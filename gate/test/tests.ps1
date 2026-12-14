@@ -1492,6 +1492,14 @@ function Original-Save-ProcessWindows {
             Check (@($mixed.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_temp_test .*sessionsDenied=1' }).Count -gt 0) 'запрет входа не установлен'
             Check (-not $mixed.ComState.bases.erp_temp_test.sessionsDenied) 'свой запрет входа не снят'
             Check-Step $mixed 'Действия после обновления' 'OK'
+
+            # Если все действия в регистре уже отмечены, то даже Terminate не должен закрыть вход.
+            $null = Add-InboxFile $sb 'Печать.epf'
+            $com.bases.erp_temp_test.doneActions = @('20000101-01-Тест')
+            $again = Invoke-Script -Sandbox $sb -Arguments ($argsKit + ' -ActionsDir actions -OnSessions Terminate') -Com $com
+            Check-Common $again
+            Check (@($again.ComState.sessions).Count -eq 2) 'повтор действий завершил сеанс'
+            Check (@($again.ComLog | Select-Object -Skip @($mixed.ComLog).Count | Where-Object { $_ -match 'sessionsDenied=1' }).Count -eq 0) 'при повторе действий вход закрылся'
         }
     },
     @{
@@ -10361,6 +10369,7 @@ $tests = @($tests) + @(. (Join-Path $here 'action-no-transaction.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'extension-dump-clean.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'erp-update.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'review.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'temp-sessions.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'install-migration-cleanup.tests.ps1'))
 foreach ($suite in 'telemetry-legacy','telemetry-sender','telemetry-ui','telemetry-entry','telemetry-other') {
     $tests = @($tests) + @(. (Join-Path $here ($suite + '.tests.ps1')))

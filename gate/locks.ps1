@@ -145,3 +145,34 @@ function Restore-GateLocks {
     if ($jobs) { $State.JobsUncertain = $false }
     return ($changes -join ' и ')
 }
+
+function Get-GateTempWarnMinutes {
+    param($Config)
+    $lead = [int](Get-Setting $Config 'TempWarnMinutes' 10)
+    if ($lead -lt 1 -or $lead -gt 1440) { throw 'TempWarnMinutes должен быть от 1 до 1440 минут.' }
+    return $lead
+}
+
+function Read-GateTempLockMinutes {
+    param([string]$BaseName, [int]$Lead, [int]$DefaultMinutes)
+    $prompt = 'На сколько минут закрыть {0}? Предупреждение за {1} мин в этот срок не входит' -f $BaseName, $Lead
+    do {
+        $typed = Read-UiText -Prompt $prompt -Default ([string]$DefaultMinutes) -CancelAsNull
+        if ($null -eq $typed) { return $null }
+        $minutes = 0
+        if ([int]::TryParse($typed, [ref]$minutes) -and $minutes -ge 1 -and $minutes -le 1440) { return $minutes }
+        Write-Host 'Введи целое число минут от 1 до 1440.' -ForegroundColor Yellow
+    } while ($true)
+}
+
+function New-GateTempWarning {
+    param([int]$Lead, [int]$Minutes)
+    # Кластер хранит секунды. Округляем вверх, чтобы дать полные минуты до начала запрета.
+    $now = Get-Date
+    $from = $now.AddTicks(-($now.Ticks % [timespan]::TicksPerSecond)).AddSeconds(1).AddMinutes($Lead)
+    return @{
+        From = $from
+        Until = $from.AddMinutes($Minutes)
+        Message = 'В {0} вход в базу закроется на {1} мин. Сохраните работу и выйдите из базы.' -f $from.ToString('HH:mm:ss'), $Minutes
+    }
+}
