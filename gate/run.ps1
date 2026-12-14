@@ -8907,12 +8907,13 @@ function Wait-TestSessionExit {
     $title = 'Жду завершения сеансов ' + $script:Base
     # Пока сеансы уходят, опрашиваем только агент. Повторное чтение свойств
     # через рабочий процесс само может создавать новые COMConsole.
-    $checkLock = $true
+    Assert-TestWriteLock
+    $waited = $false
+    $confirmedAfterWait = $false
     try {
         while ($true) {
             Test-UiStop
-            if ($checkLock) { Assert-TestWriteLock }
-            else { Assert-TestLockTime }
+            Assert-TestLockTime
             $sessions = @(Get-TestBaseSessions $Link)
             $errors = @($sessions | Where-Object { $_.IsError })
             if ($errors.Count) {
@@ -8924,9 +8925,11 @@ function Wait-TestSessionExit {
             }
             else {
                 if (-not $sessions.Count) {
-                    if ($checkLock) { break }
-                    # После ожидания ещё раз подтверждаем запрет и сразу проверяем освобождение.
-                    $checkLock = $true
+                    if (-not $waited -or $confirmedAfterWait) { break }
+                    # Только одно повторное чтение свойств. Если оно породит ещё одну
+                    # консоль, далее ждём её выхода исключительно через агент.
+                    Assert-TestWriteLock
+                    $confirmedAfterWait = $true
                     continue
                 }
                 $readErrors = 0
@@ -8951,7 +8954,7 @@ function Wait-TestSessionExit {
                     $lastCount = $sessions.Count
                 }
             }
-            $checkLock = $false
+            $waited = $true
             Write-UiProgress -Title $title -Elapsed $clock.Elapsed.TotalSeconds -Detail $detail
             Start-Sleep -Milliseconds 500
         }
@@ -9141,18 +9144,35 @@ function Stop-TestBaseSessions {
     if ($null -eq $Link) { $Link = Connect-TestBaseAgent }
     $target = Get-TestSessionAddress $Link
     $killed = 0
-    $current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))
-    # Сначала проверить весь перечень. Завершаем именно эти объекты сеансов, без повторного запроса.
-    if ($Approved.Count) {
-        foreach ($session in $current) {
-            $id = [string]$session.SessionID
-            $user = [string]$session.userName
-            if (-not $id -or -not $user -or $session.AppID -eq 'Designer' -or
-                -not @($Approved | Where-Object { $_.Id -eq $id -and $_.User -ceq $user }).Count) {
-                throw 'Состав сеансов изменился. Автозавершение отменено, повторите проверку.'
+    # При проверке запрета только что закрытая консоль может ещё быть видна.
+    # Новую консоль не отключаем. Перед первой командой заново сверяем весь список.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $waiting = $false
+    try {
+        while ($true) {
+            $current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))
+            if (-not $Approved.Count) { break }
+            $pending = $false
+            foreach ($session in $current) {
+                $id = [string]$session.SessionID
+                $user = [string]$session.userName
+                if ($id -and $user -and $session.AppID -ne 'Designer' -and
+                    @($Approved | Where-Object { $_.Id -eq $id -and $_.User -ceq $user }).Count) { continue }
+                if ($session.AppID -ne 'COMConsole') {
+                    throw ('Состав сеансов изменился. Автозавершение отменено. Сеанс {0} ({1}, начало {2}).' -f $id, $session.AppID, $session.StartedAt)
+                }
+                $pending = $true
             }
+            if (-not $pending) { break }
+            Test-UiStop
+            Assert-TestLockTime
+            if ($clock.Elapsed.TotalSeconds -ge 60) { throw 'Новая служебная консоль осталась в базе через 60 с. Автозавершение отменено.' }
+            $waiting = $true
+            Write-UiProgress -Title 'Жду выхода служебной консоли перед завершением сеансов' -Elapsed $clock.Elapsed.TotalSeconds
+            Start-Sleep -Milliseconds 500
         }
     }
+    finally { if ($waiting) { Complete-UiProgress } }
     foreach ($session in $current) {
         $description = Format-ClusterSession $session
         $isDesigner = ([string]$session.AppID -eq 'Designer')

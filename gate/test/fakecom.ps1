@@ -238,7 +238,11 @@ function New-FakeComAgent {
 function Close-FakeWorkerConsole {
     param($Worker)
     $state = Read-FakeComState $Worker.StateFile
-    $state.sessions = @($state.sessions | Where-Object { $_.id -ne $Worker.ConsoleId })
+    if ($state.PSObject.Properties['workerDelayReads'] -and $state.bases.erp_temp_test.sessionsDenied) {
+        $item = $state.sessions | Where-Object { $_.id -eq $Worker.ConsoleId }
+        $item | Add-Member -NotePropertyName remainingReads -NotePropertyValue $state.workerDelayReads
+    }
+    else { $state.sessions = @($state.sessions | Where-Object { $_.id -ne $Worker.ConsoleId }) }
     Save-FakeComState $Worker.StateFile $state
     Write-FakeComLog $Worker.StateFile ("CloseWorker {0}" -f $Worker.ConsoleId)
 }

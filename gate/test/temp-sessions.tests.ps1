@@ -40,6 +40,25 @@ function Enable-WorkerConsoleCase {
 
 @(
     @{
+        Name = 'gate-temp-sessions-console-linger'
+        Text = 'каждая собственная консоль исчезает после двух чтений, в том числе при заключительной проверке'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            Enable-WorkerConsoleCase $params
+            $params.Com.workerDelayReads = 2
+            $path = Join-Path $params.Sandbox 'run.ps1'
+            $code = [IO.File]::ReadAllText($path).Replace('Wait-TestSessionExit -Link $link', 'Wait-TestSessionExit -Link $link -TimeoutSec 6')
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check (($r.ComLog -join ' ') -match 'TerminateSession 7 .*PendingSession .*Designer /LoadCfg .*PendingSession .*Designer /UpdateDBCfg') 'не дождались своей консоли перед обеими командами'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession ' }).Count -eq 2) 'служебный сеанс отключён принудительно'
+            Check (@($r.ComState.sessions).Count -eq 1 -and $r.ComState.sessions[0].id -eq 5) 'в базе остались сеансы гейта'
+        }
+    },
+    @{
         Name = 'gate-temp-sessions-console-empty'
         Text = 'пустая база остаётся пустой после чтения свойств, проверка гейта не вызывает отключения'
         Run = {
