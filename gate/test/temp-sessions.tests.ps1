@@ -1,4 +1,5 @@
-﻿# Подставной кластер. Переводим часы только в копии run.ps1 после записи будущей блокировки.
+﻿#requires -Version 5.1
+# Подставной кластер. Переводим часы только в копии run.ps1 после записи будущей блокировки.
 function New-TempSessionCase {
     param([string]$CaseName, [int]$Advance = 601)
     $sb = New-Sandbox $CaseName -Config @{ File = ''; Server = 'fake'; Base = 'erp_temp_test'; UnlockCode = '123' }

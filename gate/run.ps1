@@ -217,6 +217,7 @@ $script:GateActionsEpf = ''
 $script:VerifiedActionPackage = $null
 $script:GateActionsProblem = ''
 $script:GateActionsNeeded = $false
+$script:GateActionsPending = $false
 $script:PlanActionsDir = ''
 # Итог прогона в GitHub (publish.ps1, настройка RunReportRepo): папка прогона, когда она есть и отправка включена.
 $script:PublishRunDir = ''
@@ -6911,9 +6912,11 @@ function Initialize-GateActions {
     if ($null -ne $script:ResumeRun -and $script:ResumeRun.Reused.ContainsKey('actions')) { return }
     if ($script:GateActions.Count -gt 0) {
         $actionsRegister = [string](Get-Setting $cfg 'ActionsRegister' '')
+        $script:GateActionsPending = $true
         $doneActionsMap = Get-GateCompletedActions -Register $actionsRegister
         if ($null -ne $doneActionsMap) {
             $pending = @($script:GateActions | Where-Object { -not $doneActionsMap.ContainsKey($_.Id) })
+            $script:GateActionsPending = ($pending.Count -gt 0)
             $already = @($script:GateActions | Where-Object { $doneActionsMap.ContainsKey($_.Id) })
             Write-RunLog ("Действия после обновления ({0}): всего {1}, новых {2}, выполнены ранее {3}" -f $dir, $script:GateActions.Count, $pending.Count, $already.Count)
             foreach ($action in $script:GateActions) {
@@ -8851,6 +8854,7 @@ function Exit-TestWriteWindow {
 }
 
 function Enter-TestWriteWindow {
+    param([switch]$ForActions)
     # Несколько подряд идущих команд одного обновления не требуют повторного отсчёта.
     if ($null -ne $script:TestWindow) {
         if ($script:TestWindow.State.Expected.Count) { Assert-TestWriteLock }
@@ -8895,6 +8899,10 @@ function Enter-TestWriteWindow {
                     Update-UiSessionList -Lines @($current | ForEach-Object { $_.Text }) -Header ("В {0} есть сеансы ({1})" -f $script:Base, $current.Count)
                     return ''
                 }
+            }
+            if ($ForActions) {
+                $question.Header = 'В {0} есть сеансы ({1}). Закрывай вход, только если они помешают действиям после обновления.' -f $script:Base, $sessions.Count
+                $question.DefaultKey = '1'
             }
             $answer = Read-UiChoice @question
             if ($answer -eq 'empty') { return }
@@ -10293,7 +10301,10 @@ else {
     if ($prepErrors.Count -and $sessionPolicy -eq 'Exit') { throw 'Не удалось убедиться, что тестовая база свободна.' }
     $prepOthers = @($prepSessions | Where-Object { -not $_.IsError -and -not $_.IsDesigner })
     if ($prepOthers.Count) {
-        Add-PrepLine ("В {0} открыто сеансов — {1}. Проверки и резервное копирование не требуют закрытия входа." -f $script:Base, $prepOthers.Count)
+        if ($processingOnly -and -not $script:GateActionsPending) {
+            Add-PrepLine ("В {0} есть сеансы ({1}), комплекту из одних обработок они не мешают." -f $script:Base, $prepOthers.Count)
+        }
+        else { Add-PrepLine ("В {0} открыто сеансов — {1}. Проверки и резервное копирование не требуют закрытия входа." -f $script:Base, $prepOthers.Count) }
         if ($sessionPolicy -eq 'Exit') { throw ("в {0} есть сеансы, выход по ответу" -f $script:Base) }
     }
     elseif (-not $prepErrors.Count) { Add-PrepLine ("в {0} других сеансов нет" -f $script:Base) 'Green' }
@@ -11032,7 +11043,13 @@ elseif (-not (Test-Path -LiteralPath $v8c)) {
     Add-StepResult -Name 'Действия после обновления' -Status 'FAIL' -Detail "нет тонкого клиента ${v8c}: действия не выполнялись" -Diagnostic $actNoClientDiag
 }
 else {
-    Invoke-GateActionsStep
+    # Реальные действия могут менять данные, которым мешает работа старых клиентов.
+    # Одна запись в историю и уже выполненные действия не требуют освобождения базы.
+    try {
+        if ($script:GateActionsPending) { Enter-TestWriteWindow -ForActions }
+        Invoke-GateActionsStep
+    }
+    finally { Exit-TestWriteWindow }
     if ($script:FusedActionsPhaseState) { $actionsState = $script:FusedActionsPhaseState }
 }
 if ($actionsState) { Set-PhaseState 'actions' $actionsState }
