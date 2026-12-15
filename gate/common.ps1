@@ -153,7 +153,10 @@ function Get-SessionAppName {
 
 function Format-ClusterSession {
     param($Session)
-    $text = "сеанс {0}: {1}, с {2}" -f $Session.SessionID, (Get-SessionAppName ([string]$Session.AppID)), $Session.StartedAt
+    $started = ''
+    try { $started = [string]$Session.StartedAt } catch { $started = '' }
+    if (-not $started) { $started = 'не указано' }
+    $text = "сеанс {0}: {1}, с {2}" -f $Session.SessionID, (Get-SessionAppName ([string]$Session.AppID)), $started
     $user = ''
     $computer = ''
     try { $user = [string]$Session.userName } catch { $user = '' }
