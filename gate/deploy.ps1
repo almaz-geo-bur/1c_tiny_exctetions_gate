@@ -3123,7 +3123,8 @@ function Assert-ActionExtensionState {
         if ($expectedHash -and $expectedHash -eq $actualHash) { continue }
         $currentText = if ($item) { "$($item.Version), $($item.Hash)" } else { 'отсутствует' }
         $verifiedText = if ($expected) { "$(Get-JsonValue $expected 'version' 'версия не указана'), $expectedHash" } else { 'отсутствует в снимке' }
-        throw ("Расширение «{0}» в {1}: {2}. В прогоне {3} на {4}: {5}. Сверь выбранные расширения и установи проверенный состав перед запуском действий." -f $name, $script:ProdBase, $currentText, $lastRun.Name, $script:TempBase, $verifiedText)
+        $refRunName = if ($null -ne $actionsRun) { $actionsRun.Name } else { $lastRun.Name }
+        throw ("Расширение «{0}» в {1}: {2}. В прогоне {3} на {4}: {5}. Сверь выбранные расширения и установи проверенный состав перед запуском действий." -f $name, $script:ProdBase, $currentText, $refRunName, $script:TempBase, $verifiedText)
     }
 }
 
@@ -3160,10 +3161,11 @@ function Get-ActionProcessingProblems {
     param($Verdict, $ProdExport, [array]$Planned, [array]$Candidates, $TempExport, [switch]$AfterWrite,
         [array]$Files = @(Get-JsonValue $Verdict 'kitProcessings' @()), $AddToSelection = $null)
     $snapshot = $Verdict.checkedState
+    $refRun = if ($null -ne $actionsRun) { $actionsRun } else { $lastRun }
     foreach ($proc in @($Files | Where-Object { $_ })) {
         $name = [string](Get-JsonValue $proc 'objectName' '')
         if (-not $name) {
-            "В прогоне $($lastRun.Name) не записано имя объекта для файла $(Get-JsonValue $proc 'fileName' 'комплекта'). Повтори тестовый прогон перед выполнением действий."
+            "В прогоне $($refRun.Name) не записано имя объекта для файла $(Get-JsonValue $proc 'fileName' 'комплекта'). Повтори тестовый прогон перед выполнением действий."
             continue
         }
         $ref = [string](Get-JsonValue $proc 'targetRef' '')
@@ -3173,7 +3175,7 @@ function Get-ActionProcessingProblems {
         if ($byRef -and -not $ref) {
             $sameName = @($byRef.PSObject.Properties | Where-Object { $_.Value.name -eq $name })
             if ($sameName.Count -ne 1) {
-                "В прогоне $($lastRun.Name) не указана ссылка на проверенную карточку «$name». По имени найдено $($sameName.Count). Повтори проверку комплекта с выбранной карточкой в $script:TempBase."
+                "В прогоне $($refRun.Name) не указана ссылка на проверенную карточку «$name». По имени найдено $($sameName.Count). Повтори проверку комплекта с выбранной карточкой в $script:TempBase."
                 continue
             }
             $ref = $sameName[0].Name
@@ -3184,16 +3186,16 @@ function Get-ActionProcessingProblems {
         }
         if (-not (Get-JsonValue $expected 'hash' '') -or
             ((Get-JsonValue $proc 'newVersion' '') -and (Get-JsonValue $expected 'version' '') -ne $proc.newVersion)) {
-            "В снимке прогона $($lastRun.Name) нет проверенного файла карточки «$name» [$ref]. Повтори прогон комплекта в $script:TempBase и проверь снимок состава."
+            "В снимке прогона $($refRun.Name) нет проверенного файла карточки «$name» [$ref]. Повтори прогон комплекта в $script:TempBase и проверь снимок состава."
             continue
         }
         if (-not $byRef -and $TempExport -and @($TempExport.Items | Where-Object ObjName -eq $name).Count -gt 1) {
             # Старый снимок хранит один хеш на имя. Подтверждаем его проверенным файлом из папки прогона.
             $savedFile = [string](Get-JsonValue $proc 'file' '')
-            $prefix = $lastRun.FullName.TrimEnd('\') + '\'
+            $prefix = $refRun.FullName.TrimEnd('\') + '\'
             if (-not $savedFile -or -not [IO.Path]::GetFullPath($savedFile).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
                 -not [IO.File]::Exists($savedFile) -or (Get-FileHash -LiteralPath $savedFile).Hash -ne $expected.hash.Replace('-','')) {
-                "В $script:TempBase несколько карточек «$name». Старый снимок прогона $($lastRun.Name) хранит одну запись на имя. Файл этого прогона не подтвердил карточку [$ref]. Повтори проверку комплекта в тестовой базе для получения снимка по ссылкам."
+                "В $script:TempBase несколько карточек «$name». Старый снимок прогона $($refRun.Name) хранит одну запись на имя. Файл этого прогона не подтвердил карточку [$ref]. Повтори проверку комплекта в тестовой базе для получения снимка по ссылкам."
                 continue
             }
         }
@@ -3233,7 +3235,7 @@ function Get-ActionProcessingProblems {
         } elseif ($null -ne $TempExport -and @($TempExport.Items | Where-Object ObjName -eq $name).Count -gt 1) {
             $why = " В $script:TempBase несколько карточек с этим именем. Ссылка проверенной карточки [$ref]."
         }
-        "«$name»: $actual. В прогоне $($lastRun.Name) на $script:TempBase проверена версия $(Get-JsonValue $expected 'version' 'не указана').$why $remedy"
+        "«$name»: $actual. В прогоне $($refRun.Name) на $script:TempBase проверена версия $(Get-JsonValue $expected 'version' 'не указана').$why $remedy"
     }
 }
 
@@ -3289,6 +3291,135 @@ function Get-ReleaseActionPlan {
     }
     return [pscustomobject]@{Ids=$ready.ToArray(); Deferred=$deferred}
 }
+
+# ** Хлебников С.Ю. 20261215 Подхват проверенных действий из предыдущего прогона после прогона без комплекта.
+function Test-ActionCarryoverSnapshotMatch {
+    param($CurrentChecked, $CandidateChecked, $CandidateVerdict, $CandidateActions, [string[]]$DeployExtensions)
+    if (-not (Get-JsonValue $CurrentChecked 'ok' $false) -or -not (Get-JsonValue $CandidateChecked 'ok' $false)) { return $false }
+    $curExts = Get-JsonValue $CurrentChecked 'extensions' $null
+    $candExts = Get-JsonValue $CandidateChecked 'extensions' $null
+    $extNames = New-Object System.Collections.Generic.List[string]
+    foreach ($n in @($DeployExtensions)) {
+        if ($n -and -not $extNames.Contains([string]$n)) { $extNames.Add([string]$n) }
+    }
+    $deps = Get-JsonValue $CandidateActions 'dependencies' $null
+    $procNames = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $deps) {
+        foreach ($id in @(Get-JsonValue $CandidateActions 'ids' @())) {
+            $depList = Get-JsonValue $deps ([string]$id) @()
+            foreach ($dep in @($depList)) {
+                $depStr = [string]$dep
+                if ($depStr -clike 'extension/*') {
+                    $en = $depStr.Substring(10)
+                    if ($en -and -not $extNames.Contains($en)) { $extNames.Add($en) }
+                } elseif ($depStr -clike 'processing/*') {
+                    $pn = $depStr.Substring(11)
+                    if ($pn -and -not $procNames.Contains($pn)) { $procNames.Add($pn) }
+                }
+            }
+        }
+    }
+    foreach ($extName in $extNames) {
+        $curItem = if ($null -ne $curExts) { Get-JsonValue $curExts $extName $null } else { $null }
+        $candItem = if ($null -ne $candExts) { Get-JsonValue $candExts $extName $null } else { $null }
+        $curHash = [string](Get-JsonValue $curItem 'hash' '')
+        $candHash = [string](Get-JsonValue $candItem 'hash' '')
+        if (-not $curHash -and -not $candHash) { continue }
+        if (-not $curHash -or -not $candHash -or $curHash -cne $candHash) { return $false }
+    }
+    foreach ($kp in @(Get-JsonValue $CandidateVerdict 'kitProcessings' @() | Where-Object { $_ })) {
+        $pn = [string](Get-JsonValue $kp 'objectName' '')
+        if ($pn -and -not $procNames.Contains($pn)) { $procNames.Add($pn) }
+    }
+    $curCards = Get-JsonValue $CurrentChecked 'processingCards' $null
+    $candCards = Get-JsonValue $CandidateChecked 'processingCards' $null
+    $curProcs = Get-JsonValue $CurrentChecked 'processings' $null
+    $candProcs = Get-JsonValue $CandidateChecked 'processings' $null
+    foreach ($procName in $procNames) {
+        $spec = $null
+        try { $spec = Get-ActionFileSpec $CandidateVerdict $procName } catch { return $false }
+        if ($null -eq $spec) { return $false }
+        $ref = [string](Get-JsonValue $spec 'targetRef' '')
+        if (-not $ref) { $ref = [string](Get-JsonValue $spec 'ref' '') }
+        $candHash = ''
+        $curHash = ''
+        if ($ref -and $null -ne $candCards -and $null -ne $curCards) {
+            $candCard = Get-JsonValue $candCards $ref $null
+            $curCard = Get-JsonValue $curCards $ref $null
+            if ($null -eq $candCard -or $null -eq $curCard) { return $false }
+            if ([string](Get-JsonValue $candCard 'name' '') -cne $procName -or [string](Get-JsonValue $curCard 'name' '') -cne $procName) { return $false }
+            $candHash = [string](Get-JsonValue $candCard 'hash' '')
+            $curHash = [string](Get-JsonValue $curCard 'hash' '')
+        } else {
+            $candProc = if ($null -ne $candProcs) { Get-JsonValue $candProcs $procName $null } else { $null }
+            $curProc = if ($null -ne $curProcs) { Get-JsonValue $curProcs $procName $null } else { $null }
+            $candHash = [string](Get-JsonValue $candProc 'hash' '')
+            $curHash = [string](Get-JsonValue $curProc 'hash' '')
+        }
+        if (-not $candHash -or -not $curHash -or $candHash -cne $curHash) { return $false }
+    }
+    return $true
+}
+
+function Find-CarryoverVerifiedActions {
+    param(
+        [string]$RunsRoot,
+        $LastRun,
+        $LastVerdict,
+        [string[]]$DeployExtensions,
+        [string]$TempBase,
+        [string]$Server,
+        [string]$ActionsRegister,
+        [string]$HistoryRegister
+    )
+    if ($null -eq $LastRun -or $null -eq $LastVerdict -or -not $RunsRoot -or -not (Test-Path -LiteralPath $RunsRoot)) { return $null }
+    if ($null -ne (Get-JsonValue $LastVerdict 'verifiedActions' $null)) { return $null }
+    if (@(Get-JsonValue $LastVerdict 'requestedActionIds' @() | Where-Object { $_ }).Count -gt 0) { return $null }
+    $lastParams = Join-Path $LastRun.FullName 'actions\params.txt'
+    if ((Test-Path -LiteralPath $lastParams) -and (Select-String -LiteralPath $lastParams -Pattern '^action=' -Quiet -Encoding UTF8)) { return $null }
+    if ([string](Get-JsonValue $LastVerdict 'kit' '') -ne '') { return $null }
+    if ([string](Get-JsonValue $LastVerdict 'kitDecision' '') -in @('rolledBack', 'rollbackFailed')) { return $null }
+    $lastChecked = Get-JsonValue $LastVerdict 'checkedState' $null
+    if (-not (Get-JsonValue $lastChecked 'ok' $false)) { return $null }
+    $lastServer = [string](Get-JsonValue $LastVerdict 'server' '')
+
+    $olderRuns = @(Get-ChildItem -LiteralPath $RunsRoot -Directory | Where-Object { $_.Name -match '^\d{8}-\d{6}$' -and $_.Name -clt $LastRun.Name } | Sort-Object Name -Descending)
+    foreach ($cand in $olderRuns) {
+        $vf = Join-Path $cand.FullName 'verdict.json'
+        if (-not (Test-Path -LiteralPath $vf)) { continue }
+        $cv = $null
+        try { $cv = (Get-Content -LiteralPath $vf -Raw -Encoding UTF8) | ConvertFrom-Json } catch { continue }
+        if ($null -eq $cv) { continue }
+        $cb = [string](Get-JsonValue $cv 'baseKey' '')
+        if ($cb -and $TempBase -and $cb -ine $TempBase) { continue }
+        $cs = [string](Get-JsonValue $cv 'server' '')
+        if ($cs -and $Server -and $cs -ine $Server) { continue }
+        if ($cs -and $lastServer -and $cs -ine $lastServer) { continue }
+
+        $cva = Get-JsonValue $cv 'verifiedActions' $null
+        $cReq = @(Get-JsonValue $cv 'requestedActionIds' @() | Where-Object { $_ })
+        $cParams = Join-Path $cand.FullName 'actions\params.txt'
+        $cHasParams = (Test-Path -LiteralPath $cParams) -and (Select-String -LiteralPath $cParams -Pattern '^action=' -Quiet -Encoding UTF8)
+        if ($null -eq $cva) {
+            if ($cReq.Count -gt 0 -or $cHasParams) { return $null }
+            if ([string](Get-JsonValue $cv 'kit' '') -ne '') { return $null }
+            continue
+        }
+        if ([string](Get-JsonValue $cv 'kitDecision' '') -in @('rolledBack', 'rollbackFailed')) { return $null }
+        $failedActionSteps = @(Get-JsonValue $cv 'steps' @() | Where-Object { $_ -and [string](Get-JsonValue $_ 'status' '') -ceq 'FAIL' -and [string](Get-JsonValue $_ 'name' '') -ceq 'Действия после обновления' })
+        if ($failedActionSteps.Count -gt 0) { return $null }
+        $cIds = @(Get-JsonValue $cva 'ids' @() | Where-Object { $_ })
+        if ($cIds.Count -eq 0 -or ($cIds -join '|') -cne ($cReq -join '|')) { return $null }
+        if ([string](Get-JsonValue $cva 'done' '') -cne $ActionsRegister -or [string](Get-JsonValue $cva 'history' '') -cne $HistoryRegister) { return $null }
+        $epfPath = Join-Path $cand.FullName 'actions\ДействияПослеОбновления.epf'
+        if (-not (Test-Path -LiteralPath $epfPath)) { return $null }
+        $candChecked = Get-JsonValue $cv 'checkedState' $null
+        if (-not (Test-ActionCarryoverSnapshotMatch $lastChecked $candChecked $cv $cva $DeployExtensions)) { return $null }
+        return [pscustomobject]@{ Run = $cand; Verdict = $cv; Actions = $cva }
+    }
+    return $null
+}
+# ** Хлебников С.Ю. 20261215 конец
 
 function Get-ProcessingDump {
     # Файл обработки -> выгрузка в файлы (для разницы в отчёте). Конфигуратор нужен любой базы: берётся temp.
@@ -9135,9 +9266,10 @@ function Save-PreparedState {
         user       = $env:USERNAME
         partial    = $Partial
         gate       = $GateRun
-        actionsHash = [string](Get-JsonValue (Get-JsonValue $lastVerdict 'verifiedActions' $null) 'sha256' '')
+        actionsHash = [string](Get-JsonValue $(if ($null -ne $actionsWithTargets) { $actionsWithTargets } else { Get-JsonValue $actionsVerdict 'verifiedActions' $null }) 'sha256' '')
         extensions = $items
     }
+    if ($actionsCarriedOver -and $null -ne $actionsRun) { $state['actionsGate'] = $actionsRun.Name }
     $next = $preparedPath + '.tmp'
     [System.IO.File]::WriteAllText($next, (ConvertTo-Json -InputObject $state -Depth 5), $Utf8Bom)
     if ([System.IO.File]::Exists($preparedPath)) { [System.IO.File]::Replace($next, $preparedPath, [System.Management.Automation.Language.NullString]::Value) }
@@ -9407,8 +9539,11 @@ function Get-DeployResumeSource {
             (Get-JsonValue $record 'actionsRequired' $true) -eq $false
         if ($keptChecks -and -not (Get-JsonValue $record 'actions' $null) -and (@($record.extensions).Count + @($record.processings).Count) -gt 0) { $checkWithoutActions = $true }
         if ($checkWithoutActions -and -not $script:resumeCardWork) { $script:resumeChecksOnly = $true }
+        $actionsGateRun = [string](Get-JsonValue (Get-JsonValue $record 'actions' $null) 'gateRun' '')
+        $actionsGateHash = [string](Get-JsonValue (Get-JsonValue $record 'actions' $null) 'verdictHash' '')
+        $actionsRunValid = ($actionsGateRun -ceq $gateRun) -or ($actionsGateRun -cmatch '^\d{8}-\d{6}$' -and $actionsGateRun -clt $gateRun -and $actionsGateHash -match '^[a-fA-F0-9]{64}$')
         if (($originalId -and $dir.Name -cne $originalId) -or $gateRun -cnotmatch '^\d{8}-\d{6}$' -or
-            (-not $beforeWrite -and -not $checkWithoutActions -and [string](Get-JsonValue (Get-JsonValue $record 'actions' $null) 'gateRun' '') -cne $gateRun)) {
+            (-not $beforeWrite -and -not $checkWithoutActions -and -not $actionsRunValid)) {
             throw ("Продолжение: журнал {0} не подтверждает прогон и исполнитель исходной установки." -f $path)
         }
         return $record
@@ -9417,8 +9552,9 @@ function Get-DeployResumeSource {
 }
 
 function Assert-ResumeProof {
-    param($Record,$Verdict,[string]$Path)
-    $proof = Get-JsonValue $Verdict 'verifiedActions' $null
+    param($Record,$Verdict,[string]$Path,$ActionsVerdict = $null,[string]$ActionsPath = '')
+    if ($null -eq $ActionsVerdict) { $ActionsVerdict = $Verdict; $ActionsPath = $Path }
+    $proof = Get-JsonValue $ActionsVerdict 'verifiedActions' $null
     $ids = @(Get-JsonValue $proof 'ids' @())
     $savedActions = Get-JsonValue $Record 'actions' $null
     if ($null -ne $Record.PSObject.Properties['plannedActionIds']) {
@@ -9430,23 +9566,35 @@ function Assert-ResumeProof {
         $ids = $plannedIds
     }
     $savedHash = [string](Get-JsonValue $Record.gate 'verdictHash' (Get-JsonValue $savedActions 'verdictHash' ''))
+    $savedActionsHash = [string](Get-JsonValue $savedActions 'verdictHash' $savedHash)
     if (($resumeBeforeWrite -or $resumeCardWork) -and -not $savedHash) { throw 'Продолжение: в журнале нет хеша проверенного прогона до записи.' }
     $needsActions = $null -ne $savedActions -or (-not $resumeBeforeWrite -and -not $resumeChecksOnly -and -not $resumeCardWork)
+    $separateActions = ($ActionsPath -cne $Path)
     if (($needsActions -and (-not $ids.Count -or ([string]$Record.actions.sha256) -notmatch '^[0-9a-f]{64}$' -or
         $Record.actions.sha256 -ine (Get-JsonValue $proof 'sha256' '') -or
-        ($Record.actions.ids -join '|') -cne ($ids -join '|'))) -or
+        ($Record.actions.ids -join '|') -cne ($ids -join '|') -or
+        $ActionsVerdict.baseKey -ine $script:TempBase -or
+        ($separateActions -and (-not $savedActionsHash -or $savedActionsHash -ine (Get-FileHash -LiteralPath $ActionsPath).Hash)))) -or
         $Verdict.baseKey -ine $script:TempBase -or $Record.gate.verdict -cne $Verdict.verdict -or
         [string](Get-JsonValue $Record.gate 'kitSource' '') -cne [string](Get-JsonValue $Verdict 'kitSource' '') -or
         ($savedHash -and $savedHash -ine (Get-FileHash -LiteralPath $Path).Hash)) {
         throw 'Продолжение: состав исходного прогона или проверенный исполнитель действий отличается от журнала установки.'
     }
+    $repairFiles = @(Get-JsonValue $Verdict 'kitProcessings' @())
+    if ($separateActions) { $repairFiles += @(Get-JsonValue $ActionsVerdict 'kitProcessings' @()) }
     foreach ($repair in $resumeRepairs) {
         if ($resumeBeforeWrite -or $repair.action -ne 'register' -or $repair.status -ne 'OK' -or
-            @($Verdict.kitProcessings | Where-Object objectName -eq $repair.name).Count -ne 1) {
+            @($repairFiles | Where-Object objectName -eq $repair.name).Count -ne 1) {
             throw ("Продолжение: после исходной установки отдельно меняли обработку {0}, которая не подтверждена как исправление этого комплекта." -f $repair.name)
         }
     }
     if (-not (Get-JsonValue (Get-JsonValue $Verdict 'checkedState' $null) 'ok' $false)) { throw 'Продолжение: нет проверенного снимка тестовой базы.' }
+    if ($separateActions -and $needsActions) {
+        if (-not (Get-JsonValue (Get-JsonValue $ActionsVerdict 'checkedState' $null) 'ok' $false) -or
+            -not (Test-ActionCarryoverSnapshotMatch $Verdict.checkedState $ActionsVerdict.checkedState $ActionsVerdict $proof $deployExtensions)) {
+            throw 'Продолжение: снимок прогона действий не совпадает со снимком исходного выпуска.'
+        }
+    }
 }
 
 function Read-ProdActionProgress {
@@ -9676,7 +9824,9 @@ function Save-DeployJournal {
         $journal['deferredActions'] = $actionPlan.Deferred
     }
     if ($null -ne $prodActions) {
-        $journal['actions'] = @{ ids = @($prodActions.ids); sha256 = $prodActions.sha256; gateRun = $lastRun.Name; verdictHash = $actionVerdictHash }
+        $actGateName = if ($null -ne $actionsRun) { $actionsRun.Name } else { $lastRun.Name }
+        $actHash = if ($actionsVerdictHash) { $actionsVerdictHash } else { $actionVerdictHash }
+        $journal['actions'] = @{ ids = @($prodActions.ids); sha256 = $prodActions.sha256; gateRun = $actGateName; verdictHash = $actHash }
     }
     try { Save-DeployJournalFile -Path (Join-Path $script:RunDir 'deploy.json') -Record $journal; return $true }
     catch {
@@ -9792,6 +9942,12 @@ $resumeBeforeWrite = $false
 $resumeCardWork = $false
 $resumePreparedHash = ''
 $actionVerdictHash = ''
+$actionsVerdictHash = ''
+$actionsRun = $null
+$actionsVerdict = $null
+$actionsCarriedOver = $false
+$carryoverActions = $null
+$actionsWithTargets = $null
 $resumeOf = ''
 $resumeChecks = $false
 $prodActions = $null
@@ -9933,7 +10089,18 @@ else {
         if (-not [IO.File]::Exists($verdictPath)) { throw ("Продолжение: нет verdict.json исходного прогона {0}." -f $gateId) }
         $lastRun = Get-Item -LiteralPath (Split-Path -Parent $verdictPath)
         $lastVerdict = [IO.File]::ReadAllText($verdictPath) | ConvertFrom-Json
-        Assert-ResumeProof $resumeSource $lastVerdict $verdictPath
+        $actionsRun = $lastRun
+        $actionsVerdict = $lastVerdict
+        $actionsVerdictPath = $verdictPath
+        $resumeActionsGateId = [string](Get-JsonValue (Get-JsonValue $resumeSource 'actions' $null) 'gateRun' '')
+        if ($resumeActionsGateId -and $resumeActionsGateId -cne $gateId) {
+            $actionsVerdictPath = Join-Path (Join-Path $runsRoot $resumeActionsGateId) 'verdict.json'
+            if (-not [IO.File]::Exists($actionsVerdictPath)) { throw ("Продолжение: нет verdict.json прогона действий {0}." -f $resumeActionsGateId) }
+            $actionsRun = Get-Item -LiteralPath (Split-Path -Parent $actionsVerdictPath)
+            $actionsVerdict = [IO.File]::ReadAllText($actionsVerdictPath) | ConvertFrom-Json
+            $actionsCarriedOver = $true
+        }
+        Assert-ResumeProof $resumeSource $lastVerdict $verdictPath $actionsVerdict $actionsVerdictPath
         $resumeStep = if ($resumeBeforeWrite) { 'загрузка исходной выборки' } elseif ($resumeCardWork) { 'оставшиеся выбранные внешние обработки' } elseif ($resumeChecksOnly) { 'проверки после обновления' } else { 'действия после обновления' }
         Write-Line ("Продолжение обновления {0}. Следующий шаг: {1}. Проверенный прогон: {2}." -f $resumeOf,$resumeStep,$gateId)
     }
@@ -9966,11 +10133,32 @@ else {
             if (Test-Path -LiteralPath $preparedVerdictFile) {
                 $lastRun = Get-Item -LiteralPath $preparedGateDir
                 $lastVerdict = (Get-Content -LiteralPath $preparedVerdictFile -Raw -Encoding UTF8) | ConvertFrom-Json
+                $actionsRun = $lastRun
+                $actionsVerdict = $lastVerdict
+                $preparedActionsGate = [string](Get-JsonValue $prepared 'actionsGate' '')
+                if ($preparedActionsGate -and $preparedActionsGate -cne $preparedGateName) {
+                    $preparedActionsVerdictFile = Join-Path (Join-Path $runsRoot $preparedActionsGate) 'verdict.json'
+                    if (Test-Path -LiteralPath $preparedActionsVerdictFile) {
+                        $actionsRun = Get-Item -LiteralPath (Split-Path -Parent $preparedActionsVerdictFile)
+                        $actionsVerdict = (Get-Content -LiteralPath $preparedActionsVerdictFile -Raw -Encoding UTF8) | ConvertFrom-Json
+                        $actionsCarriedOver = $true
+                    }
+                    else { $actionsRun = $null; $actionsVerdict = $null }
+                }
             }
-            else { $lastRun = $null; $lastVerdict = $null; $preparedGateMissing = $preparedGateName }
+            else { $lastRun = $null; $lastVerdict = $null; $actionsRun = $null; $actionsVerdict = $null; $preparedGateMissing = $preparedGateName }
         }
     }
     # ** Хлебников С.Ю. 20261120 конец
+    # ** Хлебников С.Ю. 20261215 Если последний прогон шёл без комплекта, ищем проверенные действия в предыдущем прогоне.
+    if (-not $Resume -and -not $ApplyPrepared) {
+        $actionsRun = $lastRun
+        $actionsVerdict = $lastVerdict
+        $carryoverActions = Find-CarryoverVerifiedActions -RunsRoot $runsRoot -LastRun $lastRun -LastVerdict $lastVerdict `
+            -DeployExtensions $deployExtensions -TempBase $script:TempBase -Server $script:Server `
+            -ActionsRegister ([string](Get-Setting $cfg 'ActionsRegister' '')) -HistoryRegister ([string](Get-Setting $cfg 'HistoryRegister' ''))
+    }
+    # ** Хлебников С.Ю. 20261215 конец
 
     $ciLines = New-Object System.Collections.Generic.List[string]     # для отчёта
     $advice = New-Object System.Collections.Generic.List[object]      # рекомендации: Kind = do / dont / note
@@ -10108,9 +10296,10 @@ else {
     }
     $prefetchActionReg = ''
     $prefetchActionIds = @()
-    if (-not $Prepare -and $null -ne $lastVerdict) {
-        $va = Get-JsonValue $lastVerdict 'verifiedActions' $null
-        if ($null -ne $va -and $null -ne (Get-JsonValue $va 'dependencies' $null) -and [string](Get-JsonValue $va 'done' '')) {
+    $prefetchSource = if ($null -ne $carryoverActions) { $carryoverActions.Actions } elseif ($null -ne $actionsVerdict) { Get-JsonValue $actionsVerdict 'verifiedActions' $null } else { $null }
+    if (-not $Prepare -and $null -ne $prefetchSource) {
+        $va = $prefetchSource
+        if ([string](Get-JsonValue $va 'done' '')) {
             $prefetchActionReg = [string]$va.done
             $prefetchActionIds = @($va.ids | Where-Object { $_ })
         }
@@ -10272,6 +10461,11 @@ else {
             foreach ($row in @(Get-JsonValue $lastVerdict 'kitProcessings' @())) {
                 [pscustomobject]@{name=$row.objectName;ref=(Get-JsonValue $row 'targetRef' (Get-JsonValue $row 'ref' ''))}
             }
+            if ($actionsCarriedOver -and $null -ne $actionsVerdict) {
+                foreach ($row in @(Get-JsonValue $actionsVerdict 'kitProcessings' @())) {
+                    [pscustomobject]@{name=$row.objectName;ref=(Get-JsonValue $row 'targetRef' (Get-JsonValue $row 'ref' ''))}
+                }
+            }
         })
         $processingsPending = Compare-Processings -TempExport $tempProcExport -ProdExport $prodProcExport -PinnedCards $pinnedCards -Skipped $skippedProcessings
         $newProcCount = @($processingsPending | Where-Object { $_.Status -eq 'new' }).Count
@@ -10321,6 +10515,26 @@ else {
 
     Complete-DeployPipelineStep -Id compare-processings -Status $(if ($tempProcExport.Ok -and $prodProcExport.Ok) { 'done' } else { 'skipped' })
     Start-DeployPipelineStep -Id selection
+    # ** Хлебников С.Ю. 20261215 Активируем перенесённые действия только если в рабочей ещё есть невыполненные.
+    if ($null -ne $carryoverActions) {
+        $carryoverPending = $true
+        if ($prefetchedActionDoneOk -and $prefetchActionReg -ceq [string]$carryoverActions.Actions.done -and ($prefetchedActionDone -is [hashtable])) {
+            $remainingCarry = @($carryoverActions.Actions.ids | Where-Object { -not $prefetchedActionDone.ContainsKey($_) })
+            if ($remainingCarry.Count -eq 0) { $carryoverPending = $false }
+        }
+        if ($carryoverPending) {
+            $actionsRun = $carryoverActions.Run
+            $actionsVerdict = $carryoverActions.Verdict
+            $prodActions = $carryoverActions.Actions
+            $actionsCarriedOver = $true
+            $advice.Add([pscustomobject]@{ Kind = 'note'; Text = ("невыполненные проверенные действия взяты из прогона {0} (состав temp совпадает): {1}" -f $actionsRun.Name, ($prodActions.ids -join ', ')) })
+        }
+    }
+    elseif ($null -ne $actionsVerdict -and (-not $ApplyPrepared -or (Get-JsonValue $prepared 'gate' ''))) {
+        $prodActions = Get-JsonValue $actionsVerdict 'verifiedActions' $null
+        if (($resumeChecksOnly -or $resumeCardWork) -and -not (Get-JsonValue $resumeSource 'actions' $null)) { $prodActions = $null }
+    }
+    # ** Хлебников С.Ю. 20261215 конец
     Write-UiSection 'ЧТО ДАЛЬШЕ'
     foreach ($item in $advice) {
         $prefix = '  • '
@@ -10330,10 +10544,6 @@ else {
         Write-Line ($prefix + $item.Text) $color
     }
 
-    if ($null -ne $lastVerdict -and (-not $ApplyPrepared -or (Get-JsonValue $prepared 'gate' ''))) {
-        $prodActions = Get-JsonValue $lastVerdict 'verifiedActions' $null
-        if (($resumeChecksOnly -or $resumeCardWork) -and -not (Get-JsonValue $resumeSource 'actions' $null)) { $prodActions = $null }
-    }
     if ($StatusOnly) {
         Write-Host ''
         Set-DeployReportResult 'completed' -Show -Text 'Только просмотр (-StatusOnly): ничего не обновляю.'
@@ -10535,13 +10745,13 @@ else {
         }
     }
     if (-not $Prepare -and -not $Resume -and $mode -in @('1','2','prepared') -and $null -ne $prodActions -and
-        $processingsPending.Count -and (Get-JsonValue (Get-JsonValue $lastVerdict 'checkedState' $null) 'ok' $false)) {
+        $processingsPending.Count -and (Get-JsonValue (Get-JsonValue $actionsVerdict 'checkedState' $null) 'ok' $false)) {
         $requirements = Get-JsonValue $prodActions 'dependencies' $null
-        $requiredFiles = @(Get-JsonValue $lastVerdict 'kitProcessings' @())
+        $requiredFiles = @(Get-JsonValue $actionsVerdict 'kitProcessings' @())
         if ($null -ne $requirements) {
             Assert-GateActionDependencies $requirements $prodActions.ids
             $components = @(@($selected | ForEach-Object { 'extension/' + $_.Name }) + @($selectedProcessings | ForEach-Object { 'processing/' + $_.ObjName }))
-            $possible = Get-ReleaseActionPlan $lastVerdict $prodStates $plannedHashes $prodProcExport $processingsPending $prodActions.ids $doneBeforeRelease
+            $possible = Get-ReleaseActionPlan $actionsVerdict $prodStates $plannedHashes $prodProcExport $processingsPending $prodActions.ids $doneBeforeRelease
             $prerequisites = @{}
             $needed = @(for ($i = $possible.Ids.Count - 1; $i -ge 0; $i--) {
                 $id = $possible.Ids[$i]
@@ -10553,10 +10763,10 @@ else {
                     }
                 }
             })
-            $requiredFiles = @(foreach ($dep in @($needed | Sort-Object -Unique)) { Get-ActionFileSpec $lastVerdict ($dep.Split('/',2)[1]) })
+            $requiredFiles = @(foreach ($dep in @($needed | Sort-Object -Unique)) { Get-ActionFileSpec $actionsVerdict ($dep.Split('/',2)[1]) })
         }
         $addFiles = New-Object System.Collections.Generic.List[object]
-        $null = @(Get-ActionProcessingProblems $lastVerdict $prodProcExport $selectedProcessings $processingsPending $tempProcExport -Files $requiredFiles -AddToSelection $addFiles)
+        $null = @(Get-ActionProcessingProblems $actionsVerdict $prodProcExport $selectedProcessings $processingsPending $tempProcExport -Files $requiredFiles -AddToSelection $addFiles)
         foreach ($file in $addFiles) {
             $selectedProcessings += $file
             $why = if ($null -ne $requirements) { @($prodActions.ids | Where-Object { $requirements.$_ -contains ('processing/' + $file.ObjName) }) -join ', ' } else { 'состав ранее проверенного прогона' }
@@ -10748,18 +10958,18 @@ if ($ApplyPrepared -and $null -ne $prepared -and $null -ne $prepared.PSObject.Pr
 # Подготовка сохраняет ссылку на проверенный прогон. Его EPF копируем при применении до первой записи.
 $actionsWithTargets = $prodActions # ** Хлебников С.Ю. 20261124 Подготовка тоже проверяет данные до загрузки.
 if ($Prepare -or $mode -in @('asis','epf','rollback')) { $prodActions = $null }
-elseif ($null -ne $lastRun -and -not $resumeChecksOnly -and (-not $resumeCardWork -or $null -ne $prodActions) -and (-not $ApplyPrepared -or (Get-JsonValue $prepared 'gate' ''))) {
-    $requested = @(Get-JsonValue $lastVerdict 'requestedActionIds' @() | Where-Object { $_ })
-    $oldParams = Join-Path $lastRun.FullName 'actions\params.txt'
+elseif ($null -ne $actionsRun -and -not $resumeChecksOnly -and (-not $resumeCardWork -or $null -ne $prodActions) -and (-not $ApplyPrepared -or (Get-JsonValue $prepared 'gate' ''))) {
+    $requested = @(Get-JsonValue $actionsVerdict 'requestedActionIds' @() | Where-Object { $_ })
+    $oldParams = Join-Path $actionsRun.FullName 'actions\params.txt'
     if ($null -eq $prodActions -and ($requested.Count -gt 0 -or
             ((Test-Path -LiteralPath $oldParams) -and (Select-String -LiteralPath $oldParams -Pattern '^action=' -Quiet -Encoding UTF8)))) {
         throw 'нет подтверждённого исполнителя действий этого прогона: повтори проверку в тестовой базе'
     }
 }
 if ($null -ne $prodActions) {
-    if ($resumeChecksOnly) { $requested = @(Get-JsonValue $lastVerdict 'requestedActionIds' @()) }
+    if ($resumeChecksOnly) { $requested = @(Get-JsonValue $actionsVerdict 'requestedActionIds' @()) }
     if (($prodActions.ids -join '|') -cne ($requested -join '|')) { throw 'список проверенных действий отличается от заявленного' }
-    if ($lastVerdict.baseKey -ine $script:TempBase -or $lastVerdict.kitDecision -in @('rolledBack','rollbackFailed')) {
+    if ($actionsVerdict.baseKey -ine $script:TempBase -or $actionsVerdict.kitDecision -in @('rolledBack','rollbackFailed')) {
         throw 'прогон действий относится к другой базе или комплект откачен'
     }
     if ($prodActions.done -cne [string](Get-Setting $cfg 'ActionsRegister' '') -or
@@ -10767,13 +10977,13 @@ if ($null -ne $prodActions) {
         throw 'регистры действий изменились после прогона: повтори проверку в тестовой базе'
     }
     try {
-        $snapshot = Get-JsonValue $lastVerdict 'checkedState' $null
-        if (-not (Get-JsonValue $snapshot 'ok' $false)) { throw ("Прогон {0} не сохранил состав базы {1}. Повтори тестовый прогон и проверь снимок состава." -f $lastRun.Name, $script:TempBase) }
+        $snapshot = Get-JsonValue $actionsVerdict 'checkedState' $null
+        if (-not (Get-JsonValue $snapshot 'ok' $false)) { throw ("Прогон {0} не сохранил состав базы {1}. Повтори тестовый прогон и проверь снимок состава." -f $actionsRun.Name, $script:TempBase) }
         if ($null -ne (Get-JsonValue $prodActions 'dependencies' $null)) {
             Assert-GateActionDependencies $prodActions.dependencies $requested
             $scopedActionIds = @($requested)
             if ($Resume -and $null -ne $resumeSource.PSObject.Properties['plannedActionIds']) { $scopedActionIds = @($resumeSource.plannedActionIds) }
-            $actionPlan = Get-ReleaseActionPlan $lastVerdict $prodStates $plannedHashes $prodProcExport $selectedProcessings $scopedActionIds $doneBeforeRelease
+            $actionPlan = Get-ReleaseActionPlan $actionsVerdict $prodStates $plannedHashes $prodProcExport $selectedProcessings $scopedActionIds $doneBeforeRelease
             if ($Resume -and $actionPlan.Ids.Count -ne $scopedActionIds.Count) { throw 'Изменились зависимости действий исходного выпуска. Сверьте состав базы.' }
             foreach ($id in $actionPlan.Deferred.Keys) {
                 $note = "Отложено действие $id — $($actionPlan.Deferred[$id])"
@@ -10785,9 +10995,9 @@ if ($null -ne $prodActions) {
         } else {
             Assert-ActionExtensionState $snapshot $prodStates $plannedHashes
         }
-        if ($null -eq $actionPlan -and @(Get-JsonValue $lastVerdict 'kitProcessings' @() | Where-Object { $_ }).Count -gt 0) {
+        if ($null -eq $actionPlan -and @(Get-JsonValue $actionsVerdict 'kitProcessings' @() | Where-Object { $_ }).Count -gt 0) {
             if (-not $prodProcExport.Ok) { throw ("Не удалось прочитать файлы справочника в {0}. {1}. Проверь подключение и повтори сверку." -f $script:ProdBase, $prodProcExport.Error) }
-            $problems = @(Get-ActionProcessingProblems $lastVerdict $prodProcExport $selectedProcessings $processingsPending $tempProcExport)
+            $problems = @(Get-ActionProcessingProblems $actionsVerdict $prodProcExport $selectedProcessings $processingsPending $tempProcExport)
             if ($problems.Count) { throw ($problems -join [Environment]::NewLine) }
         }
     } catch {
@@ -10805,7 +11015,7 @@ if ($null -ne $prodActions) {
         $workActions = Join-Path $script:RunDir 'actions'
         New-Item -ItemType Directory -Path $workActions -Force | Out-Null
         $deployActionEpf = Join-Path $workActions 'ДействияПослеОбновления.epf'
-        Copy-VerifiedActionEpf $lastRun.FullName $deployActionEpf $prodActions.sha256
+        Copy-VerifiedActionEpf $actionsRun.FullName $deployActionEpf $prodActions.sha256
         if ($Resume -and -not $resumeBeforeWrite) { Assert-ResumeProgress }
     }
 }
@@ -10819,6 +11029,15 @@ if ($null -ne $lastRun -and $null -ne $lastVerdict -and -not $Rollback) {
     if ((ConvertTo-Json $lastVerdict -Depth 60 -Compress) -cne (ConvertTo-Json $verdictCopy -Depth 60 -Compress)) { throw 'Состав проверенного прогона изменился во время сверки.' }
     $hasher = [Security.Cryptography.SHA256]::Create()
     try { $actionVerdictHash = [BitConverter]::ToString($hasher.ComputeHash($verdictBytes)).Replace('-','') } finally { $hasher.Dispose() }
+    if ($null -ne $actionsRun -and $null -ne $actionsVerdict -and $actionsRun.FullName -cne $lastRun.FullName) {
+        $actVerdictBytes = [IO.File]::ReadAllBytes((Join-Path $actionsRun.FullName 'verdict.json'))
+        $actVerdictCopy = [Text.Encoding]::UTF8.GetString($actVerdictBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        if ((ConvertTo-Json $actionsVerdict -Depth 60 -Compress) -cne (ConvertTo-Json $actVerdictCopy -Depth 60 -Compress)) { throw 'Состав прогона действий изменился во время сверки.' }
+        $actHasher = [Security.Cryptography.SHA256]::Create()
+        try { $actionsVerdictHash = [BitConverter]::ToString($actHasher.ComputeHash($actVerdictBytes)).Replace('-','') } finally { $actHasher.Dispose() }
+    } else {
+        $actionsVerdictHash = $actionVerdictHash
+    }
 }
 
 # ** Хлебников С.Ю. 20261124 Чтение до подготовки, блокировок, завершения сеансов и обновления.
@@ -10969,7 +11188,7 @@ if ($null -ne $lastRun) { $confirmLines.Add(("Гейт: прогон {0}, вер
 elseif ($mode -ne 'rollback') { $confirmLines.Add('Гейт: прогонов нет') }
 if ($riskReason) { $confirmLines.Add(("Выпуск с красным гейтом, причина: {0}" -f $riskReason)) }
 if ($mode -ne 'rollback' -and $checkedNote) { $confirmLines.Add(("Проверка: {0}" -f $checkedNote)) }
-if ($null -ne $prodActions) { $confirmLines.Add(('Действия прогона {0}: {1}' -f $lastRun.Name, ($prodActions.ids -join ', '))) }
+if ($null -ne $prodActions) { $confirmLines.Add(('Действия прогона {0}: {1}' -f $(if ($null -ne $actionsRun) { $actionsRun.Name } else { $lastRun.Name }), ($prodActions.ids -join ', '))) }
 if ($null -ne $actionPlan -and $actionPlan.Deferred.Count) { $confirmLines.Add(('Отложены до установки зависимостей: ' + ($actionPlan.Deferred.Keys -join ', '))) }
 if (-not $Prepare -and $deniedFrom -ne $deniedTo) { $confirmLines.Add(("Окно обновления: {0}" -f (Get-DeployWindowText))) } # ** Хлебников С.Ю. 20261124
 Show-UiTitle -Text ("Перед записью в {0}" -f $script:ProdBase) -Kind 'warn' -More $confirmLines.ToArray()
@@ -12044,9 +12263,9 @@ if ($outcome -eq 'updated' -and $null -ne $prodActions) {
             Assert-ResumeInstalled $lockedExt $lockedProc
             Assert-ResumeProgress
         }
-        $snapshot = Get-JsonValue $lastVerdict 'checkedState' $null
+        $snapshot = Get-JsonValue $actionsVerdict 'checkedState' $null
         if (-not (Get-JsonValue $snapshot 'ok' $false)) { throw 'нет снимка состава проверенной базы' }
-        $testedProcs = @(Get-JsonValue $lastVerdict 'kitProcessings' @() | Where-Object { $_ })
+        $testedProcs = @(Get-JsonValue $actionsVerdict 'kitProcessings' @() | Where-Object { $_ })
         $needsProcSnapshot = ($testedProcs.Count -gt 0)
         $actionRegToRead = ''
         $actionIdsToRead = @()
@@ -12077,12 +12296,12 @@ if ($outcome -eq 'updated' -and $null -ne $prodActions) {
             }
             $requiresFiles = @($prodActions.ids | Where-Object { -not $lockedDone.ContainsKey($_) -and @($prodActions.dependencies.$_ -clike 'processing/*').Count })
             $actualProcs = if ($requiresFiles.Count) { $singleActionRead } else { $null }
-            $lockedPlan = Get-ReleaseActionPlan $lastVerdict $current @{} $actualProcs @() $prodActions.ids $lockedDone
+            $lockedPlan = Get-ReleaseActionPlan $actionsVerdict $current @{} $actualProcs @() $prodActions.ids $lockedDone
             if ($lockedPlan.Deferred.Count) { throw ('После записи изменилась зависимость действия: ' + ($lockedPlan.Deferred.Values -join ' ')) }
         } elseif ($testedProcs.Count -gt 0) {
             $actualProcs = $singleActionRead
             if (-not $actualProcs.Ok) { throw ('не удалось сверить состав обработок: ' + $actualProcs.Error) }
-            $problems = @(Get-ActionProcessingProblems $lastVerdict $actualProcs @() @() $tempProcExport -AfterWrite)
+            $problems = @(Get-ActionProcessingProblems $actionsVerdict $actualProcs @() @() $tempProcExport -AfterWrite)
             if ($problems.Count) { throw ($problems -join [Environment]::NewLine) }
         }
         if ($resumeChecksOnly) {
@@ -12092,11 +12311,11 @@ if ($outcome -eq 'updated' -and $null -ne $prodActions) {
             $paramsFile = Join-Path $workActions 'params.txt'
             $outFile = Join-Path $workActions 'result.txt'
             $params = @('kind=обновление рабочей', ('run=' + $runId), ('commit=' + $prodActions.commit),
-                ('branch=' + $prodActions.branch), ('gate=' + $lastVerdict.gateVersion), ('done=' + $prodActions.done),
+                ('branch=' + $prodActions.branch), ('gate=' + $actionsVerdict.gateVersion), ('done=' + $prodActions.done),
                 ('history=' + $prodActions.history), ('items=' + ((@($selected | ForEach-Object { $_.Name }) + @($selectedProcessings | ForEach-Object { $_.ObjName })) -join ', ')))
             $params += @($prodActions.ids | ForEach-Object { 'action=' + $_ })
-            if ($null -ne $actionPlan -and $prodActions.ids.Count -ne $lastVerdict.verifiedActions.ids.Count) {
-                $params += @($lastVerdict.verifiedActions.ids | ForEach-Object { 'compiled=' + $_ })
+            if ($null -ne $actionPlan -and $prodActions.ids.Count -ne $actionsVerdict.verifiedActions.ids.Count) {
+                $params += @($actionsVerdict.verifiedActions.ids | ForEach-Object { 'compiled=' + $_ })
             }
             [IO.File]::WriteAllLines($paramsFile, [string[]]$params, $Utf8Bom)
             if (Test-Path -LiteralPath $outFile) { throw 'в каталоге этого запуска уже есть результат действий' }
@@ -12881,6 +13100,12 @@ if ($outcome -eq 'updated') {
         # Разбор прогона - заново: в шапке report.txt появится строка выпуска.
         try { & (Join-Path $Root 'report.ps1') -RunDir $lastRun.FullName -Quiet | Out-Null }
         catch { Write-RunLog ('report.txt прогона не пересобран: ' + $_.Exception.Message) }
+        if ($actionsCarriedOver -and $null -ne $prodActions -and $null -ne $actionsRun -and $actionsRun.FullName -cne $lastRun.FullName) {
+            try { [System.IO.File]::AppendAllText((Join-Path $actionsRun.FullName 'released.txt'), $releasedLine + "`r`n", $Utf8Bom) }
+            catch { Write-Line ("Отметка выпуска в прогоне действий {0} не записалась: {1}" -f $actionsRun.Name, $_.Exception.Message) 'Yellow' }
+            try { & (Join-Path $Root 'report.ps1') -RunDir $actionsRun.FullName -Quiet | Out-Null }
+            catch { Write-RunLog ('report.txt прогона действий не пересобран: ' + $_.Exception.Message) }
+        }
     }
     # ** Хлебников С.Ю. 20261120 конец
     if (-not $Prepare -and $mode -notin @('rollback', 'asis') -and $null -ne $prodActions -and [string]$prodActions.done -and
@@ -13020,7 +13245,7 @@ if ($null -ne $script:ProdClosedAt -and $null -ne $script:ProdOpenedAt) {
     $record['openedAt'] = ([datetime]$script:ProdOpenedAt).ToString('yyyy-MM-ddTHH:mm:ss')
     $record['downtimeSec'] = [int][Math]::Max(0, ([datetime]$script:ProdOpenedAt - [datetime]$script:ProdClosedAt).TotalSeconds)
 }
-if ($null -ne $prodActions) { $record['actions'] = [ordered]@{ ids = @($prodActions.ids); sha256 = $prodActions.sha256; gateRun = $lastRun.Name; result = 'actions\result.txt' } }
+if ($null -ne $prodActions) { $record['actions'] = [ordered]@{ ids = @($prodActions.ids); sha256 = $prodActions.sha256; gateRun = $(if ($null -ne $actionsRun) { $actionsRun.Name } else { $lastRun.Name }); result = 'actions\result.txt' } }
 if ($null -ne $archivedProdActions) { $record['archivedActions'] = [ordered]@{ ids = @($archivedProdActions.Archived); commit = $archivedProdActions.Commit } }
 if ($null -ne $actionPlan) {
     $record['plannedActionIds'] = @($actionPlan.Ids)
@@ -13038,7 +13263,7 @@ if ($outcome -eq 'failed') {
 }
 if ($resumeBeforeWrite) { $record['restartedFrom'] = $resumeOf }
 elseif ($resumeOf) { $record['resumeOf'] = $resumeOf }
-if ($null -ne $prodActions) { $record.actions['verdictHash'] = $actionVerdictHash }
+if ($null -ne $prodActions) { $record.actions['verdictHash'] = $(if ($actionsVerdictHash) { $actionsVerdictHash } else { $actionVerdictHash }) }
 Save-DeployJournalFile -Path (Join-Path $script:RunDir 'deploy.json') -Record $record
 
 Write-Host ''
