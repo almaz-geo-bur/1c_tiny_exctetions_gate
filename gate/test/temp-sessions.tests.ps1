@@ -37,6 +37,22 @@ function Enable-WorkerConsoleCase {
     [IO.File]::WriteAllText($path, $code, $utf8Bom)
 }
 
+function New-TempAutoTerminateCase {
+    param([string]$CaseName)
+    $sb = New-Sandbox $CaseName -Config @{ File = ''; Server = 'fake'; Base = 'erp_temp_test'; UnlockCode = '123'; AutoTerminateTempUsers = @('BotUser') }
+    Use-ErpFakeAgent $sb
+    $path = Join-Path $sb 'run.ps1'
+    $code = [IO.File]::ReadAllText($path)
+    $invoke = '$result = Invoke-V8 -Exe $v8 -Arguments $argList -TimeoutSec $TimeoutSec -Title $Title'
+    $code = $code.Replace($invoke, 'Write-FakeComLog $env:CI_FAKE_COM ("Designer " + $Command[0]); ' + $invoke)
+    [IO.File]::WriteAllText($path, $code, $utf8Bom)
+    $file = Add-InboxFile $sb 'erp_temp_Адаптация_20261210.cfe'
+    $com = New-ComState -Sessions @(
+        @{ id = 11; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc1' },
+        @{ id = 13; base = 'erp_base'; app = '1CV8C'; user = 'ProdUser'; host = 'pc3' })
+    return @{ Sandbox = $sb; Com = $com; Arguments = ('-Kit "{0}" -OnNotGreen Keep' -f $file); Answers = @() }
+}
+
 
 @(
     @{
@@ -486,6 +502,132 @@ if (Test-Path $log) {
             Check-Common $r
             Check-Verdict $r 'GREEN' 0
             Check (($r.ComLog -join ' ') -notmatch 'sessionsDenied=1|TerminateSession') 'проверка помешала пользователям'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-autoterm-allowed-late'
+        Text = 'при автозавершении новый сеанс разрешённого пользователя до блокировки отключается один раз без вопроса'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            $params.Com.lateClient = @{ id = 1; base = 'erp_temp_test'; app = 'COMConnection'; user = 'BotUser'; host = 'pc-agent' }
+            $params.Com.terminateDelayReads = 2
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check ($r.Questions.Count -eq 0) ("при автозавершении заданы вопросы: {0}" -f ($r.Questions -join '; '))
+            $log = $r.ComLog -join ' '
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 11$' }).Count -eq 1) 'исходный разрешённый сеанс не завершён ровно один раз'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 1$' }).Count -eq 1) 'новый разрешённый сеанс не завершён ровно один раз'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 13$' }).Count -eq 0) 'завершён сеанс другой базы'
+            Check ($log -match 'PendingSession 1') 'не дождались выхода нового разрешённого сеанса'
+            Check (-not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'блокировка начала сеансов осталась после прогона'
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($report -match 'В базе только сеансы, разрешённые для автозавершения\.[\s\S]*BotUser[\s\S]*pc1') 'в журнале нет списка исходных сеансов автозавершения'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-autoterm-allowed-wait'
+        Text = 'при автозавершении новый сеанс разрешённого пользователя, показанный при ожидании выхода, отключается один раз'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            $params.Com.terminateDelayReads = 1
+            $path = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $inject = 'if ($Session.SessionID -eq 11) { $left += [pscustomobject]@{ id=2; base="erp_temp_test"; app="COMConnection"; user="BotUser"; host="pc-agent2" } }'
+            $save = '$state | Add-Member -NotePropertyName sessions -NotePropertyValue $left'
+            $code = [IO.File]::ReadAllText($path).Replace($save, ($inject + '; ' + $save))
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check ($r.Questions.Count -eq 0) ("при автозавершении заданы вопросы: {0}" -f ($r.Questions -join '; '))
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 11$' }).Count -eq 1) 'исходный сеанс завершён не один раз'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 2$' }).Count -eq 1) 'поздний разрешённый сеанс не завершён ровно один раз'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 13$' }).Count -eq 0) 'завершён сеанс другой базы'
+            Check (-not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'блокировка начала сеансов осталась после прогона'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-autoterm-console-late'
+        Text = 'при автозавершении новая COMConsole даже от разрешённого пользователя не отключается, гейт ждёт её выхода'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            $params.Com.lateClient = @{ id = 98; base = 'erp_temp_test'; app = 'COMConsole'; user = 'BotUser'; host = 'pc1'; remainingReads = 1 }
+            $path = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $inject = 'if ($Session.SessionID -eq 11) { $left += [pscustomobject]@{ id=99; base="erp_temp_test"; app="COMConsole"; user="BotUser"; host="pc1"; remainingReads=2 } }'
+            $save = '$state | Add-Member -NotePropertyName sessions -NotePropertyValue $left'
+            $code = [IO.File]::ReadAllText($path).Replace($save, ($inject + '; ' + $save))
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 11$' }).Count -eq 1) 'исходный сеанс не завершён один раз'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession (98|99)$' }).Count -eq 0) 'новая COMConsole отключена принудительно'
+            Check (-not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'блокировка начала сеансов осталась после прогона'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-autoterm-foreign-retry'
+        Text = 'при входе постороннего пользователя до блокировки автозавершение отменяется, запрет снимается и выбор возвращается оператору'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            $params.Com.lateClient = @{ id = 22; base = 'erp_temp_test'; app = '1CV8C'; user = 'OtherUser'; host = 'pc-other' }
+            $params.Answers = @(@{ Kind = 'one'; Header = 'В erp_temp_test есть сеансы \(2\)'; Item = '^Продолжить так, без блокировки' })
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check ($r.Unexpected.Count -eq 0 -and -not $r.UnusedAnswers) 'оператору не задан ожидаемый вопрос после отмены автозавершения'
+            $log = $r.ComLog -join ' '
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession ' }).Count -eq 0) 'при входе постороннего пользователя завершили сеанс'
+            Check (@($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_temp_test .*sessionsDenied=1' }).Count -eq 1) 'ожидалась ровно одна постановка блокировки'
+            Check ($log -match 'LateClient 22 .*sessionsDenied=1 .*sessionsDenied=0 .*Designer /LoadCfg') 'нарушен порядок отмены блокировки и продолжения загрузки'
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($report -match 'Состав сеансов изменился' -and $report -match 'OtherUser' -and $report -match 'pc-other') 'в журнале нет пользователя и компьютера нового сеанса'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-autoterm-foreign-wait'
+        Text = 'при появлении постороннего пользователя во время ожидания выхода его не отключают, запрет снимается и выбор возвращается оператору'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            $params.Com.terminateDelayReads = 1
+            $path = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $inject = 'if ($Session.SessionID -eq 11) { $left += [pscustomobject]@{ id=22; base="erp_temp_test"; app="1CV8C"; user="OtherUser"; host="pc-other" } }'
+            $save = '$state | Add-Member -NotePropertyName sessions -NotePropertyValue $left'
+            $code = [IO.File]::ReadAllText($path).Replace($save, ($inject + '; ' + $save))
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $params.Answers = @(@{ Kind = 'one'; Header = 'есть сеансы'; Item = '^Выйти' })
+            $r = Invoke-Script @params
+            Check ($r.ExitCode -ne 0 -and $r.Unexpected.Count -eq 0 -and -not $r.UnusedAnswers) 'оператору не вернули выбор после появления постороннего сеанса'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 11$' }).Count -eq 1) 'исходный сеанс не завершён один раз'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 22$' }).Count -eq 0) 'посторонний сеанс был завершён'
+            Check (-not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'блокировка не снята после появления постороннего сеанса'
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($report -match 'Появился новый сеанс' -and $report -match 'OtherUser' -and $report -match 'pc-other') 'в журнале нет сведений о постороннем сеансе'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-autoterm-foreign-no-ui'
+        Text = 'без интерактивного оператора вход постороннего пользователя при автозавершении останавливает прогон и снимает блокировку'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            $params.Com.lateClient = @{ id = 22; base = 'erp_temp_test'; app = '1CV8C'; user = 'OtherUser'; host = 'pc-other' }
+            $path = Join-Path $params.Sandbox 'run.ps1'
+            $code = [IO.File]::ReadAllText($path).Replace('function Enter-TestWriteWindow {', ('function Test-UiCanAsk { $false }' + [Environment]::NewLine + 'function Enter-TestWriteWindow {'))
+            [IO.File]::WriteAllText($path, $code, $utf8Bom)
+            $r = Invoke-Script @params
+            $log = $r.ComLog -join ' '
+            Check ($r.ExitCode -ne 0 -and $r.Questions.Count -eq 0) 'без оператора прогон не остановился или задал вопрос'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession ' }).Count -eq 0) 'без оператора завершили сеанс при постороннем пользователе'
+            Check ($log -match 'sessionsDenied=1 .*sessionsDenied=0 ' -and $log -notmatch 'Designer /LoadCfg') 'не снята блокировка или началась загрузка'
+            Check (-not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'блокировка осталась включённой'
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($report -match 'Состав сеансов изменился' -and $report -match 'OtherUser' -and $report -match 'pc-other') 'в журнале нет пользователя и компьютера нового сеанса'
         }
     }
 )

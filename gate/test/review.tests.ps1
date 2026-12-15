@@ -75,7 +75,7 @@
     }
     @{
         Name = 'review-temp-newcomer'
-        Text = 'новый сеанс отменяет автозавершение до отключения первого пользователя'
+        Text = 'новый посторонний сеанс отменяет автозавершение до отключения первого пользователя, снимает блокировку и возвращает выбор оператору'
         Run = {
             param($Name)
             $sb = New-Sandbox $Name -Config @{ File=''; Server='fake'; Base='erp_temp_test'; AutoTerminateTempUsers=@('BotUser') }
@@ -90,9 +90,10 @@
             $com = New-ComState -Sessions @(@{id=11; base='erp_temp_test'; app='1CV8C'; user='BotUser'; host='pc1'})
             # Без комплекта прогон не запрашивает исключительный доступ и до автозавершения не доходит.
             $file = Add-InboxFile $sb 'erp_temp_Адаптация_20261210.cfe'
-            $r = Invoke-Script -Sandbox $sb -Com $com -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file)
+            $r = Invoke-Script -Sandbox $sb -Com $com -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Answers @(
+                @{ Kind = 'one'; Header = 'есть сеансы'; Item = '^Выйти' })
             Check (@($r.ComLog | Where-Object { $_ -match 'UpdateInfoBase erp_temp_test .*sessionsDenied=1' }).Count -eq 1) 'не дошли до попытки автозавершения'
-            Check ($r.ExitCode -ne 0 -and ($r.Output -join ' ') -match 'Состав сеансов изменился' -and @($r.ComLog | Where-Object { $_ -match 'TerminateSession' }).Count -eq 0) 'новый пользователь не отменил завершение'
+            Check ($r.ExitCode -ne 0 -and $r.Unexpected.Count -eq 0 -and ($r.Output -join ' ') -match 'Состав сеансов изменился.*NewTester' -and @($r.ComLog | Where-Object { $_ -match 'TerminateSession' }).Count -eq 0) 'новый пользователь не отменил завершение'
             Check (-not $r.ComState.bases.erp_temp_test.sessionsDenied) 'осталась блокировка сеансов'
         }
     }
