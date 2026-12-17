@@ -62,4 +62,65 @@
             Check ($seq.questions.Count -eq 0) 'без вопросов'
         }
     }
+    @{
+        Name = 'nsi-window'
+        Text = 'Очистка перепроверяет закрытие и сеансы без повторного входа консоли в базу.'
+        Run = {
+            param($Name)
+            $lib = Split-Path -Parent $here
+            . (Join-Path $lib 'nsi.ps1')
+            . (Join-Path $lib 'locks.ps1')
+            $script:ProdBase = 'fiction'
+            $script:ProdUser = ''
+            $script:ProdPassword = ''
+            $script:UnlockCode = 'example'
+            $nowFixture = Get-Date
+            $liveFixture = @{SessionsDenied=$true;ScheduledJobsDenied=$true;PermissionCode='example'
+                DeniedFrom=$nowFixture.AddHours(-1);DeniedTo=$nowFixture.AddHours(3);DeniedMessage='ok'}
+            $stateFixture = @{Expected=@($liveFixture.Clone())}
+            $probe = @{connected=$false;busy=$false;deny=$false;short=[guid]::NewGuid();checks=0}
+            function Get-DeployWindowEnd {return $null}
+            function Test-DeployHourDenied {return $probe.deny}
+            function Read-CloseRecord {return @{status='closed';which='Prod';base='fiction';target='cluster'}}
+            function Get-CloseLockState {return $stateFixture}
+            function Connect-ClusterAgent {return @{}}
+            function Get-BaseInfo {
+                $probe.connected = $true
+                return @{Identity='cluster';InfoBase=$liveFixture;ShortBase=$probe.short}
+            }
+            function Close-DeployWorkerConnection { $probe.connected = $false }
+            function Get-BaseSessions {
+                param($Link,$BaseName,$Target)
+                if ($null -eq $Target -or $Target.ShortBase -ne $probe.short -or $probe.connected) { throw 'повторный вход COMConsole' }
+                $probe.checks++
+                if ($probe.busy) { return 'занято' }
+            }
+            function Wait-DeploySessions {
+                param($Link,$BaseName,$Target,$TimeoutSec)
+                if (@(Get-BaseSessions $Link $BaseName -Target $Target).Count) { throw 'сеанс' }
+            }
+            function Expect-NsiWindowRefusal {
+                param($Pin='cluster')
+                try { $null = Assert-NsiWindow $Pin } catch { return }
+                throw 'недопустимое окно'
+            }
+            Check ((Assert-NsiWindow) -eq 'cluster' -and $probe.checks -eq 1) 'проверка без нового входа'
+            Expect-NsiWindowRefusal 'other'
+            $probe.busy = $true
+            Expect-NsiWindowRefusal
+            $probe.busy = $false
+            $probe.deny = $true
+            Expect-NsiWindowRefusal
+            $probe.deny = $false
+            $liveFixture.ScheduledJobsDenied = $false
+            Expect-NsiWindowRefusal
+            $liveFixture.ScheduledJobsDenied = $true
+            $liveFixture.SessionsDenied = $false
+            Expect-NsiWindowRefusal
+            $liveFixture.SessionsDenied = $true
+            $liveFixture.DeniedTo = $nowFixture.AddMinutes(40)
+            $stateFixture.Expected[0].DeniedTo = $liveFixture.DeniedTo
+            Expect-NsiWindowRefusal
+        }
+    }
 )

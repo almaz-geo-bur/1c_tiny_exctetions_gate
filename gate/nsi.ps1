@@ -88,7 +88,8 @@ function Assert-NsiWindow {
             throw 'Нужны действующее закрытие гейта с запасом не менее двух часов и запрет регламентных заданий.'
         }
     } finally { Close-DeployWorkerConnection $link $base }
-    if (@(Get-BaseSessions $link $base).Count -ne 0) { throw 'Есть сеансы или не получен их список. Запись запрещена.' }
+    # Используем короткую регистрацию агента. Повторный поиск цели сам открыл бы сеанс COMConsole.
+    Wait-DeploySessions -Link $link -BaseName $base -Target $target -TimeoutSec 15
     return [string]$target.Identity
 }
 
