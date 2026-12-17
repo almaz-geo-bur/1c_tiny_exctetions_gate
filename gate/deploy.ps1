@@ -102,6 +102,7 @@ param(
     [switch]$CompareProcessings,
     # Проверка рабочей перед обновлением («Выполнить после обновления», режим precheck). Рабочую только читает.
     [switch]$ProdPreCheck,
+    [switch]$NsiCleanup,
     # Диагностика внешнего соединения (COM) с temp: каким способом читаются расширения. Только чтение, только temp.
     [switch]$ComCheck,
     # Снимок temp для прогона гейта (run.ps1 в конце проверок): хеш-суммы расширений и внешних обработок - в файл
@@ -1177,6 +1178,14 @@ function Write-DeployCancellation {
 }
 # ** Хлебников С.Ю. 20261124 конец
 
+# ** Хлебников С.Ю. 20261217 Только прямой вызов из меню без совместных режимов и внешнего контекста.
+if ($NsiCleanup) {
+    $incompatible = @($PSBoundParameters.Keys | Where-Object { $_ -notin @('UiChannel','NsiCleanup') })
+    if ($incompatible.Count -or $MyInvocation.ScriptName -ne (Join-Path $Root 'run.ps1')) {
+        throw 'Очистка НСИ запускается только отдельным пунктом главного меню.'
+    }
+}
+# ** Хлебников С.Ю. 20261217 конец
 if ($PSBoundParameters.ContainsKey('GitImportMenuTarget')) {
     $fromMenu = $MyInvocation.ScriptName -eq (Join-Path $Root 'run.ps1')
     # После открытия журнала операций deploy.ps1 повторно вызывает себя с теми же параметрами.
@@ -1196,7 +1205,7 @@ Assert-GateControlHost $cfg $Root -Deploy
 . (Join-Path $Root 'operations.ps1')
 $script:GateOperation = $OperationContext
 if ($script:GateOperation) { $childConfig['ParentOperationId'] = [IO.Path]::GetFileName($script:GateOperation.Dir) }
-if (-not $OperationContext) {
+if (-not $OperationContext -and -not $NsiCleanup) {
     $kind = 'Deploy'
     foreach ($flag in 'Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','ErpUpdateTemp','ErpUpdateProd','SnapshotTemp') {
         if ($PSBoundParameters[$flag]) { $kind = $flag; break }
@@ -1244,7 +1253,7 @@ Test-UiStop
 Write-OperationEvent $script:GateOperation 'step' @{stage='prepare';title='Подготовка операции'}
 
 # Выбираем тот же вход, что разбор ключей ниже. Снимок состава для run.ps1 — внутренний шаг его прогона.
-if (-not $SnapshotTemp) {
+if (-not $SnapshotTemp -and -not $NsiCleanup) {
     $reportModes = [ordered]@{
         'base-state' = $BaseState; 'manual-locks' = $ManualLocks; 'close-base' = $CloseBase; 'open-base' = $OpenBase
         'com-check' = $ComCheck; 'prod-precheck' = $ProdPreCheck
@@ -1300,6 +1309,7 @@ if ([string]::IsNullOrWhiteSpace($script:UnlockCode)) { $script:UnlockCode = '0'
 if ($script:UnlockCode.Length -ge 6) { $script:MaskValues = @($script:MaskValues) + @($script:UnlockCode) }
 if (-not [string]::IsNullOrEmpty([string](Get-Setting $cfg 'File' ''))) { throw 'Скрипт обновления работает только с базами кластера: в config.psd1 заполнено File.' }
 if (-not $script:Server -or -not $script:TempBase) { throw 'В config.psd1 не заполнены Server и Base.' }
+if ($NsiCleanup -and -not $script:ProdBase) { throw 'Для очистки нужен настроенный адрес рабочей базы.' }
 if (-not $script:ProdBase) {
     # Рабочая база не задана: спросить один раз и записать в config.psd1 (и в ForbiddenBases, если её там нет).
     $forbiddenList = @(Get-Setting $cfg 'ForbiddenBases' @() | Where-Object { $_ })
@@ -1482,7 +1492,7 @@ $deployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
 $mirrorRoot = Join-Path $deployRoot 'mirror'
 $epfCacheDir = Join-Path $deployRoot 'epf-cache'
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
-$viewOnly = ($BaseState -or $ManualLocks -or $CloseBase -or $OpenBase -or $CompareExtensions -or $CompareProcessings -or $ProdPreCheck -or $ComCheck -or $GitExport -or $GitImport -or $GitProd -or $GitTypical -or $Delivery -or $ErpUpdateTemp -or $ErpUpdateProd)
+$viewOnly = ($NsiCleanup -or $BaseState -or $ManualLocks -or $CloseBase -or $OpenBase -or $CompareExtensions -or $CompareProcessings -or $ProdPreCheck -or $ComCheck -or $GitExport -or $GitImport -or $GitProd -or $GitTypical -or $Delivery -or $ErpUpdateTemp -or $ErpUpdateProd)
 if ($viewOnly) {
     # Показать состояние или сравнить - не запуск обновления: своей папки запуска нет (в истории обновлений его не видно),
     # журнал - в deploy\state\run.log, каждый раз заново.
@@ -1491,6 +1501,7 @@ if ($viewOnly) {
     # ** Хлебников С.Ю. 20261120 Закрыть и открыть базу: журнал - deploy\close\run.log, там же файл закрытия и history.log.
     if ($CloseBase -or $OpenBase) { $viewName = 'close' }
     if ($CompareExtensions) { $viewName = 'compare-ext' } elseif ($CompareProcessings) { $viewName = 'compare-epf' } elseif ($ProdPreCheck) { $viewName = 'precheck' } elseif ($ComCheck) { $viewName = 'comcheck' } elseif ($GitExport -or $GitImport -or $GitProd -or $GitTypical) { $viewName = 'git' } elseif ($Delivery) { $viewName = 'delivery' } elseif ($ErpUpdateTemp -or $ErpUpdateProd) { $viewName = Join-Path 'erp-update' ('run-' + $runId + '-' + $PID) }
+    if ($NsiCleanup) { $viewName = Join-Path 'nsi' ($runId + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)) }
     $script:RunDir = Join-Path $deployRoot $viewName
     New-Item -ItemType Directory -Path $script:RunDir -Force | Out-Null
     $script:RunLogPath = Join-Path $script:RunDir 'run.log'
@@ -4685,6 +4696,16 @@ if ($ComCheck) {
     exit 1
 }
 
+# ** Хлебников С.Ю. 20261217 Не запускает обновление, общие действия и отправку протокола.
+if ($NsiCleanup) {
+    . (Join-Path $Root 'nsi.ps1')
+    Write-Line ("Локальный протокол очистки НСИ в {0}" -f $script:RunDir) 'Cyan'
+    $nsiOutcome = Invoke-NsiMaintenance
+    Write-RunLog ("Итог операции НСИ {0}" -f $nsiOutcome)
+    if ($nsiOutcome -eq 'warning') { exit 1 }
+    exit 0
+}
+# ** Хлебников С.Ю. 20261217 конец
 if ($ProdPreCheck) {
     # Проверка рабочей перед обновлением: клиент рабочей базы с обработкой самопроверки в режиме precheck. Обработка
     # выполняет два шага - «Окружение» и «ПередОбновлением» (их пишет пакет сценариев базы) - и только читает.
