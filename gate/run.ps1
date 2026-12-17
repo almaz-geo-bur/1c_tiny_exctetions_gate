@@ -5687,7 +5687,7 @@ if ($showMainMenu) {
         @('kit', 'Тестовая база', '1'), @('asis', 'Тестовая база', '2'), @('resume', 'Тестовая база', '3'),
         @('gitimport', 'Тестовая база', '4'), @('gitexport', 'Тестовая база', '5'), @('delivery', 'Тестовая база', 's'), @('accept', 'Тестовая база', '6'),
         @('runs', 'Тестовая база', '7'), @('tests', 'Тестовая база', '8'), @('templocks', 'Тестовая база', 'q'), @('erpupdatetemp', 'Тестовая база', 'x'),
-        @('precheck', 'Рабочая база', '9'), @('applyprep', 'Рабочая база', 'a'), @('prepare', 'Рабочая база', 'b'),
+        @('precheck', 'Рабочая база', '9'), @('nsi', 'Рабочая база', 'z'), @('applyprep', 'Рабочая база', 'a'), @('prepare', 'Рабочая база', 'b'),
         @('cancelprep', 'Рабочая база', 'c'), @('deploy', 'Рабочая база', 'd'), @('resumedeploy', 'Рабочая база', 'v'), @('rollback', 'Рабочая база', 'e'),
         @('basestate', 'Рабочая база', 'f'), @('prodclose', 'Рабочая база', 't'), @('prodopen', 'Рабочая база', 'u'), @('prodlocks', 'Рабочая база', 'r'), @('erpupdateprod', 'Рабочая база', 'y'),
         @('cmpext', 'Сравнить и забрать', 'g'), @('cmpepf', 'Сравнить и забрать', 'h'), @('pullext', 'Сравнить и забрать', 'i'),
@@ -5808,6 +5808,11 @@ if ($showMainMenu) {
             $menu.Add((New-MenuItem 'comcheck' 'Проверка внешнего соединения (COM)' ('с {0}: как читаются расширения, только читает' -f $script:Base)))
             $menu.Add((New-MenuItem 'cmpext' 'Сравнить расширения' 'рабочая и temp'))
             $menu.Add((New-MenuItem 'cmpepf' 'Сравнить внешние обработки' 'рабочая и temp'))
+            # ** Хлебников С.Ю. 20261217 Отдельная команда из комплекта площадки, никогда не часть обновления.
+            if ($cfg['NsiCleanup'] -and (Test-Path -LiteralPath (Join-Path $Root 'nsi\GateNsi.xml') -PathType Leaf)) {
+                $menu.Add((New-MenuItem 'nsi' 'Очистка НСИ' 'сначала анализ, удаление только с подтверждением состава и документов'))
+            }
+            # ** Хлебников С.Ю. 20261217 конец
             $menu.Add((New-MenuItem 'precheck' 'Проверка рабочей перед обновлением' 'что изменит загрузка, каких настроек нет; только читает'))
             $menu.Add((New-MenuItem 'rollback' 'Откатить изменения выпуска' 'выбрать выпуск и посмотреть, какие расширения и обработки вернутся'))
             $menu.Add((New-MenuItem 'pullext' 'Подтянуть расширения из рабочей' 'в inbox'))
@@ -5909,6 +5914,14 @@ if ($showMainMenu) {
             if ($UiChannel) { $compareArgs['UiChannel'] = $UiChannel }
             try { & (Join-Path $Root 'deploy.ps1') @compareArgs }
             catch { Write-Host ("Не получилось: {0}" -f $_.Exception.Message) -ForegroundColor Red }
+            Wait-UiAcknowledge
+            continue
+        }
+        if ($choice -eq 'nsi') {
+            try {
+                & (Join-Path $Root 'deploy.ps1') -NsiCleanup -UiChannel $UiChannel
+            }
+            catch { Write-Host ("Очистка НСИ. {0}" -f $_.Exception.Message) -ForegroundColor Red }
             Wait-UiAcknowledge
             continue
         }

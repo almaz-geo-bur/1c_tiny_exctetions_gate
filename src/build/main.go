@@ -706,7 +706,7 @@ func buildGate() []entry {
 		"test/deploy-compare-processings-match.tests.ps1",
 		"test/telemetry-entry.tests.ps1", "test/telemetry-legacy.tests.ps1", "test/telemetry-other.tests.ps1",
 		"test/telemetry-sender.tests.ps1", "test/telemetry-ui.tests.ps1",
-		"test/allowed-test-bases.tests.ps1", "test/action-no-transaction.tests.ps1", "test/extension-dump-clean.tests.ps1",
+		"nsi.ps1", "test/nsi.tests.ps1", "test/allowed-test-bases.tests.ps1", "test/action-no-transaction.tests.ps1", "test/extension-dump-clean.tests.ps1",
 		"test/install-migration-cleanup.tests.ps1", "test/temp-sessions.tests.ps1",
 		"erp-update.ps1", "test/erp-update.tests.ps1", "test/review.tests.ps1", "test/action-carryover.tests.ps1")
 	stamped := map[string]bool{"run.ps1": true, "deploy.ps1": true, "nightly.ps1": true, "report.ps1": true, "settings.ps1": true, "stats.ps1": true, "unittests-cli.ps1": true, "update.ps1": true, "publish.ps1": true, "operation-report.ps1": true, "github.ps1": true, "timeline.ps1": true, "selfcheck-compare.ps1": true, "test/tests.ps1": true, "test/fakecom.ps1": true}
@@ -748,6 +748,15 @@ func buildGate() []entry {
 	if private != "" {
 		p, _ := filepath.Abs(private)
 		configDir := filepath.Join(p, "config")
+		// В необязательной поставке очистки нет готовых двоичных файлов и журналов.
+		if _, err := os.Stat(filepath.Join(p, "nsi")); err == nil {
+			for _, name := range []string{"GateNsi.xml", "GateNsi/Ext/ObjectModule.bsl", "GateNsi/Forms/Форма.xml",
+				"GateNsi/Forms/Форма/Ext/Form.xml", "GateNsi/Forms/Форма/Ext/Form/Module.bsl"} {
+				files = append(files, entry{"ci/nsi/" + name, windowsBytes(readText(filepath.Join(p, "nsi", filepath.FromSlash(name))), true)})
+			}
+		} else if !os.IsNotExist(err) {
+			fail("nsi: %v", err)
+		}
 		// Дополнительные игры площадки поставляются отдельно. В гейт входит только их каталог.
 		catalog, err := os.ReadFile(filepath.Join(configDir, "arcade.json"))
 		if err == nil {
