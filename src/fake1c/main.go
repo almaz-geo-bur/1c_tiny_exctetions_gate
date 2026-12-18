@@ -101,6 +101,9 @@ type processing struct {
 	OldVersion      string   `json:"oldversion"`
 	IsNew           string   `json:"isnew"`
 	Ref             string   `json:"ref"`
+	ReplacedRef     string   `json:"replacedref"`
+	ReplacedKind    string   `json:"replacedkind"`
+	ReplacedUse     string   `json:"replaceduse"`
 	Check           string   `json:"check"`
 	CheckError      string   `json:"checkerror"`
 	FormErrors      []string `json:"formerror"`
@@ -1214,6 +1217,15 @@ func processingRun(mode string, r processing, dir string, p map[string]string) {
 		}
 		if r.ElapsedMs != "" {
 			lines = append(lines, "elapsedms="+r.ElapsedMs)
+		}
+		if r.ReplacedRef != "" {
+			lines = append(lines, "replacedref="+r.ReplacedRef)
+		}
+		if r.ReplacedKind != "" {
+			lines = append(lines, "replacedkind="+r.ReplacedKind)
+		}
+		if r.ReplacedUse != "" {
+			lines = append(lines, "replaceduse="+r.ReplacedUse)
 		}
 	}
 	writeUTF8(dir+"result.txt", strings.Join(lines, "\n"))

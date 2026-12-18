@@ -2112,5 +2112,101 @@ function New-ActionsKit {
             }
             finally { Remove-Module $mod -Force -ErrorAction SilentlyContinue }
         }
+    },
+    @{
+        Name = 'gate-processing-kind-change'
+        Text = 'смена вида внешней обработки: run.ps1 и deploy.ps1 фиксируют replacedref, передают newmeta= и откатывают через unregepf с restore=<oldRef>|use'
+        Run = {
+            param($Name)
+            $oldRef = '11111111-1111-1111-1111-111111111111'
+            $newRef = '22222222-2222-2222-2222-222222222222'
+
+            # 0. Форма обработки разбирает restore= и выводит replacedref=.
+            $frmPath = Join-Path (Split-Path -Parent (Split-Path -Parent $here)) 'epf\ВыполнитьПослеОбновления\Forms\Форма\Ext\Form\Module.bsl'
+            $frmMod = [IO.File]::ReadAllText($frmPath, $utf8)
+            Check ($frmMod.Contains('СтрНачинаетсяС(ЧастьНРег, "restore=")') -and $frmMod.Contains('replacedref=')) 'форма не поддерживает restore= или replacedref='
+
+            # 1. run.ps1: смена вида при обновлении по sidecar targetRef, затем откат на RED.
+            $sbRun = New-Sandbox ($Name + '-run')
+            $fRun = Add-InboxFile $sbRun 'ОтчетСмена.erf' 'erf-kind-v2'
+            $sidecar = @{ ref = $oldRef; folder = 'ОтчетСмена'; sha256 = '' }
+            [IO.File]::WriteAllText(($fRun + '.gate.json'), ($sidecar | ConvertTo-Json -Compress), $utf8)
+            $rRun = Invoke-Script -Sandbox $sbRun -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f (Split-Path -Parent $fRun)) -Fake @{
+                regepf = @(@{
+                    status = 'done'; isnew = '1'; ref = $newRef; old = 'erf-kind-v1'
+                    objversion = '2.0'; oldversion = '1.0'
+                    replacedref = $oldRef; replacedkind = 'Дополнительный отчет'; replaceduse = 'Используется'
+                })
+                unregepf = @(@{ status = 'done' })
+            }
+            Check-Common $rRun
+            Check-Verdict $rRun 'GREEN' 0
+            $stepRun = Get-Step $rRun 'Записать в справочник ОтчетСмена'
+            Check ($null -ne $stepRun -and $stepRun.status -eq 'OK' -and $stepRun.detail -match 'замена вида') ("шаг run.ps1 должен отражать замену вида: {0}" -f $(if ($stepRun) { $stepRun.detail } else { 'нет' }))
+            $resumeRun = [IO.File]::ReadAllText((Join-Path $rRun.RunDir 'resume.json'), $utf8) | ConvertFrom-Json
+            Check ($resumeRun.kit.processings[0].replacedRef -eq $oldRef -and $resumeRun.kit.processings[0].replacedUse -eq 'Используется') 'resume.json не сохранил replacedRef/replacedUse'
+
+            # 1б. run.ps1: при RED (ошибка подключения check=error) откат вызывает unregepf с restore=<oldRef>|use.
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sbRun
+            $fRunFail = Add-InboxFile $sbRun 'ОтчетСмена.erf' 'erf-kind-v2'
+            [IO.File]::WriteAllText(($fRunFail + '.gate.json'), ($sidecar | ConvertTo-Json -Compress), $utf8)
+            $rRunRb = Invoke-Script -Sandbox $sbRun -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f (Split-Path -Parent $fRunFail)) -Fake @{
+                regepf = @(@{
+                    status = 'done'; isnew = '1'; ref = $newRef; old = 'erf-kind-v1'
+                    objversion = '2.0'; oldversion = '1.0'; check = 'error'; checkerror = 'тестовый сбой'
+                    replacedref = $oldRef; replacedkind = 'Дополнительный отчет'; replaceduse = 'Используется'
+                })
+                unregepf = @(@{ status = 'done' })
+            }
+            Check-Verdict $rRunRb 'RED' 1
+            $unregRunCalls = Get-Calls $rRunRb @('unregepf;', ("ref={0}" -f $newRef), ("restore={0}|use" -f $oldRef))
+            Check ($unregRunCalls.Count -eq 1) ("run.ps1 при откате должен вызвать unregepf с restore={0}|use, было: {1}" -f $oldRef, $unregRunCalls.Count)
+
+            # 2. deploy.ps1: смена вида -> newmeta= передаётся, deploy.json хранит replacedRef, исторический -Rollback вызывает unregepf с restore=<oldRef>|use.
+            $sbDep = New-Sandbox ($Name + '-deploy') -Config $deployConfig
+            $dirDep = Join-Path $sbDep 'runs\20261218-010000'
+            New-Item -ItemType Directory -Path $dirDep -Force | Out-Null
+            $verdictDep = @{
+                baseKey = 'erp_temp_test'; verdict = 'GREEN'; kit = ''; steps = @(); kitDecision = ''; gateVersion = 'test'
+                checkedState = @{ base = 'erp_temp_test'; extensions = @(@{ name = 'Адаптация'; hash = 'h2' }) }
+            }
+            [IO.File]::WriteAllText((Join-Path $dirDep 'verdict.json'), ($verdictDep | ConvertTo-Json -Depth 6), $utf8)
+            $tProc = New-PrintProcessing '2.0' $printNew
+            $tProc.ref = $newRef; $tProc.kind = 'Отчет'
+            $pProc = New-PrintProcessing '1.0' $printOld
+            $pProc.ref = $oldRef; $pProc.kind = 'Дополнительный отчет'
+            $comDep = New-ComState -ProdHash 'h2' -TempProcessings @($tProc) -ProdProcessings @($pProc)
+            $rDep = Invoke-Script -Sandbox $sbDep -Script 'deploy.ps1' -Com $comDep -Fake @{
+                regepf = @(@{
+                    status = 'done'; isnew = '1'; ref = $newRef; old = $printOld
+                    objversion = '2.0'; oldversion = '1.0'
+                    replacedref = $oldRef; replacedkind = 'Дополнительный отчет'; replaceduse = 'Используется'
+                })
+            } -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить все расширения' },
+                @{ Kind = 'many'; Header = 'Какие внешние обработки'; Indexes = @(0) },
+                $deployNameAnswer
+            )
+            Check ($rDep.ExitCode -eq 0 -and $rDep.Unexpected.Count -eq 0) ("deploy kind-change: $($rDep.Unexpected -join ', ')")
+            $metaDepCalls = Get-Calls $rDep @('regepf;', 'newmeta=')
+            Check ($metaDepCalls.Count -eq 1) ("deploy.ps1 при смене вида должен передать newmeta=, было: {0}" -f $metaDepCalls.Count)
+            $recDep = Get-DeployRecord $sbDep
+            Check ($null -ne $recDep -and $recDep.processings.Count -eq 1 -and $recDep.processings[0].replacedRef -eq $oldRef -and $recDep.processings[0].replacedKind -eq 'Дополнительный отчет') 'deploy.json не сохранил replacedRef/replacedKind'
+
+            Start-Sleep -Seconds 2
+            Reset-FakeState $sbDep
+            $rDepRb = Invoke-Script -Sandbox $sbDep -Script 'deploy.ps1' -Arguments '-Rollback' -Com $comDep -Fake @{
+                unregepf = @(@{ status = 'done' })
+            } -Answers @(
+                @{ Kind = 'one'; Header = 'Откат erp_base'; Index = 0 },
+                @{ Kind = 'confirm'; Header = 'Точно откатить'; Yes = $true },
+                $deployNameAnswer,
+                @{ Kind = 'confirm'; Header = 'подтянуть изменения в темп'; Yes = $false }
+            )
+            Check ($rDepRb.ExitCode -eq 0) ("deploy -Rollback код {0}" -f $rDepRb.ExitCode)
+            $unregDepCalls = Get-Calls $rDepRb @('unregepf;', ("ref={0}" -f $newRef), ("restore={0}|use" -f $oldRef))
+            Check ($unregDepCalls.Count -eq 1) ("deploy -Rollback должен вызвать unregepf с restore={0}|use, было: {1}" -f $oldRef, $unregDepCalls.Count)
+        }
     }
 )

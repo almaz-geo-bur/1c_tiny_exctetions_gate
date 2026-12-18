@@ -96,6 +96,18 @@
                     throw ("кейс 6б: совпадение Ref с другим именем объекта должно попадать в пропущенные (res={0}, skip={1})" -f $res6b.Count, $skipped6b.Count)
                 }
 
+                # 6в. Смена вида (Дополнительный отчет -> Отчет): KindChanged=$true и явное предупреждение в Text.
+                $t6v = [pscustomobject]@{ ObjName='СменаВида'; Ref=$refA; FileUpdatedAt=''; CardUpdatedAt=''; Version='2.0'; Title='Отчет'; File='СменаВида.erf'; Hash='AA-80'; Use='Используется'; Deleted=$false; Kind='Отчет' }
+                $p6v = [pscustomobject]@{ ObjName='СменаВида'; Ref=$refB; FileUpdatedAt=''; CardUpdatedAt=''; Version='1.0'; Title='Отчет'; File='СменаВида.erf'; Hash='BB-80'; Use='Используется'; Deleted=$false; Kind='Дополнительный отчет' }
+                $skipped6v = New-Object System.Collections.Generic.List[string]
+                $res6v = Compare-Processings @{ Items = @($t6v) } @{ Items = @($p6v) } -Skipped $skipped6v
+                if ($res6v.Count -ne 1 -or -not [bool]$res6v[0].KindChanged -or $res6v[0].ProdKind -ne 'Дополнительный отчет' -or $res6v[0].TempKind -ne 'Отчет') {
+                    throw ("кейс 6в: не распознана смена вида (count={0}, kindChanged={1})" -f $res6v.Count, $(if ($res6v.Count -gt 0) { $res6v[0].KindChanged } else { 'none' }))
+                }
+                if ($res6v[0].Text -notmatch 'вид Дополнительный отчет → Отчет' -or $res6v[0].Text -notmatch 'создастся новая карточка') {
+                    throw ("кейс 6в: в описании нет предупреждения о смене вида: '{0}'" -f $res6v[0].Text)
+                }
+
                 # 8а. Resolve-ActionProcessingCard при tempRef ($refA) в prod (1 активная $refB + 1 архивная Отключена) выбирает активную $refB.
                 $script:TempBase = 'erp_temp_test'
                 $script:ProdBase = 'erp_base'
