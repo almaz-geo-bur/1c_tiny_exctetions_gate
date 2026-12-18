@@ -27,7 +27,7 @@
 
 ## Установка
 
-1. Скачай `ci-gate_<версия>.zip` из [Releases](https://github.com/hleserg/1c_tiny_exctetions_gate/releases) (или собери сам, см. ниже) и распакуй.
+1. Скачай `ci-gate_<версия>.zip` из [Releases](https://github.com/almaz-geo-bur/1c_tiny_exctetions_gate/releases) (или собери сам, см. ниже) и распакуй.
 2. Запусти `install.cmd` и ответь на вопросы:
    - папка установки (по умолчанию `C:\ci`);
    - платформа 1С;
