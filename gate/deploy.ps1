@@ -2878,7 +2878,7 @@ function Invoke-ProdProcessing {
     # именем объекта обновляется, иначе добавляется новый); прежняя версия до записи ложится в old.b64 папки
     # OutDir, без неё обработка не заменяется. File - сам .epf/.erf, TextFile - уже base64 (откат из old.b64).
     # unregepf: снять обработку - по имени объекта и ссылке элемента вместе.
-    param([string]$Mode, [string]$OutDir, [string]$File = '', [string]$TextFile = '', [string]$Name, [string]$Ref = '', [string]$Title, [string]$GuardVersion = '', [string]$ExpectedHash = '', [string]$ExpectedTargetHash = '', $NewMeta = $null)
+    param([string]$Mode, [string]$OutDir, [string]$File = '', [string]$TextFile = '', [string]$Name, [string]$Ref = '', [string]$Title, [string]$GuardVersion = '', [string]$ExpectedHash = '', [string]$ExpectedTargetHash = '', $NewMeta = $null, [string]$RestoreRef = '', [string]$RestoreUse = '')
     $null = Get-BaseInfo $deployLink $script:ProdBase $script:ProdUser $script:ProdPassword
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $parts = New-Object System.Collections.Generic.List[string]
@@ -2895,6 +2895,14 @@ function Invoke-ProdProcessing {
         if ($inp.MetaFile) { $parts.Add(("newmeta={0}" -f $inp.MetaFile)) }
     }
     if ($Ref) { $parts.Add(("ref={0}" -f $Ref)) }
+    if ($Mode -eq 'unregepf' -and $RestoreRef) {
+        $useToken = switch ($RestoreUse.Trim().ToLowerInvariant()) {
+            { $_ -in @('debug', 'режимотладки', 'режим отладки') } { 'debug' }
+            { $_ -in @('off', 'отключена') } { 'off' }
+            default { 'use' }
+        }
+        $parts.Add(("restore={0}|{1}" -f $RestoreRef, $useToken))
+    }
     $resultFile = Join-Path $OutDir 'result.txt'
     $client = Invoke-ProdClient -Epf $selfCheckEpf -Parameter ($parts.ToArray() -join ';') -DoneFile $resultFile -TimeoutSec $processingTimeoutSec -Title $Title
     $res = Read-ProdProcessingSessionResult -OutDir $OutDir -Seconds $client.Seconds
@@ -3088,12 +3096,16 @@ function Compare-Processings {
             continue
         }
         # ** Хлебников С.Ю. 20261124 конец
+        $tempKind = [string](Get-JsonValue $item 'Kind' '')
+        $prodKind = if ($null -ne $prodItem) { [string](Get-JsonValue $prodItem 'Kind' '') } else { '' }
+        $kindChanged = [bool]($tempKind -and $prodKind -and $tempKind -ne $prodKind)
         $targetRef = if ($null -ne $prodItem) { $prodItem.Ref } else { $item.Ref }
         $entry = [pscustomobject]@{
             RefAtComparison = $targetRef; TempRef = $item.Ref; RefMatchedByName = [bool]$matchedByName
             ExpectedTargetHash = 'absent'; Preselect = ($null -eq $prodItem)
             ObjName = $item.ObjName; Title = $item.Title; FileName = (Split-Path -Leaf $item.File); TempFile = $item.File
             TempHash = $item.Hash; TempVersion = $item.Version; ProdVersion = ''; ProdFile = ''; Status = 'new'; Text = 'новая'
+            TempKind = $tempKind; ProdKind = $prodKind; KindChanged = $kindChanged
             Schedules = @((Get-JsonValue $item 'Schedules' @()))
         }
         if ($null -ne $prodItem) {
@@ -3115,6 +3127,7 @@ function Compare-Processings {
             $entry.Preselect = [bool]($item.FileUpdatedAt -and $prodUpperBound -and $item.FileUpdatedAt -gt $prodUpperBound)
             $entry.Text = Format-ProcessingCompareText -ProdItem $prodItem -TempItem $item
             if ($matchedByName) { $entry.Text += ', разные ссылки (temp → рабочая)' }
+            if ($kindChanged) { $entry.Text += (", вид {0} → {1} (создастся новая карточка, прежняя отключится)" -f $prodKind, $tempKind) }
         }
         $list.Add($entry)
     }
@@ -9835,6 +9848,7 @@ function Save-DeployJournal {
                 [ordered]@{ name = $journalProc.ObjName; fileName = [string](Get-JsonValue $journalProc 'FileName' ''); action = [string](Get-JsonValue $journalProc 'Action' '')
                     cardRef = [string](Get-JsonValue $journalProc 'RefAtComparison' ''); oldHash = [string](Get-JsonValue $journalProc 'ExpectedTargetHash' ''); newHash = [string](Get-JsonValue $journalProc 'TempHash' '')
                     ref = [string](Get-JsonValue $journalProc 'Ref' ''); isNew = [string](Get-JsonValue $journalProc 'IsNew' ''); backup = $journalProcBackup; file = $journalProcFile
+                    replacedRef = [string](Get-JsonValue $journalProc 'ReplacedRef' ''); replacedKind = [string](Get-JsonValue $journalProc 'ReplacedKind' ''); replacedUse = [string](Get-JsonValue $journalProc 'ReplacedUse' '')
                     oldVersion = [string](Get-JsonValue $journalProc 'ProdVersion' ''); newVersion = [string](Get-JsonValue $journalProc 'TempVersion' ''); stage = [string](Get-JsonValue $journalProc 'Stage' 'pending') }
             })
         light = @(); article = ''
@@ -10049,10 +10063,12 @@ if ($Rollback) {
         $fileName = [string](Get-JsonValue $item 'fileName' '')
         $backup = [string](Get-JsonValue $item 'backup' '')
         $ref = [string](Get-JsonValue $item 'ref' '')
+        $replacedRef = [string](Get-JsonValue $item 'replacedRef' '')
+        $replacedUse = [string](Get-JsonValue $item 'replacedUse' '')
         $action = [string](Get-JsonValue $item 'action' 'register')
         $entry = [pscustomobject]@{ ObjName = $objName; Title = [string](Get-JsonValue $item 'title' ''); FileName = $fileName; TempFile = ''
             TempVersion = [string](Get-JsonValue $item 'oldVersion' ''); ProdVersion = [string](Get-JsonValue $item 'newVersion' ''); ProdFile = ''
-            Status = 'changed'; Text = 'откат'; Action = 'register'; Source = ''; SourceB64 = ''; Ref = ''; RollbackCardRef = $ref }
+            Status = 'changed'; Text = 'откат'; Action = 'register'; Source = ''; SourceB64 = ''; Ref = ''; RollbackCardRef = $ref; RestoreRef = ''; RestoreUse = '' }
         if ($action -eq 'unregister') {
             # Тот запуск снял обработку: откат записывает её снова из файла, который тогда сняли.
             $file = [string](Get-JsonValue $item 'file' '')
@@ -10060,7 +10076,17 @@ if ($Rollback) {
             else { $skippedProcessings += $objName }
             continue
         }
-        if ($backup) {
+        if ($replacedRef -and $ref) {
+            $entry.Action = 'unregister'
+            $entry.Ref = $ref
+            $entry.RestoreRef = $replacedRef
+            $entry.RestoreUse = $replacedUse
+            $entry.Status = 'changed'
+            $file = [string](Get-JsonValue $item 'file' '')
+            if ($file) { $entry.TempFile = Join-Path $target.Dir $file }
+            $selectedProcessings += $entry
+        }
+        elseif ($backup) {
             $backupPath = Join-Path $target.Dir $backup
             if (-not (Test-Path -LiteralPath $backupPath)) { throw ("нет резервной копии {0}: откат {1} невозможен" -f $backupPath, $target.runId) }
             $entry.SourceB64 = $backupPath
@@ -11967,6 +11993,9 @@ function Initialize-DeployProcessingEntry {
     $Proc | Add-Member -NotePropertyName OldVersion -NotePropertyValue $Proc.ProdVersion -Force
     $Proc | Add-Member -NotePropertyName NewVersion -NotePropertyValue $Proc.TempVersion -Force
     $Proc | Add-Member -NotePropertyName Problems -NotePropertyValue @() -Force
+    $Proc | Add-Member -NotePropertyName ReplacedRef -NotePropertyValue '' -Force
+    $Proc | Add-Member -NotePropertyName ReplacedKind -NotePropertyValue '' -Force
+    $Proc | Add-Member -NotePropertyName ReplacedUse -NotePropertyValue '' -Force
 }
 
 function New-DeployProcessingRegSpec {
@@ -11986,7 +12015,7 @@ function New-DeployProcessingRegSpec {
         $targetRef = $Proc.RefAtComparison
     }
     $newMeta = $null
-    if ($mode -ne 'rollback' -and $targetHash -eq 'absent') {
+    if ($mode -ne 'rollback' -and ($targetHash -eq 'absent' -or [bool](Get-JsonValue $Proc 'KindChanged' $false))) {
         $newMeta = [ordered]@{
             schedules = @((Get-JsonValue $Proc 'Schedules' @()))
             notifyEmail = $newProcessingNotifyEmail
@@ -12006,6 +12035,9 @@ function Complete-DeployProcessingRegResult {
     param($Proc, $Session, [string]$Title, [string]$ObjectStep, [Nullable[double]]$ElapsedSeconds = $null)
     $values = $Session.Values
     $Proc.Ref = [string](Get-Setting $values 'ref' '')
+    $Proc.ReplacedRef = [string](Get-Setting $values 'replacedref' '')
+    $Proc.ReplacedKind = [string](Get-Setting $values 'replacedkind' '')
+    $Proc.ReplacedUse = [string](Get-Setting $values 'replaceduse' '')
     if ([string](Get-Setting $values 'objversion' '')) { $Proc.NewVersion = [string](Get-Setting $values 'objversion' '') }
     if ([string](Get-Setting $values 'oldversion' '')) { $Proc.OldVersion = [string](Get-Setting $values 'oldversion' '') }
     $isNewText = [string](Get-Setting $values 'isnew' '')
@@ -12041,13 +12073,20 @@ function Complete-DeployProcessingRegResult {
     $oldVerText = if ($Proc.OldVersion) { $Proc.OldVersion } else { '-' }
     $newVerText = if ($Proc.NewVersion) { $Proc.NewVersion } else { '-' }
     $formsCount = Get-Setting $values 'forms' '?'
-    $detail = "{0}, версия {1} -> {2}, форм {3}" -f $what, $oldVerText, $newVerText, $formsCount
+    $kindNow = [string](Get-Setting $values 'kind' '')
+    $kindSuffix = ''
+    if ($Proc.ReplacedRef) {
+        $kindFrom = if ($Proc.ReplacedKind) { $Proc.ReplacedKind } else { '?' }
+        $kindTo = if ($kindNow) { $kindNow } else { '?' }
+        $kindSuffix = ", вид {0} → {1} (замена карточки)" -f $kindFrom, $kindTo
+    }
+    $detail = "{0}, версия {1} -> {2}, форм {3}{4}" -f $what, $oldVerText, $newVerText, $formsCount, $kindSuffix
     if ($values.ContainsKey('formprobes')) { $detail += (", выполнено проб форм {0}" -f $values['formprobes']) }
     if ($problems.Count -gt 0) { Write-Line ("[WARN] {0}: {1}. {2}" -f $Title, $detail, ($problems -join ' | ')) 'Yellow' }
     else {
         Write-RunLog ("[OK  ] {0}: {1}; объект подключён, проверка завершена" -f $Title, $detail)
         $shortVer = if ($oldVerText -ne '-' -or $newVerText -ne '-') { " {0} → {1}" -f $oldVerText, $newVerText } else { '' }
-        $shortLine = "[OK  ] {0} · {1}{2} (форм: {3})" -f $Title, $what, $shortVer, $formsCount
+        $shortLine = "[OK  ] {0} · {1}{2} (форм: {3}){4}" -f $Title, $what, $shortVer, $formsCount, $kindSuffix
         Write-UiStyled -Text $shortLine -Color 'Green'
         if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $shortLine }
     }
@@ -12088,14 +12127,17 @@ if (-not $failed -and $selectedProcessings.Count -gt 0) {
                 Copy-Item -LiteralPath $proc.TempFile -Destination $proc.RemovedFile -Force
             }
             if (-not (Set-DeployStage $proc 'writing')) { Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break }
-            $session = Invoke-ProdProcessing -Mode 'unregepf' -OutDir $procDir -Name $proc.ObjName -Ref $proc.Ref -Title $title
+            $restoreRef = [string](Get-JsonValue $proc 'RestoreRef' '')
+            $restoreUse = [string](Get-JsonValue $proc 'RestoreUse' '')
+            $session = Invoke-ProdProcessing -Mode 'unregepf' -OutDir $procDir -Name $proc.ObjName -Ref $proc.Ref -RestoreRef $restoreRef -RestoreUse $restoreUse -Title $title
             if (-not $session.Done -or $session.Status -ne 'done') {
                 Write-Line ("[FAIL] {0}: {1}" -f $title, $session.Message) 'Red'
                 Complete-DeployPipelineStep -Id $objectStep -Status failed; $failed = $true; break
             }
             $touchedProcessings.Add($proc)
             $null = Set-DeployStage $proc 'written'
-            Write-Line ("[OK]   {0}: публикация «Отключена», пометка удаления" -f $title) 'Green'
+            $okMsg = if ($restoreRef) { 'новая карточка снята, прежняя восстановлена' } else { 'публикация «Отключена», пометка удаления' }
+            Write-Line ("[OK]   {0}: {1}" -f $title, $okMsg) 'Green'
             Complete-DeployPipelineStep -Id $objectStep
             $procIndex++
             continue
@@ -12175,6 +12217,9 @@ function Invoke-ProdRollback {
             if ($proc.RemovedFile) {
                 $session = Invoke-ProdProcessing -Mode 'regepf' -OutDir $procDir -File $proc.RemovedFile -Name $proc.FileName -Title ("Откат: записать снова {0}" -f $proc.ObjName)
             }
+        }
+        elseif ([string](Get-JsonValue $proc 'ReplacedRef' '') -and $proc.Ref) {
+            $session = Invoke-ProdProcessing -Mode 'unregepf' -OutDir $procDir -Name $proc.ObjName -Ref $proc.Ref -RestoreRef ([string]$proc.ReplacedRef) -RestoreUse ([string](Get-JsonValue $proc 'ReplacedUse' '')) -Title ("Откат: снять новую и вернуть прежнюю {0}" -f $proc.ObjName)
         }
         elseif ($proc.Backup) {
             $session = Invoke-ProdProcessing -Mode 'regepf' -OutDir $procDir -TextFile $proc.Backup -Name $proc.FileName -Title ("Откат: вернуть прежнюю {0}" -f $proc.ObjName)
@@ -13213,6 +13258,7 @@ $recordProcessings = @(foreach ($proc in $touchedProcessings) {
         $procStatus = 'OK'
         if (@($proc.Problems).Count -gt 0) { $procStatus = 'WARN' }
         [ordered]@{ name = $proc.ObjName; title = $proc.Title; fileName = $proc.FileName; action = $proc.Action; isNew = $proc.IsNew; ref = $proc.Ref
+            replacedRef = [string](Get-JsonValue $proc 'ReplacedRef' ''); replacedKind = [string](Get-JsonValue $proc 'ReplacedKind' ''); replacedUse = [string](Get-JsonValue $proc 'ReplacedUse' '')
             cardRef = [string](Get-JsonValue $proc 'RefAtComparison' ''); newHash = [string](Get-JsonValue $proc 'TempHash' '')
             oldVersion = $proc.OldVersion; newVersion = $proc.NewVersion; backup = $backupRelative; file = $fileRelative; status = $procStatus; problems = @($proc.Problems)
             needsSetup = [bool](Get-JsonValue $proc 'NeedsSetup' $false); setupReason = [string](Get-JsonValue $proc 'SetupReason' '')

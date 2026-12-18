@@ -4176,6 +4176,9 @@ function Set-ResumeKitFields {
             $proc.OldVersion = [string](Get-UiField $old 'oldVersion' '')
             $proc.IsNew = [string](Get-UiField $old 'isNew' 'unknown')
             $proc.Ref = [string](Get-UiField $old 'ref' '')
+            $proc.ReplacedRef = [string](Get-UiField $old 'replacedRef' '')
+            $proc.ReplacedKind = [string](Get-UiField $old 'replacedKind' '')
+            $proc.ReplacedUse = [string](Get-UiField $old 'replacedUse' '')
             $proc.ObjectName = [string](Get-UiField $old 'objectName' '')
             $proc.TargetFolder = [string](Get-UiField $old 'folder' $proc.TargetFolder)
             $proc.AppliedSha256 = [string](Get-UiField $old 'appliedSha256' '')
@@ -4205,6 +4208,7 @@ function Save-RunState {
             [ordered]@{
                 name = $_.Name; kind = $_.Kind; path = $_.Path; hash = [string]$_.Hash; inboxItem = [string]$_.InboxItem; file = [string]$_.File
                 fileName = [string]$_.FileName; objectName = [string]$_.ObjectName; ref = [string]$_.Ref; isNew = [string]$_.IsNew
+                replacedRef = [string]$_.ReplacedRef; replacedKind = [string]$_.ReplacedKind; replacedUse = [string]$_.ReplacedUse
                 targetRef = [string]$_.TargetRef; folder = [string]$_.TargetFolder; expectedTargetHash = [string]$_.ExpectedTargetHash; expectSha256 = [string]$_.ExpectSha256; appliedSha256 = [string]$_.AppliedSha256; registeredCard = [string]$_.RegisteredCard; loadedSha256 = [string]$_.LoadedSha256
                 oldVersion = [string]$_.OldVersion; newVersion = [string]$_.NewVersion; oldB64 = [string]$_.OldB64; oldFile = [string]$_.OldFile
                 tried = [bool]$_.Tried; touched = [bool]$_.Touched; loaded = [bool]$_.Loaded
@@ -8722,8 +8726,8 @@ function Invoke-KitRollback {
                 $session = Invoke-ProcessingSession -Mode 'regepf' -OutDir $rollbackDir -TextFile $entry.Backup -Name $proc.FileName -Ref $proc.TargetRef -ExpectedTargetHash $guard -Title ("Вернуть в справочник прежнюю {0}" -f $proc.Name)
             }
             else {
-                $done = 'снята из справочника: публикация «Отключена», помечена на удаление'
-                $session = Invoke-ProcessingSession -Mode 'unregepf' -OutDir $rollbackDir -Name $proc.ObjectName -Ref $proc.Ref -ExpectedTargetHash $guard -Title ("Снять из справочника {0}" -f $proc.Name)
+                $done = if ($proc.ReplacedRef) { 'новая карточка снята, прежняя восстановлена' } else { 'снята из справочника: публикация «Отключена», помечена на удаление' }
+                $session = Invoke-ProcessingSession -Mode 'unregepf' -OutDir $rollbackDir -Name $proc.ObjectName -Ref $proc.Ref -RestoreRef $proc.ReplacedRef -RestoreUse $proc.ReplacedUse -ExpectedTargetHash $guard -Title ("Снять из справочника {0}" -f $proc.Name)
             }
             if ($session.State -eq 'result' -and $session.Status -eq 'done') {
                 $line = "[OK  ] {0}: {1}" -f $entry.Name, $done
@@ -9803,7 +9807,7 @@ function Invoke-ProcessingSession {
     # unregepf - снять обработку, которую добавил гейт: по имени объекта и ссылке элемента вместе.
     # State: result - итог записан; exited - клиент закрылся без итога; nostart - обработка не открылась;
     # timeout - итога нет дольше ProcessingTimeoutSec.
-    param([string]$Mode, [string]$OutDir, [string]$File = '', [string]$TextFile = '', [string]$Name, [string]$Ref = '', [string]$Title, [string]$ExpectedTargetHash = '', [string]$ExpectedSha256 = '')
+    param([string]$Mode, [string]$OutDir, [string]$File = '', [string]$TextFile = '', [string]$Name, [string]$Ref = '', [string]$Title, [string]$ExpectedTargetHash = '', [string]$ExpectedSha256 = '', [string]$RestoreRef = '', [string]$RestoreUse = '')
 
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $launch = New-Object System.Collections.Generic.List[string]
@@ -9829,6 +9833,14 @@ function Invoke-ProcessingSession {
     }
     if ($Mode -eq 'unregepf' -and $ExpectedTargetHash) { $launch.Add(("casref={0}|{1}" -f $ExpectedTargetHash, $Ref)) }
     elseif ($Ref) { $launch.Add(("ref={0}" -f $Ref)) }
+    if ($Mode -eq 'unregepf' -and $RestoreRef) {
+        $useToken = switch ($RestoreUse.Trim().ToLowerInvariant()) {
+            { $_ -in @('debug', 'режимотладки', 'режим отладки') } { 'debug' }
+            { $_ -in @('off', 'отключена') } { 'off' }
+            default { 'use' }
+        }
+        $launch.Add(("restore={0}|{1}" -f $RestoreRef, $useToken))
+    }
 
     $argList = @('ENTERPRISE') + @(Get-ConnectionArgs -User $adminUser -Password $adminPassword) + @(
         '/DisableStartupDialogs',
@@ -10169,6 +10181,7 @@ function New-KitProcessing {
     return [pscustomobject]@{
         Name = $name; Kind = [string]$Entry.Kind; Path = $path; Xml = $xml; FileName = $fileName; File = $source
         IsReport = $isReport; What = $what; Tried = $false; Touched = $false; Loaded = $false; IsNew = 'unknown'; Ref = ''; ObjectName = ''
+        ReplacedRef = ''; ReplacedKind = ''; ReplacedUse = ''
         OldVersion = ''; NewVersion = ''; OldB64 = ''; OldFile = ''; InboxItem = (Get-EntryInboxItem $Entry)
         TargetRef = $targetRef; TargetFolder = $targetFolder; ExpectSha256 = $expectSha; ExpectedTargetHash = $expectedTargetHash; AppliedSha256 = ''; LoadedSha256 = ''; RegisteredCard = ''; Registration = ''
     }
@@ -11092,6 +11105,14 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
     # Продолжение цепочки, где прежний прогон эту обработку уже записал: прежней остаётся версия до цепочки (её вернёт
     # откат), а не та, что записал прежний прогон.
     $keepRoot = ($null -ne $proc.PSObject.Properties['KeepRoot'])
+    $replacedRefVal = [string](Get-Setting $values 'replacedref' '')
+    $replacedKindVal = [string](Get-Setting $values 'replacedkind' '')
+    $replacedUseVal = [string](Get-Setting $values 'replaceduse' '')
+    if (-not $keepRoot -or ($replacedRefVal -and -not $proc.ReplacedRef)) {
+        $proc.ReplacedRef = $replacedRefVal
+        $proc.ReplacedKind = $replacedKindVal
+        $proc.ReplacedUse = $replacedUseVal
+    }
     if (-not $keepRoot) { $proc.OldVersion = [string](Get-Setting $values 'oldversion' '') }
     if ($session.OldB64 -and -not $keepRoot) {
         $proc.OldB64 = $session.OldB64
@@ -11123,14 +11144,14 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
         continue
     }
     $proc.Touched = $true
-    if ($targetRef -and $proc.Ref -and $proc.Ref -ne $targetRef) {
+    if ($targetRef -and $proc.Ref -and $proc.Ref -ne $targetRef -and $proc.ReplacedRef -ne $targetRef) {
         $refMismatchDiag = New-StepTelemetryDiagnostic -Kind 'processing' -Code 'ref_mismatch'
         Add-StepResult -Name $registerName -Status 'FAIL' -Detail ("записалась не в тот элемент справочника: {0}, ждали {1}" -f $proc.Ref, $targetRef) -Log $session.ResultFile -Seconds $session.Seconds -Diagnostic $refMismatchDiag
         $proceed = $false
         continue
     }
     # ** Хлебников С.Ю. 20261124 Подтверждённый хеш нужен для повтора и отката под той же блокировкой.
-    if ($session.Status -eq 'done' -and $proc.ExpectedTargetHash -and $proc.Ref -eq $targetRef) { $proc.AppliedSha256 = $proc.ExpectSha256 }
+    if ($session.Status -eq 'done' -and $proc.ExpectedTargetHash -and ($proc.Ref -eq $targetRef -or $proc.ReplacedRef -eq $targetRef)) { $proc.AppliedSha256 = $proc.ExpectSha256 }
     # Что поменяла запись в карточке (команды, назначение, публикация) - отдельно, для отчёта приёмки (раздел 5.26).
     $registration = @()
     foreach ($pair in @(@('commandsold', 'команды были'), @('commandsnew', 'команды стали'), @('targetsold', 'назначение было'), @('targetsnew', 'назначение стало'), @('publication', 'публикация'), @('targetskept', 'назначение сохранено'))) {
@@ -11143,7 +11164,11 @@ for ($procIndex = 0; $procIndex -lt $kitProcessings.Count; $procIndex++) {
     if ($proc.IsNew -eq 'yes') { $what = 'добавлена новым элементом' }
     $detail = "{0} {1} {2}" -f $proc.What, $proc.ObjectName, $what
     if ($proc.OldVersion -or $proc.NewVersion) { $detail += (", версия {0} -> {1}" -f $(if ($proc.OldVersion) { $proc.OldVersion } else { '-' }), $(if ($proc.NewVersion) { $proc.NewVersion } else { '-' })) }
-    $detail += (", вид {0}, команд {1}, форм {2}" -f (Get-Setting $values 'kind' '?'), (Get-Setting $values 'commands' '?'), (Get-Setting $values 'forms' '?'))
+    $kindNow = [string](Get-Setting $values 'kind' '?')
+    if ($replacedRefVal) {
+        $detail += (", замена вида {0} -> {1} (прежняя карточка отключена и помечена на удаление)" -f $(if ($replacedKindVal) { $replacedKindVal } else { '?' }), $kindNow)
+    }
+    $detail += (", вид {0}, команд {1}, форм {2}" -f $kindNow, (Get-Setting $values 'commands' '?'), (Get-Setting $values 'forms' '?'))
     if ($values.ContainsKey('formprobes')) { $detail += (", выполнено проб форм {0}" -f $values['formprobes']) }
     $problems = New-Object System.Collections.Generic.List[string]
     if ($session.Status -ne 'done') { $problems.Add($session.Message) }
@@ -11919,6 +11944,10 @@ elseif ($anyTouched -gt 0) {
         if (-not $proc.Touched) {
             $plan.Add([pscustomobject]@{ Name = $proc.Name; Action = 'skip'; Backup = ''; Processing = $proc
                     Text = ("{0}: в справочник не записана, откатывать нечего" -f $proc.Name) })
+        }
+        elseif ($proc.ReplacedRef -and $proc.Ref) {
+            $plan.Add([pscustomobject]@{ Name = $proc.Name; Action = 'epfremove'; Backup = ''; Processing = $proc
+                    Text = ("{0}: снять новую карточку и восстановить прежнюю (вид {1}, отмена смены вида)" -f $proc.Name, $(if ($proc.ReplacedKind) { $proc.ReplacedKind } else { '?' })) })
         }
         elseif ($proc.OldB64) {
             $plan.Add([pscustomobject]@{ Name = $proc.Name; Action = 'epfrestore'; Backup = $proc.OldB64; Processing = $proc
