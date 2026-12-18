@@ -576,3 +576,28 @@ func TestArcadeVisualPreviewSnapshot(t *testing.T) {
 	m.arcade.spawnWave(3)
 	t.Logf("BOSS WAVE 3:\n%s", ansi.Strip(m.View()))
 }
+
+func TestArcadePendingEnterDoesNotAnswerGate(t *testing.T) {
+	m := arcadeTestModel(t, 100, 32)
+	m.eng = &engine{channel: t.TempDir()}
+	held := true
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyF9})
+	m.arcade.keyDown = func(vk int) bool { return vk == 0x0d && held }
+	enter := tea.KeyMsg{Type: tea.KeyEnter}
+	m, cmd := sendKey(m, enter)
+	if cmd == nil || !m.arcade.needsTick() {
+		t.Fatal("игра не началась")
+	}
+	next, _ := m.Update(eventMsg{uiEvent{Kind: "confirm", ID: 77, Header: "Продолжать?", DefaultNo: true}})
+	m = next.(model)
+	m, _ = sendKey(m, enter)
+	if m.dialog == nil {
+		t.Fatal("автоповтор Enter ответил на новый вопрос гейта")
+	}
+	held = false
+	m.arcade.releaseKeys()
+	m, _ = sendKey(m, enter)
+	if m.dialog != nil {
+		t.Fatal("новое нажатие после отпускания не приняло штатный ответ")
+	}
+}

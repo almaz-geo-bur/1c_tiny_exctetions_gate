@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,12 +56,9 @@ func TestVersionEntryOnOperatorScreens(t *testing.T) {
 }
 
 // Проверяем стык настоящего ввода, каталога площадки и очереди вопросов движка.
-func TestVersionOpensSiteCatalogAndYieldsToGate(t *testing.T) {
+func TestVersionIgnoresLegacyCatalogAndYieldsToGate(t *testing.T) {
 	dir := t.TempDir()
-	data, err := json.Marshal(sampleArcadePin("content"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	data := []byte(`{"games":[{"name":"Маяк"}]}`)
 	if err := os.WriteFile(filepath.Join(dir, "arcade.json"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -73,8 +69,8 @@ func TestVersionOpensSiteCatalogAndYieldsToGate(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		m = mouse(m, x+7, y, tea.MouseButtonLeft)
 	}
-	if m.siteArcade == nil || !m.siteArcade.open || m.arcade.open || !strings.Contains(m.View(), "Маяк") {
-		t.Fatal("не открылся каталог площадки")
+	if !m.arcade.open || !strings.Contains(m.View(), "Поддонный мир") || strings.Contains(m.View(), "Маяк") {
+		t.Fatal("старый каталог помешал открыть встроенные игры")
 	}
 	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
 	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyEsc})
@@ -84,7 +80,7 @@ func TestVersionOpensSiteCatalogAndYieldsToGate(t *testing.T) {
 	m = ask(m, uiEvent{Kind: "cancel", ID: 1})
 	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyF9})
 	m = ask(m, uiEvent{Kind: "confirm", Header: "Остановить?", ID: 2})
-	if m.siteArcade.open || !strings.Contains(m.View(), "Остановить?") {
+	if m.arcade.open || !strings.Contains(m.View(), "Остановить?") {
 		t.Fatal("каталог закрыл вопрос гейта")
 	}
 }

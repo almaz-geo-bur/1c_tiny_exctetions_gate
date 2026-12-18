@@ -486,7 +486,8 @@ $copied = 0
 foreach ($item in @(Get-ChildItem -LiteralPath $source -Recurse -File)) {
     $relative = $item.FullName.Substring($source.Length + 1)
     $top = $relative.Split('\')[0]
-    if ($keep -contains $top) { continue }
+    # При распаковке поверх старого комплекта рядом может остаться каталог внешних игр.
+    if ($keep -contains $top -or $relative -eq 'arcade.json') { continue }
     $destination = Join-Path $Target $relative
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Copy-Item -LiteralPath $item.FullName -Destination $destination -Force
