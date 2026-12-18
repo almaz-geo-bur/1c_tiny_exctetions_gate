@@ -1615,7 +1615,10 @@ function Invoke-ErpUpdateProd {
         'missing' {
             Write-Line ("  [WARN] Резервная копия не найдена: {0}" -f $bakStatus.Error) 'Yellow'
         }
-        'invalid' { Write-Line '  Пустой файл или неверная дата резервной копии. Проверьте результат резервирования.' 'Red' }
+        'invalid' {
+            Write-Line '  Пустой файл или неверная дата резервной копии. Проверьте результат резервирования.' 'Red'
+            Write-OperationEvent $script:GateOperation 'fail' @{ status = 'FAIL'; title = 'Резервная копия БД'; stage = 'backup'; diagnostic = @{ kind = 'generic'; code = 'failed' } }
+        }
         'inaccessible' {
             Write-Line ("  [WARN] Каталог резервных копий недоступен: {0}" -f $bakStatus.Error) 'Yellow'
         }
@@ -1802,6 +1805,7 @@ function Invoke-ErpUpdateProd {
 
     if ($null -eq $plainLogin -or $plainLogin.Status -ne 'OK') {
         Write-Line ("ИТОГ: база {0} обновлена до {1}, но вход без кода разрешения не подтверждён!" -f $script:ProdBase, $kit.TargetVersion) 'Red'
+        Write-OperationEvent $script:GateOperation 'fail' @{ status = 'FAIL'; title = 'Вход без кода разрешения'; stage = 'plain-login'; diagnostic = @{ kind = 'generic'; code = 'failed' } }
         return 1
     }
     Write-Line ("ИТОГ: рабочая база {0} обновлена до версии {1}." -f $script:ProdBase, $kit.TargetVersion) 'Green'

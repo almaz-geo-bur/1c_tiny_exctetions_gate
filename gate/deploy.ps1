@@ -266,14 +266,20 @@ function Set-DeployReportResult {
 
 function Write-Line {
     # Строка в консоль (в ci.exe с сохранением цвета) и в run.log.
-    param([string]$Text, [string]$Color = 'Gray')
+    param([string]$Text, [string]$Color = 'Gray', [switch]$NoAlert)
     $Text = Get-MaskedLine $Text
     Write-UiStyled -Text $Text -Color $Color
     Write-RunLog $Text
-    # ** Хлебников С.Ю. 20261124 Итог операции, в том числе подготовки, без сырых команд и их аргументов.
-    if ($script:GateOperation -and $Text -match '^\s*\[(WARN|FAIL)\]') {
+    if (-not $NoAlert -and $script:GateOperation -and $Text -match '^\s*\[(WARN|FAIL)\s*\]\s*([^:\r\n]+)') {
+        $level = $Matches[1].Trim().ToLowerInvariant()
+        $status = $Matches[1].Trim().ToUpperInvariant()
+        $rawTitle = $Matches[2].Trim()
+        $safeTitle = if (Get-Command -Name 'Get-UiTelemetryTitle' -CommandType Function -ErrorAction SilentlyContinue) { Get-UiTelemetryTitle $rawTitle } else { 'Операция гейта' }
+        Write-OperationEvent $script:GateOperation $level @{ status = $status; title = $safeTitle; stage = 'deploy-step' }
+    }
+    elseif (-not $NoAlert -and $script:GateOperation -and $Text -match '^\s*\[(WARN|FAIL)\]') {
         $level = $Matches[1].ToLowerInvariant()
-        Write-OperationEvent $script:GateOperation $level @{level=$level}
+        Write-OperationEvent $script:GateOperation $level @{ level = $level }
     }
     if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $Text }
 }
@@ -946,6 +952,7 @@ function Clear-ProdLocks {
             if ($state.JobsUncertain) {
                 $script:DeployJobsReport = 'снятие не подтверждено, требуется проверка'
                 Write-Line 'Снятие запрета регламентных заданий не подтверждено. Запись оставлена в locks.json.' 'Red'
+                Write-OperationEvent $script:GateOperation 'fail' @{ status = 'FAIL'; title = 'Снятие блокировок'; stage = 'locks'; diagnostic = @{ kind = 'generic'; code = 'failed' } }
             }
             Save-ProdLockFile
             Complete-DeployPipelineStep -Id unlock -Status $(if ($state.Expected.Count -or $state.JobsSet -or $state.JobsUncertain -or $lockWarnings.Count) { 'failed' } else { 'done' })
@@ -954,6 +961,7 @@ function Clear-ProdLocks {
         catch {
             if ($try -lt 2 -and ($state.Expected.Count -or $state.JobsSet)) { Start-Sleep -Seconds 5; continue }
             Write-Line ("НЕ СНЯЛ или не подтвердил снятие блокировок {0}: {1}. Проверь свойства базы в консоли кластера." -f $script:ProdBase, $_.Exception.Message) 'Red'
+            Write-OperationEvent $script:GateOperation 'fail' @{ status = 'FAIL'; title = 'Снятие блокировок'; stage = 'locks'; diagnostic = @{ kind = 'generic'; code = 'failed' } }
         }
         break
     }
@@ -1104,6 +1112,7 @@ function Resolve-InterruptedLocks {
             continue
         }
         Show-UiTitle -Text ("Прерванное обновление {0} оставило на {1} блокировки" -f $dir.Name, $script:ProdBase) -Kind 'bad' -More (@($own.ToArray()) + @($foreign.ToArray()))
+        Write-OperationEvent $script:GateOperation 'fail' @{ status = 'FAIL'; title = 'Снятие блокировок'; stage = 'locks'; diagnostic = @{ kind = 'generic'; code = 'failed' } }
         $found++
         if ($ReadOnly) { Write-Line '  только просмотр: не снимаю. Снять - обычным запуском обновления рабочей.' 'Yellow'; continue }
         if (-not (Test-UiCanAsk)) { Write-Line '  не снимаю: спросить некого. Снять - консоль кластера или deploy в меню гейта.' 'Yellow'; continue }
@@ -10258,7 +10267,7 @@ else {
         foreach ($step in $badSteps) {
             $stepColor = 'Yellow'
             if ($step.status -eq 'FAIL') { $stepColor = 'Red' }
-            Write-Line ("  [{0}] {1}" -f $step.status, $step.name) $stepColor
+            Write-Line ("  [{0}] {1}" -f $step.status, $step.name) $stepColor -NoAlert
             $ciLines.Add(("[{0}] {1}" -f $step.status, $step.name))
         }
 
@@ -10377,9 +10386,15 @@ else {
     }
     $prefetchedActionDone = $prodProcExport.ActionDone
     $prefetchedActionDoneOk = [bool]$prodProcExport.ActionDoneOk
-    if (-not $tempStates.Ok) { Write-Line ("  {0}: не прочитал - {1}" -f $script:TempBase, $tempStates.Error) 'Yellow' }
+    if (-not $tempStates.Ok) {
+        Write-Line ("  {0}: не прочитал - {1}" -f $script:TempBase, $tempStates.Error) 'Yellow'
+        Write-OperationEvent $script:GateOperation 'warn' @{ status = 'WARN'; title = 'Чтение расширений базы'; stage = 'compare'; diagnostic = @{ kind = 'generic'; code = 'warning' } }
+    }
     Assert-ProdOpen $prodStates
-    if (-not $prodStates.Ok) { Write-Line ("  {0}: не прочитал - {1}" -f $script:ProdBase, $prodStates.Error) 'Yellow' }
+    if (-not $prodStates.Ok) {
+        Write-Line ("  {0}: не прочитал - {1}" -f $script:ProdBase, $prodStates.Error) 'Yellow'
+        Write-OperationEvent $script:GateOperation 'warn' @{ status = 'WARN'; title = 'Чтение расширений базы'; stage = 'compare'; diagnostic = @{ kind = 'generic'; code = 'warning' } }
+    }
 
     $deployHistory = @(Get-DeployHistory)
     $extensions = New-Object System.Collections.Generic.List[object]
@@ -10496,8 +10511,14 @@ else {
     Start-DeployPipelineStep -Id export-processings-prod
     Complete-DeployPipelineStep -Id export-processings-prod -Status $(if ($prodProcExport.Ok) { 'done' } else { 'failed' })
     if ($tempProcExport.Ok -and $prodProcExport.Ok) { Start-DeployPipelineStep -Id compare-processings }
-    if (-not $tempProcExport.Ok) { Write-Line ("  {0}: не выгрузил - {1}" -f $script:TempBase, $tempProcExport.Error) 'Yellow' }
-    if (-not $prodProcExport.Ok) { Write-Line ("  {0}: не выгрузил - {1}" -f $script:ProdBase, $prodProcExport.Error) 'Yellow' }
+    if (-not $tempProcExport.Ok) {
+        Write-Line ("  {0}: не выгрузил - {1}" -f $script:TempBase, $tempProcExport.Error) 'Yellow'
+        Write-OperationEvent $script:GateOperation 'warn' @{ status = 'WARN'; title = 'Выгрузка обработок'; stage = 'compare'; diagnostic = @{ kind = 'generic'; code = 'warning' } }
+    }
+    if (-not $prodProcExport.Ok) {
+        Write-Line ("  {0}: не выгрузил - {1}" -f $script:ProdBase, $prodProcExport.Error) 'Yellow'
+        Write-OperationEvent $script:GateOperation 'warn' @{ status = 'WARN'; title = 'Выгрузка обработок'; stage = 'compare'; diagnostic = @{ kind = 'generic'; code = 'warning' } }
+    }
     if ($Resume -and -not $resumeBeforeWrite) { Assert-ResumeInstalled $prodStates $prodProcExport }
     if ($tempProcExport.Ok -and $prodProcExport.Ok) {
         # Сравнить не удалось - обработки не предлагаются: вслепую в рабочую их не пишем.
@@ -10542,6 +10563,7 @@ else {
             Write-UiFold -Title ("Ещё обработок к обновлению ({0})" -f $restLines.Count) -Summary 'полный список' -Lines $restLines -Style 'warn'
         }
         if ($skippedProcessings.Count -gt 0) {
+            Write-OperationEvent $script:GateOperation 'warn' @{ status = 'WARN'; title = 'Пропущено карточек до сверки'; stage = 'compare-processings'; diagnostic = @{ kind = 'processing'; code = 'warning'; counts = @{ problems = $skippedProcessings.Count } } }
             if ($null -ne $script:DeployReport) {
                 Add-GateOperationLine -Context $script:DeployReport -Text ("  Пропущено карточек до сверки ({0}) — НЕ войдут в обновление:" -f $skippedProcessings.Count)
                 foreach ($sl in $skippedProcessings) {
@@ -12091,6 +12113,7 @@ function Complete-DeployProcessingRegResult {
         if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text $shortLine }
     }
     if ($Proc.NeedsSetup) {
+        Write-OperationEvent $script:GateOperation 'warn' @{ status = 'WARN'; title = 'Новая обработка требует настройки'; stage = 'processing-setup'; diagnostic = @{ kind = 'processing'; code = 'warning' } }
         $setupBanner = "[!] НУЖНА НАСТРОЙКА: {0} - новая обработка в {1} ({2})" -f $Title, $script:ProdBase, $Proc.SetupReason
         Write-Line $setupBanner 'Yellow'
         if ($Proc.SchedulesApplied) { Write-Line ("    расписание из {0}: {1}" -f $script:TempBase, $Proc.SchedulesApplied) 'Yellow' }
@@ -12234,7 +12257,12 @@ function Invoke-ProdRollback {
             continue
         }
         if ($session.Done -and $session.Status -eq 'done') { Write-Line ("  откат {0}: готово" -f $proc.ObjName) 'Green'; $script:RollbackResults.Add(("обработка {0}: возвращена" -f $proc.ObjName)) }
-        else { Write-Line ("  откат {0} не прошёл: {1}" -f $proc.ObjName, $session.Message) 'Red'; $script:RollbackResults.Add(("обработка {0}: не возвращена - {1}" -f $proc.ObjName, $session.Message)); $ok = $false }
+        else {
+            Write-Line ("  откат {0} не прошёл: {1}" -f $proc.ObjName, $session.Message) 'Red'
+            Write-OperationEvent $script:GateOperation 'fail' @{ status = 'FAIL'; title = 'Откат обновления'; stage = 'rollback'; diagnostic = @{ kind = 'generic'; code = 'failed' } }
+            $script:RollbackResults.Add(("обработка {0}: не возвращена - {1}" -f $proc.ObjName, $session.Message))
+            $ok = $false
+        }
     }
     $list = @($touched.ToArray())
     [array]::Reverse($list)
@@ -12268,7 +12296,12 @@ function Invoke-ProdRollback {
                 -LogName ("rollback_delete_{0}.log" -f $entry.Name) -TimeoutSec $timeoutLoadSec -Title ("Откат: удалить новое {0}" -f $entry.Name)
         }
         if ($result.ExitCode -eq 0) { Write-Line ("  откат {0}: готово" -f $entry.Name) 'Green'; $script:RollbackResults.Add(("{0}: возвращено" -f $entry.Name)) }
-        else { Write-Line ("  откат {0} не прошёл: {1}" -f $entry.Name, $result.Text) 'Red'; $script:RollbackResults.Add(("{0}: не возвращено - {1}" -f $entry.Name, $result.Text)); $ok = $false }
+        else {
+            Write-Line ("  откат {0} не прошёл: {1}" -f $entry.Name, $result.Text) 'Red'
+            Write-OperationEvent $script:GateOperation 'fail' @{ status = 'FAIL'; title = 'Откат обновления'; stage = 'rollback'; diagnostic = @{ kind = 'generic'; code = 'failed' } }
+            $script:RollbackResults.Add(("{0}: не возвращено - {1}" -f $entry.Name, $result.Text))
+            $ok = $false
+        }
     }
     Complete-DeployPipelineStep -Id recovery -Status $(if ($ok) { 'done' } else { 'failed' })
     return $ok
@@ -12657,7 +12690,7 @@ if ($outcome -eq 'updated') {
         foreach ($item in $light) {
             $itemColor = 'Green'
             if ($item.Status -eq 'FAIL') { $itemColor = 'Red' } elseif ($item.Status -eq 'WARN') { $itemColor = 'Yellow' }
-            Write-Line ("  [{0}] {1}: {2}" -f $item.Status, $item.Name, $item.Text) $itemColor
+            Write-Line ("  [{0}] {1}: {2}" -f $item.Status, $item.Name, $item.Text) $itemColor -NoAlert
         }
         Write-Line 'Лёгкий прогон нашёл проблемы.' 'Red'
         $keepUpdate = $null
@@ -13360,6 +13393,7 @@ if ($null -ne $plainLogin -and $plainLogin.Status -eq 'FAIL') {
     Write-Line ("ВХОД В {0} БЕЗ КОДА РАЗРЕШЕНИЯ НЕ ПРОШЁЛ: {1}." -f $script:ProdBase, $plainLogin.Text) 'Red'
 }
 if ($riskAccepted -and $outcome -eq 'updated') {
+    Write-OperationEvent $script:GateOperation 'warn' @{ status = 'WARN'; title = 'Выпуск с красными рисками'; stage = 'risk-accepted'; diagnostic = @{ kind = 'generic'; code = 'warning' } }
     Write-Line ("ПРОВЕРИТЬ РАБОТОСПОСОБНОСТЬ: обновлено, хотя {0}." -f ($gateRisks -join '; ')) 'Red'
     if ($riskReason) { Write-Line ("  причина выпуска: {0}" -f $riskReason) 'Red' }
     if ($null -ne $script:DeployReport) { Add-GateOperationLine -Context $script:DeployReport -Text ($gateRedItems -join "`n") }

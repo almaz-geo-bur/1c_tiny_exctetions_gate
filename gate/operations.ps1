@@ -1093,6 +1093,125 @@ function Test-OperationQueueActive {
     return $running.Count -gt 0
 }
 
+function Send-OperationAlerts {
+    # Немедленная отправка repository_dispatch «gate-alert» в RunReportRepo при появлении новых
+    # замечаний/ошибок шагов или аварийном завершении операции. Включается настройкой PublishAlerts.
+    param([hashtable]$Settings, $Batch, [string]$Token)
+    if (-not $Settings['PublishAlerts']) { return }
+    $reportRepo = [string](Get-PublishSetting $Settings 'RunReportRepo' '')
+    if (-not $reportRepo) { return }
+    if ($null -eq (Get-Command -Name 'Send-RunEvent' -CommandType Function -ErrorAction SilentlyContinue)) { return }
+    if ($null -eq $Batch -or $null -eq $Batch.Checkpoints -or $Batch.Checkpoints.Count -eq 0) { return }
+
+    $allowedOps = @('run','run-resume','nightly','deploy','prepare','applyprepared','cancelprepared','resume','rollback','prodprecheck','erpupdateprod','erpupdatetemp','gitimport')
+    $filesRepo = [string](Get-PublishSetting $Settings 'RunFilesRepo' '')
+    $filesBranch = [string](Get-PublishSetting $Settings 'RunFilesBranch' 'gate-runs')
+    $secrets = @()
+    if ($null -ne (Get-Command -Name 'Get-PublishSecrets' -CommandType Function -ErrorAction SilentlyContinue)) {
+        $secrets = Get-PublishSecrets -Settings $Settings -Token $Token
+    }
+
+    foreach ($directory in @($Batch.Checkpoints.Keys)) {
+        try {
+            $state = ConvertTo-OperationFieldMap $Batch.Checkpoints[$directory]
+            if ($null -eq $state) { continue }
+            $operation = [string]$state['operation']
+            if (-not $operation -or $allowedOps -notcontains $operation.ToLowerInvariant()) { continue }
+            $opId = [string]$state['operationId']
+            if (-not $opId) { $opId = [IO.Path]::GetFileName($directory) }
+            $runId = [string]$state['run']
+            $statusVal = [string]$state['status']
+            $isGitImport = ($operation.ToLowerInvariant() -eq 'gitimport')
+
+            $sentPath = Join-Path $directory 'alerts-sent.json'
+            $sentMap = @{}
+            if ([IO.File]::Exists($sentPath)) {
+                try {
+                    $loaded = (Read-GateReportText $sentPath) | ConvertFrom-Json -ErrorAction Stop
+                    if ($null -ne $loaded) {
+                        foreach ($p in $loaded.PSObject.Properties) { $sentMap[$p.Name] = $true }
+                    }
+                } catch { $sentMap = @{} }
+            }
+
+            $candidates = New-Object 'System.Collections.Generic.List[object]'
+            $issues = @()
+            if ($state.Contains('stepIssues') -and $null -ne $state['stepIssues']) {
+                $issues = @($state['stepIssues'])
+            }
+            if (-not $isGitImport) {
+                foreach ($item in $issues) {
+                    $imap = ConvertTo-OperationFieldMap $item
+                    if ($null -eq $imap) { continue }
+                    $sev = [string]$imap['status']
+                    if ($sev -cnotin @('WARN','FAIL')) { continue }
+                    $title = [string]$imap['title']
+                    if (-not $title) { continue }
+                    $seq = [string]$imap['seq']
+                    $key = 'issue:{0}:{1}:{2}' -f $seq, $sev, $title
+                    if ($sentMap.ContainsKey($key)) { continue }
+                    $cand = [ordered]@{
+                        schemaVersion = 1
+                        alertKey      = $key
+                        operation     = $operation
+                        operationId   = $opId
+                        run           = $runId
+                        severity      = $sev
+                        title         = $title
+                        time          = [string]$imap['time']
+                    }
+                    if ($imap.Contains('step') -and $null -ne $imap['step']) { $cand.step = [long]$imap['step'] }
+                    if ($imap.Contains('diagnostic') -and $null -ne $imap['diagnostic']) { $cand.diagnostic = $imap['diagnostic'] }
+                    if ($imap.Contains('unitTests') -and $null -ne $imap['unitTests']) { $cand.unitTests = $imap['unitTests'] }
+                    $candidates.Add($cand)
+                }
+            }
+
+            if ($statusVal -in @('failed','crashed','interrupted') -and $issues.Count -eq 0 -and (-not $isGitImport -or -not $runId)) {
+                $tKey = 'terminal:' + $statusVal
+                if (-not $sentMap.ContainsKey($tKey)) {
+                    $tSev = if ($statusVal -eq 'crashed') { 'CRASH' } else { 'FAIL' }
+                    $tTime = if ($state['lastEventAt']) { [string]$state['lastEventAt'] } else { [DateTimeOffset]::UtcNow.ToString('o') }
+                    $candidates.Add([ordered]@{
+                        schemaVersion = 1
+                        alertKey      = $tKey
+                        operation     = $operation
+                        operationId   = $opId
+                        run           = $runId
+                        severity      = $tSev
+                        title         = 'Аварийное завершение операции'
+                        time          = $tTime
+                    })
+                }
+            }
+
+            if ($candidates.Count -eq 0) { continue }
+            $statusUrl = if ($filesRepo) { 'https://github.com/{0}/blob/{1}/operations/{2}/status.md' -f $filesRepo, $filesBranch, $opId } else { '' }
+            $liveUrl = if ($filesRepo -and $runId -and $operation.ToLowerInvariant() -in @('run','run-resume')) { 'https://github.com/{0}/blob/{1}/live/{2}.txt' -f $filesRepo, $filesBranch, $runId } else { '' }
+
+            foreach ($cand in $candidates) {
+                $cand.filesRepo = $filesRepo
+                $cand.filesBranch = $filesBranch
+                if ($statusUrl) { $cand.statusUrl = $statusUrl }
+                if ($liveUrl) { $cand.liveUrl = $liveUrl }
+                $envelope = [ordered]@{ event_type = 'gate-alert'; client_payload = $cand }
+                $json = ConvertTo-Json -InputObject $envelope -Depth 8 -Compress
+                $json = Protect-GateReportText $json $secrets -LiteralValues @($Token)
+                try {
+                    Send-RunEvent -Repo $reportRepo -Token $Token -Json $json
+                    $sentMap[$cand.alertKey] = $true
+                    Save-GateReportJson $sentPath $sentMap
+                } catch {
+                    $msg = Protect-GateReportText $_.Exception.Message $secrets -LiteralValues @($Token)
+                    Write-Warning ("Не удалось отправить оповещение gate-alert для {0}: {1}" -f $opId, $msg)
+                }
+            }
+        } catch {
+            Write-Warning ("Ошибка подготовки оповещений для операции {0}." -f [IO.Path]::GetFileName($directory))
+        }
+    }
+}
+
 function Watch-GateOperations {
     param([hashtable]$Settings)
     $repo = [string]$Settings['RunFilesRepo']
@@ -1138,7 +1257,10 @@ function Watch-GateOperations {
                         $gh = $context
                     }
                     $batch = Read-OperationQueue $spoolPath $route $secrets ([bool]$Settings['PublishOperations']) $legacyRoute ([bool]$Settings['RunProgressToGit'])
-                    if ($batch.Changes.Count) { Send-OperationBatch $gh $branch $batch }
+                    if ($batch.Changes.Count) {
+                        Send-OperationBatch $gh $branch $batch
+                        Send-OperationAlerts -Settings $Settings -Batch $batch -Token $gh.Token
+                    }
                     $failures = 0
                     $delay = 2
                     # deploy.json и итог подготовки появляются перед finish, иногда сразу после планового обхода.
