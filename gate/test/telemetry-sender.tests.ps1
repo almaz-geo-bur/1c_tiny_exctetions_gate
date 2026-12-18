@@ -740,3 +740,56 @@
         Check ($allText -notmatch 'СекретноеОписание|ФИО') 'в телеметрию утекло описание из самопроверки'
     }
 }
+
+@{
+    Name = 'telemetry-alerts-realtime'
+    Text = 'PublishAlerts шлёт gate-alert в RunReportRepo для новых WARN/FAIL без дублей и без утечки секретов; по умолчанию выключено'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{ RunProgressToGit = $true; RunFilesRepo = 'owner/ext'; RunReportRepo = 'owner/reports'; PublishAlerts = $true }
+        $testProfile = Join-Path $sb 'config.psd1'
+        $settings = Import-PowerShellDataFile $testProfile
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $op = Start-GateOperation $settings $testProfile 'run' -LocalOnly
+        $runId = '20261218-052154'
+        Write-OperationEvent $op 'step' @{ run = $runId; title = 'Время ключевых операций'; status = 'WARN'; step = 5; total = 10; diagnostic = @{ kind = 'metrics'; code = 'slow_operations'; counts = @{ slow = 1 } } }
+        Write-OperationEvent $op 'warn' @{ stage = 'DeployEstimateOverrun'; level = 'WARN' }
+        Write-OperationEvent $op 'fail' @{ title = 'Проверка конфигурации'; status = 'FAIL'; diagnostic = @{ kind = 'config_check'; code = 'new_errors' } }
+        Write-OperationEvent $op 'finish' @{ status = 'failed'; exitCode = 1 }
+        $oldHttp = $env:CI_FAKE_HTTP
+        $oldGit = $env:CI_FAKE_GITHUB
+        try {
+            $env:CI_FAKE_HTTP = (New-Item -ItemType Directory -Path (Join-Path $sb 'http-alerts') -Force).FullName
+            $env:CI_FAKE_GITHUB = Join-Path $sb 'fake-github'
+            Watch-GateOperations $settings
+            $firstFiles = @(Get-ChildItem -LiteralPath $env:CI_FAKE_HTTP -Filter 'dispatch-*.json' | Sort-Object Name)
+            Check ($firstFiles.Count -eq 2) ("ожидалось 2 gate-alert (без DeployEstimateOverrun), получено " + $firstFiles.Count)
+            $payloads = @($firstFiles | ForEach-Object { [IO.File]::ReadAllText($_.FullName, $utf8) | ConvertFrom-Json })
+            Check (@($payloads | Where-Object { $_.event_type -eq 'gate-alert' }).Count -eq 2) 'неверный event_type у оповещений'
+            $titles = @($payloads | ForEach-Object { $_.client_payload.title })
+            Check ($titles -contains 'Время ключевых операций' -and $titles -contains 'Проверка конфигурации') ('неверные заголовки: ' + ($titles -join ', '))
+            Check ($payloads[0].client_payload.statusUrl -like 'https://github.com/owner/ext/blob/gate-runs/operations/*/status.md') 'нет statusUrl'
+            Check ($payloads[0].client_payload.liveUrl -eq 'https://github.com/owner/ext/blob/gate-runs/live/20261218-052154.txt') 'нет liveUrl'
+            $rawReq = [IO.File]::ReadAllText((Join-Path $env:CI_FAKE_HTTP 'requests.log'), $utf8)
+            Check ($rawReq -match 'repos/owner/reports/dispatches') 'оповещение ушло не в RunReportRepo'
+            $allJson = (@($firstFiles | ForEach-Object { [IO.File]::ReadAllText($_.FullName, $utf8) }) -join "`n")
+            Check ($allJson -notmatch 'tok-git|erp_temp_test') 'в gate-alert утекли секреты или имя базы'
+            # Повторный обход не должен слать дубли
+            [IO.File]::Delete((Join-Path $op.Dir 'finished.sent'))
+            Write-OperationEvent $op 'log' @{ message = 'Повторный тик' }
+            Watch-GateOperations $settings
+            $secondFiles = @(Get-ChildItem -LiteralPath $env:CI_FAKE_HTTP -Filter 'dispatch-*.json')
+            Check ($secondFiles.Count -eq 2) ('повторный обход продублировал gate-alert: ' + $secondFiles.Count)
+            # При выключенном PublishAlerts оповещения не отправляются
+            $offSettings = $settings.Clone()
+            $offSettings.Remove('PublishAlerts')
+            $op2 = Start-GateOperation $offSettings $testProfile 'run' -LocalOnly
+            Write-OperationEvent $op2 'fail' @{ title = 'Карта покрытия'; status = 'FAIL' }
+            Write-OperationEvent $op2 'finish' @{ status = 'failed'; exitCode = 1 }
+            Watch-GateOperations $offSettings
+            $thirdFiles = @(Get-ChildItem -LiteralPath $env:CI_FAKE_HTTP -Filter 'dispatch-*.json')
+            Check ($thirdFiles.Count -eq 2) 'при PublishAlerts=$false отправился gate-alert'
+        } finally { $env:CI_FAKE_HTTP = $oldHttp; $env:CI_FAKE_GITHUB = $oldGit }
+    }
+}
