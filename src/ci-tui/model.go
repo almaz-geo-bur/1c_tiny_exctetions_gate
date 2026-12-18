@@ -109,7 +109,6 @@ type model struct {
 	planOps                     bool
 	snapshotDone, snapshotTotal int
 
-	siteArcade     *siteArcade
 	arcade         *arcadeGame
 	verdictShimmer int
 }
@@ -548,7 +547,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.testLog.window = nil
-			m.siteArcade.close()
 			if m.arcade != nil {
 				m.arcade.yieldToGate()
 			}
@@ -558,7 +556,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case exitMsg:
-		m.siteArcade.close()
 		if m.deploy != nil && m.deploy.Phase != "finished" && m.deploy.interrupted.IsZero() {
 			m.deploy.interrupted = time.Now()
 			m.sub = nil
@@ -596,7 +593,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.syncOverall()
 
 	case tickMsg:
-		m.siteArcade.releaseKeys()
+		m.arcade.releaseKeys()
 		m.frame++
 		if m.verdictShimmer > 0 {
 			m.verdictShimmer--
@@ -611,9 +608,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, tick()
-
-	case siteArcadeResult:
-		return m, m.siteArcade.finish(msg)
 
 	case arcadeTickMsg:
 		if m.arcade != nil && m.arcade.needsTick() && msg.gen == m.arcade.tickGen {
@@ -638,16 +632,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmd1, cmd2)
 
 	case tea.MouseMsg:
-		if s := m.siteArcade; s != nil && s.open {
-			return m, s.mouse(msg, m.width, m.height)
-		}
 		if m.arcade != nil && m.arcade.open {
 			return m, m.arcade.handleMouse(msg, m.width, m.height)
 		}
 		if m.arcade != nil && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 			zone := m.easterClickZone(msg)
 			if m.arcade.registerClick(zone, time.Now()) {
-				cmd := m.openArcade()
+				cmd := m.arcade.openOverlay(m.width, m.height)
 				return m, cmd
 			}
 			if zone == "ver" {
@@ -683,18 +674,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.dialogMouse(m.overlayMouse(msg))
 
 	case tea.KeyMsg:
-		if m.siteArcade.suppressHeld(msg) {
+		if m.arcade.suppressHeld(msg) {
 			return m, nil
 		}
 		// В поле текста и среди явно назначенных букв меню q остаётся вводом. Ctrl+C останавливает и там.
 		key := msg.String()
-		if s := m.siteArcade; s != nil && s.open {
-			if key == "ctrl+c" {
-				s.close()
-				return m.handleKey(msg)
-			}
-			return m, s.key(msg)
-		}
 		if m.arcade != nil && m.arcade.open {
 			if key == "ctrl+c" {
 				m.arcade.closeOverlay()
@@ -706,7 +690,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleKey(msg)
 		}
 		if msg.Type == tea.KeyF9 && m.arcade != nil && !m.starting && m.testLog.window == nil && (m.dialog == nil || m.dialog.ev.Kind != "text") {
-			cmd := m.openArcade()
+			cmd := m.arcade.openOverlay(m.width, m.height)
 			return m, cmd
 		}
 		if msg.Type == tea.KeyF3 {
@@ -728,7 +712,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.arcade != nil && m.running && !m.stopSent && !m.closeAfter && !m.starting && m.dialog == nil && !isGateSquished(m.width, m.height) && m.arcade.feedKonami(msg) {
-			cmd := m.openArcade()
+			cmd := m.arcade.openOverlay(m.width, m.height)
 			return m, cmd
 		}
 		if isGateSquished(m.width, m.height) {
@@ -1008,9 +992,6 @@ func (m model) easterClickZone(msg tea.MouseMsg) string {
 func (m model) View() string {
 	if m.width == 0 {
 		return m.activityLabel()
-	}
-	if s := m.siteArcade; s != nil && s.open {
-		return s.view(m.width, m.height)
 	}
 	if m.arcade != nil && m.arcade.open {
 		return m.arcade.view(m)

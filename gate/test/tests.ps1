@@ -9699,6 +9699,8 @@ if ($env:CI_FAKE_HTTP) {
                         [System.IO.File]::Copy((Join-Path $ciRoot $f), (Join-Path $bundleCi $f), $true)
                     }
                 }
+                # Обновление из каталога, где остался файл старой поставки.
+                [System.IO.File]::WriteAllText((Join-Path $bundleCi 'arcade.json'), '{}')
                 $origUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
                 try {
                     $keepIbDir = Join-Path $instTarget '1c-ibcmd\bin'
@@ -9708,6 +9710,7 @@ if ($env:CI_FAKE_HTTP) {
                     $instOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bundle 'install.ps1') -Target $instTarget -Unattended 2>&1
                     Check ($LASTEXITCODE -eq 0) ("install.ps1 -Unattended без ibcmd упал (код {0}): {1}" -f $LASTEXITCODE, (@($instOut) -join ' | '))
                     Check (Test-Path -LiteralPath (Join-Path $instTarget 'meta-ib.ps1') -PathType Leaf) 'install.ps1 не скопировал meta-ib.ps1'
+                    Check (-not (Test-Path -LiteralPath (Join-Path $instTarget 'arcade.json'))) 'установщик перенёс старый каталог внешних игр'
                     Check (Test-Path -LiteralPath $keepIbExe -PathType Leaf) 'install.ps1 затёр пользовательский 1c-ibcmd\bin\ibcmd.exe'
                 }
                 finally {

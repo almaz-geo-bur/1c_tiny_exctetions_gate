@@ -757,13 +757,6 @@ func buildGate() []entry {
 		} else if !os.IsNotExist(err) {
 			fail("nsi: %v", err)
 		}
-		// Дополнительные игры площадки поставляются отдельно. В гейт входит только их каталог.
-		catalog, err := os.ReadFile(filepath.Join(configDir, "arcade.json"))
-		if err == nil {
-			files = append(files, entry{"ci/arcade.json", catalog})
-		} else if !os.IsNotExist(err) {
-			fail("config/arcade.json: %v", err)
-		}
 		site := filepath.Join(configDir, "site.psd1")
 		if _, err := os.Stat(site); err == nil {
 			assembled, err := assembleSiteConfig(configDir)

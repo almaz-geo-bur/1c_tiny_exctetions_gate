@@ -1,6 +1,6 @@
 package main
 
-// Пасхалка и встроенная TUI-аркада «Охота на сеансы».
+// Встроенные аркады. Здесь общий жизненный цикл и «Охота на сеансы».
 // Живёт полностью внутри оверлея ci.exe: не мешает run.ps1/deploy.ps1, не трогает журнал,
 // F2 и вердикты, а при появлении вопроса скрипта сама ставится на паузу и возвращает экран гейту.
 // Все символы — CP437 и базовая псевдографика, безопасные для conhost Windows Server и Consolas.
@@ -243,8 +243,16 @@ func saveArcadeBest(score int) {
 }
 
 type arcadeGame struct {
-	open  bool
-	phase arcadePhase
+	open     bool
+	phase    arcadePhase
+	menu     bool
+	selected arcadeMode
+	mode     arcadeMode
+	stack    stackGame
+	rebound  reboundGame
+	records  [arcadeModeCount]int
+	keyDown  func(int) bool
+	held     map[int]string
 
 	// Триггеры пасхалки.
 	konamiIdx        int
@@ -303,10 +311,8 @@ type arcadeGame struct {
 
 func newArcadeGame() *arcadeGame {
 	return &arcadeGame{
-		arenaW:    56,
-		arenaH:    16,
-		bestScore: loadArcadeBest(),
-		rng:       rand.New(rand.NewSource(time.Now().UnixNano())),
+		arenaW: 56,
+		arenaH: 16,
 	}
 }
 
@@ -338,6 +344,9 @@ func (g *arcadeGame) resize(termW, termH int) {
 	oldW, oldH := g.arenaW, g.arenaH
 	g.arenaW = aw
 	g.arenaH = ah
+	if g.phase != arcadePlaying || g.mode != arcadeHunt {
+		return
+	}
 	if oldW > 0 && g.shipX > 0 {
 		g.shipX = clampInt(g.shipX*aw/oldW, 2, aw-3)
 	} else {
@@ -414,20 +423,17 @@ func (g *arcadeGame) fitEntitiesToArena(oldW, oldH int) {
 }
 
 func (g *arcadeGame) needsTick() bool {
-	return g.open && !g.tooSmall && g.phase == arcadePlaying && !g.paused
+	return g.open && !g.menu && !g.tooSmall && g.phase == arcadePlaying && !g.paused
 }
 
 func (g *arcadeGame) openOverlay(termW, termH int) tea.Cmd {
-	g.ensureRNG()
 	g.resize(termW, termH)
 	g.open = true
+	g.menu = true
+	g.buttons = nil
 	g.gateAlert = ""
 	if g.phase == arcadePlaying {
-		// Возвращаемся в сохранённую партию (поставленную на паузу при сворачивании).
-		return nil
-	}
-	if len(g.stars) == 0 {
-		g.initStars()
+		g.selected = g.mode
 	}
 	return nil
 }
@@ -436,6 +442,7 @@ func (g *arcadeGame) closeOverlay() {
 	if !g.open {
 		return
 	}
+	g.captureGameKeys()
 	g.open = false
 	if g.phase == arcadePlaying {
 		g.paused = true
@@ -444,16 +451,7 @@ func (g *arcadeGame) closeOverlay() {
 }
 
 // yieldToGate - пришёл вопрос от run.ps1/deploy.ps1: немедленно ставим игру на паузу и отдаём экран.
-func (g *arcadeGame) yieldToGate() {
-	if !g.open {
-		return
-	}
-	if g.phase == arcadePlaying {
-		g.paused = true
-		g.tickGen++
-	}
-	g.open = false
-}
+func (g *arcadeGame) yieldToGate() { g.closeOverlay() }
 
 // onGateVerdict - пока игра открыта, гейт вынес вердикт: ставим на паузу и показываем баннер.
 func (g *arcadeGame) onGateVerdict(verdict string) {
@@ -632,6 +630,15 @@ func (g *arcadeGame) registerClick(zone string, now time.Time) bool {
 
 func (g *arcadeGame) startNewGame() tea.Cmd {
 	g.ensureRNG()
+	g.mode = g.selected
+	g.menu = false
+	g.buttons = nil
+	g.tick = 0
+	g.toast, g.toastTicks = "", 0
+	g.bestScore = g.records[g.mode]
+	if g.mode == arcadeHunt {
+		g.bestScore = max(g.bestScore, loadArcadeBest())
+	}
 	g.phase = arcadePlaying
 	g.paused = false
 	g.score = 0
@@ -653,10 +660,20 @@ func (g *arcadeGame) startNewGame() tea.Cmd {
 	g.ufoCooldown = 190
 	g.cause = ""
 	g.gateAlert = ""
+	switch g.mode {
+	case arcadeStack:
+		g.stack = stackGame{}
+		g.stack.spawn(g)
+		return g.scheduleTick()
+	case arcadeRebound:
+		g.rebound = reboundGame{}
+		g.rebound.build(g)
+		return g.scheduleTick()
+	}
 	g.initStars()
 	g.initBunkers()
 	g.spawnWave(1)
-	g.setToast("ВОЛНА 1: СНИМИ ЗАВИСШИЕ СЕАНСЫ!", 45)
+	g.setToast("← → лететь   ·   Пробел стрелять   ·   P пауза", 45)
 	return g.scheduleTick()
 }
 
@@ -790,6 +807,7 @@ func (g *arcadeGame) addScore(pts int) {
 	g.score += pts
 	if g.score > g.bestScore {
 		g.bestScore = g.score
+		g.records[g.mode] = g.score
 		g.newRecord = true
 	}
 }
@@ -834,6 +852,15 @@ func (g *arcadeGame) step() {
 		if g.toastTicks == 0 {
 			g.toast = ""
 		}
+	}
+
+	switch g.mode {
+	case arcadeStack:
+		g.stack.step(g)
+		return
+	case arcadeRebound:
+		g.rebound.step(g)
+		return
 	}
 
 	// Параллакс звёзд.
@@ -1247,7 +1274,7 @@ func (g *arcadeGame) triggerGameOver(cause string) {
 	g.phase = arcadeGameOver
 	g.paused = false
 	g.cause = cause
-	if g.newRecord {
+	if g.newRecord && g.mode == arcadeHunt {
 		saveArcadeBest(g.bestScore)
 	}
 }
@@ -1300,14 +1327,18 @@ func (g *arcadeGame) handleKey(msg tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 
-	switch g.phase {
-	case arcadeSplash:
-		switch k {
-		case "space", "enter", "w", "up":
-			return g.startNewGame()
-		}
+	if g.menu {
+		return g.chooseGame(k)
+	}
+	if k == "tab" {
+		g.menu = true
+		g.selected = g.mode
+		g.paused = g.phase == arcadePlaying
+		g.tickGen++
+		g.buttons = nil
 		return nil
-
+	}
+	switch g.phase {
 	case arcadeGameOver:
 		switch k {
 		case "space", "enter", "r":
@@ -1338,6 +1369,14 @@ func (g *arcadeGame) handleKey(msg tea.KeyMsg) tea.Cmd {
 			}
 			return nil
 		}
+		switch g.mode {
+		case arcadeStack:
+			g.stack.key(g, k)
+			return nil
+		case arcadeRebound:
+			g.rebound.key(k)
+			return nil
+		}
 		switch k {
 		case "left", "a":
 			g.shipX = max(2, g.shipX-2)
@@ -1351,7 +1390,7 @@ func (g *arcadeGame) handleKey(msg tea.KeyMsg) tea.Cmd {
 }
 
 func (g *arcadeGame) handleMouse(msg tea.MouseMsg, termW, termH int) tea.Cmd {
-	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+	if g.tooSmall || msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
 		return nil
 	}
 	// Координаты внутри центрированного окна аркады (с рамкой).
@@ -1362,6 +1401,8 @@ func (g *arcadeGame) handleMouse(msg tea.MouseMsg, termW, termH int) tea.Cmd {
 	for _, btn := range g.buttons {
 		if ly == btn.y && lx >= btn.x0 && lx < btn.x1 {
 			switch btn.action {
+			case "1", "2", "3":
+				return g.chooseGame(btn.action)
 			case "start":
 				return g.startNewGame()
 			case "resume":
@@ -1443,10 +1484,12 @@ func (g *arcadeGame) view(m model) string {
 
 	g.resize(m.width, m.height)
 	var inner string
-	switch g.phase {
-	case arcadeSplash:
-		inner = g.renderSplash(m)
-	case arcadeGameOver:
+	switch {
+	case g.menu:
+		inner = g.renderMenu(m)
+	case g.mode != arcadeHunt:
+		inner = g.renderWorkshop(m)
+	case g.phase == arcadeGameOver:
 		inner = g.renderGameOver(m)
 	default:
 		inner = g.renderPlaying(m)
@@ -1464,53 +1507,11 @@ func (g *arcadeGame) renderTopBar(m model, innerW int) string {
 	if used+2 > innerW {
 		// Узкий экран: оставляем только заголовок и статус гейта.
 		gap := max(1, innerW-lipgloss.Width(left)-lipgloss.Width(mid))
-		return left + strings.Repeat(" ", gap) + mid
+		return ansi.Truncate(left+strings.Repeat(" ", gap)+mid, innerW, "…")
 	}
 	gap1 := (innerW - used) / 2
 	gap2 := innerW - used - gap1
 	return left + strings.Repeat(" ", max(1, gap1)) + mid + strings.Repeat(" ", max(1, gap2)) + right
-}
-
-func (g *arcadeGame) renderSplash(m model) string {
-	innerW := g.arenaW + 2
-	var lines []string
-	lines = append(lines, g.renderTopBar(m, innerW))
-	lines = append(lines, styleTrack.Render(strings.Repeat("─", innerW)))
-	lines = append(lines, "")
-	lines = append(lines, centerLine(styleArcadeGold.Render("╔═╗ ╔═╗   О Х О Т А   Н А   С Е А Н С Ы"), innerW))
-	lines = append(lines, centerLine(styleArcadeGold.Render("║1║ ║С║   ─────────────────────────────"), innerW))
-	lines = append(lines, centerLine(styleArcadeGold.Render("╚═╝ ╚═╝")+"   "+styleDim.Render("секретная аркада гейта       "), innerW))
-	lines = append(lines, centerLine(styleDim.Render("«Пока /CheckConfig думает — сними зависшие сеансы»"), innerW))
-	lines = append(lines, "")
-	if innerW >= 66 {
-		lines = append(lines, centerLine(styleArcadeThin.Render("[1C]  ")+"Тонкий клиент ...... "+styleOk.Render("10")+"    "+styleArcadeJob.Render("[РГЗ] ")+"Регламент ........ "+styleOk.Render("25"), innerW))
-		lines = append(lines, centerLine(styleArcadeCOM.Render("[COM] ")+"COMConsole ......... "+styleOk.Render("40")+"    "+styleArcadeLock.Render("[БЛК] ")+"Блокировка 2HP ... "+styleOk.Render("60"), innerW))
-		lines = append(lines, centerLine(styleArcadeGold.Render("◄═КОНФ═► ")+"Конфигуратор ....... "+styleArcadeGold.Render("150 + бонус"), innerW))
-	} else {
-		lines = append(lines, centerLine(styleArcadeThin.Render("[1C]     ")+"Тонкий клиент ........ "+styleOk.Render("10"), innerW))
-		lines = append(lines, centerLine(styleArcadeJob.Render("[РГЗ]    ")+"Регламентное задание . "+styleOk.Render("25"), innerW))
-		lines = append(lines, centerLine(styleArcadeCOM.Render("[COM]    ")+"COMConsole ........... "+styleOk.Render("40"), innerW))
-		lines = append(lines, centerLine(styleArcadeLock.Render("[БЛК]    ")+"Взаимоблокировка 2HP . "+styleOk.Render("60"), innerW))
-		lines = append(lines, centerLine(styleArcadeGold.Render("◄═КОНФ═► ")+"Конфигуратор ...... "+styleArcadeGold.Render("150+б"), innerW))
-	}
-	lines = append(lines, "")
-	lines = append(lines, centerLine(styleDim.Render("Бонусы: ")+styleArcadeShield.Render("[UC]")+" щит  "+styleArcadeOk.Render("[F5]")+" двойной  "+styleArcadeGold.Render("[OK]")+" очистка", innerW))
-	lines = append(lines, centerLine(styleDim.Render("←→/AD ход · Пробел огонь · P пауза · Esc выход"), innerW))
-	lines = append(lines, "")
-
-	btnStart := styleButtonActive.Render("Пробел / Enter — В БОЙ")
-	btnExit := styleButton.Render("Esc — К ГЕЙТУ")
-	btnRow := btnStart + "   " + btnExit
-	btnY := len(lines) + 1 // +1 за верхнюю рамку styleArcadeFrame
-	pad := max(0, (innerW-lipgloss.Width(btnRow))/2)
-	// +2: левая рамка (1) + левый padding (1) у styleArcadeFrame.
-	x0 := 2 + pad
-	x1 := x0 + lipgloss.Width(btnStart)
-	g.buttons = append(g.buttons, arcadeButton{label: "start", action: "start", x0: x0, x1: x1, y: btnY})
-	ex0 := x1 + 3
-	g.buttons = append(g.buttons, arcadeButton{label: "close", action: "close", x0: ex0, x1: ex0 + lipgloss.Width(btnExit), y: btnY})
-	lines = append(lines, centerLine(btnRow, innerW))
-	return strings.Join(lines, "\n")
 }
 
 func (g *arcadeGame) renderGameOver(m model) string {
@@ -1542,6 +1543,7 @@ func (g *arcadeGame) renderGameOver(m model) string {
 	lines = append(lines, "")
 	lines = append(lines, centerLine(styleDim.Render("Звание: ")+styleArcadeGold.Render(arcadeRank(g.score)), innerW))
 	lines = append(lines, centerLine(styleDim.Render(arcadeEpitaph(g.score)), innerW))
+	lines = append(lines, centerLine(styleHelp.Render("Tab · выбрать другую игру"), innerW))
 	if g.gateAlert != "" {
 		alert := g.gateAlert
 		if maxAlert := max(4, innerW-2); ansi.StringWidth(alert) > maxAlert {
@@ -1752,7 +1754,7 @@ func (g *arcadeGame) renderPlaying(m model) string {
 			case 1:
 				boxLine = "║  P / Пробел — продолжить    ║"
 			case 2:
-				boxLine = "║  R — заново · Esc — к гейту ║"
+				boxLine = "║ R заново · Tab игры · Esc CI║"
 			case 3:
 				boxLine = "╚═════════════════════════════╝"
 			}
@@ -1769,7 +1771,7 @@ func (g *arcadeGame) renderPlaying(m model) string {
 	if g.toast != "" {
 		out = append(out, centerLine(styleArcadeGold.Render(g.toast), innerW))
 	} else {
-		out = append(out, centerLine(styleHelp.Render("←→ / A D движение · Пробел огонь · P пауза · Esc к гейту"), innerW))
+		out = append(out, centerLine(styleHelp.Render("←→ ход · Пробел огонь · P пауза · Tab игры · Esc CI"), innerW))
 	}
 	return strings.Join(out, "\n")
 }
