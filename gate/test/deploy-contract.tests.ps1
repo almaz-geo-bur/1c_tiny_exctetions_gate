@@ -115,11 +115,15 @@ function New-ActionsKit {
         Run = {
             $sample = [pscustomobject]@{ Name = 'fixture'; HostName = 'worker.invalid'; ClusterId = [guid]::NewGuid(); BaseId = [guid]::NewGuid() }
             $module = New-ContractDeployModule
-            foreach ($scenario in 'match','host','port','cluster','base','unknown','ambiguous','rac-error','no-binding','direct') {
+            foreach ($scenario in 'match','host','port','cluster','base','unknown','ambiguous','rac-error','no-binding','direct',
+                'local','local-cluster','local-base','local-error','bad-option','remote') {
                 $link = New-ContractCatalogLink @($sample)
                 $link | Add-Member NoteProperty Server 'alias.invalid'
                 $link | Add-Member NoteProperty RacPath 'fake-rac'
                 $pin = @{ Alias = 'alias.invalid'; RasPort = 1545; Host = $sample.HostName; ClusterId = $sample.ClusterId; Bases = @{ fixture = $sample.BaseId } }
+                if ($scenario -like 'local*') { $pin.RasOnLocalhost = $true; $pin.RasPort = 51545 }
+                if ($scenario -eq 'remote') { $pin.RasOnLocalhost = $false }
+                if ($scenario -eq 'bad-option') { $pin.RasOnLocalhost = 'false' }
                 if ($scenario -eq 'direct') { $link.Server = $sample.HostName }
                 if ($scenario -notin @('direct','no-binding')) { $link | Add-Member NoteProperty AliasBinding $pin }
                 if ($scenario -eq 'host') { $pin.Host = 'elsewhere.invalid' }
@@ -131,18 +135,20 @@ function New-ActionsKit {
                         param($Link,$Sample,$Scenario)
                         function Get-GateRacRecords {
                             param($RacPath,$Arguments)
-                            if ($Scenario -eq 'rac-error') { throw 'Ошибка чтения RAS' }
+                            $expected = if ($Scenario -like 'local*') { '127.0.0.1:51545' } else { 'alias.invalid:1545' }
+                            if ($Arguments[-1] -ne $expected) { throw ('Неверный адрес RAS ' + $Arguments[-1]) }
+                            if ($Scenario -in @('rac-error','local-error')) { throw 'Ошибка чтения RAS' }
                             if ($Arguments[0] -eq 'cluster') {
-                                return @{ cluster = $(if ($Scenario -eq 'cluster') { [guid]::Empty } else { $Sample.ClusterId }); host = $Sample.HostName; port = 1541 }
+                                return @{ cluster = $(if ($Scenario -in @('cluster','local-cluster')) { [guid]::Empty } else { $Sample.ClusterId }); host = $Sample.HostName; port = 1541 }
                             }
-                            $row = @{ infobase = $(if ($Scenario -eq 'base') { [guid]::Empty } else { $Sample.BaseId }); name = $Sample.Name }
+                            $row = @{ infobase = $(if ($Scenario -in @('base','local-base')) { [guid]::Empty } else { $Sample.BaseId }); name = $Sample.Name }
                             if ($Scenario -eq 'ambiguous') { $row }
                             $row
                         }
                         Resolve-ClusterBase $Link $Sample.Name '' ''
                     } $link $sample $scenario
                 } catch { $allowed = $false }
-                Check ($allowed -eq ($scenario -in @('match','direct'))) ("Неожиданный результат проверки привязки в сценарии " + $scenario)
+                Check ($allowed -eq ($scenario -in @('match','direct','local','remote'))) ("Неожиданный результат проверки привязки в сценарии " + $scenario)
             }
         }
     }

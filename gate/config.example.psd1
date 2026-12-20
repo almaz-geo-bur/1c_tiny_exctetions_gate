@@ -17,7 +17,8 @@
     # сервера 1С, COM-компонента V83.COMConnector. Пусто - tcp://<Server>. Администратор кластера -
     # если он задан в кластере; пароль - файлом от -SavePassword.
     # Для псевдонима можно закрепить каноническое имя и регистрации из RAS.
-    # ClusterAliasBinding = @{ Alias='service.example'; Host='node.example'; RasPort=1545;
+    # Если RAS запущен на этом компьютере для того же агента, укажите RasOnLocalhost=$true и его порт.
+    # ClusterAliasBinding = @{ Alias='service.example'; Host='node.example'; RasPort=1545; RasOnLocalhost=$false;
     #     ClusterId='<UUID кластера>'; Bases=@{ test='<UUID тестовой ИБ>'; prod='<UUID рабочей ИБ>' } }
     ClusterAgent         = ''
     ClusterAdmin         = ''
