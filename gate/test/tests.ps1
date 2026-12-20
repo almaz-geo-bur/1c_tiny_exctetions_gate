@@ -7394,6 +7394,77 @@ exit 1
         }
     },
     @{
+        Name = 'git-import-reviewed-card-archive'
+        Text = 'Открытый снимок с двумя проверенными архивными копиями не мешает загрузке, изменения и чужие карточки сохраняются.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $git = @{ Sandbox=$sb; Script='deploy.ps1'; Fake=@{dumps=(New-GitDumps)} }
+            $active = New-PrintProcessing '3' $printNew
+            $active.ref = 'dddddddd-0000-0000-0000-000000000003'
+            $active.use = 'Используется'
+            $boot = Invoke-Script @git -Arguments '-GitExport' -Com (New-ComState -TempProcessings @($active)) -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $head = (Read-GitStateFile $sb).commit
+            Set-GhBranch $gh main $head
+            $first = New-PrintProcessing '1' $printOld
+            $first.ref = 'aaaaaaaa-0000-0000-0000-000000000001'
+            $first.use = 'Отключена'
+            $first.deleted = $true
+            $second = $first.Clone()
+            $second.ref = 'bbbbbbbb-0000-0000-0000-000000000002'
+            $second.version = '2'
+            $com = New-ComState -TempProcessings @($active,$first,$second)
+            $mode = '-GitImport -GitUnattended'
+            $snapshot = Invoke-Script @git -Arguments $mode -Com $com
+            $st = Read-GitStateFile $sb
+            Check ($snapshot.ExitCode -eq 0 -and $st.pendingCommit -and $st.pendingCommit -ne $head) 'до подтверждения архивные копии не попали в PR'
+            $manifest = (Get-GhFiles $gh $st.pendingCommit)['processings/manifest.json']
+            $rows = $utf8.GetString((Get-GhBlob $gh $manifest)) | ConvertFrom-Json
+            . (Join-Path $sb 'common.ps1')
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'deploy.ps1'), [ref]$null, [ref]$null)
+            foreach ($fn in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Get-GitCardFingerprint','Get-GitCardProof')}, $false)) {
+                . ([scriptblock]::Create($fn.Extent.Text))
+            }
+            $rules = @(foreach ($row in $rows) {
+                if ($row.ref -eq $active.ref) { continue }
+                @{ Repo='owner/ext'; Ref=$row.ref; Fingerprint=(Get-GitCardFingerprint $row); ArchivedFileHash=$row.fileHash }
+            })
+            Check ($rules.Count -eq 2) 'ожидались две архивные карточки'
+            [IO.File]::WriteAllText((Join-Path $sb 'config.site.psd1'), (ConvertTo-Psd1 @{GitProcessingCardProofs=$rules}), $utf8Bom)
+            $import = Invoke-Script @git -Arguments $mode -Com $com
+            $after = Read-GitStateFile $sb
+            Check ($import.ExitCode -eq 0 -and $after.commit -eq $head -and -not $after.pendingCommit) 'точно подтверждённые архивные копии заблокировали импорт'
+            Check ((Get-GhPull $gh $st.pendingNumber).State -eq 'open') 'импорт закрыл снимок'
+            $cfg = @{GitProcessingCardProofs=$rules}
+            $setup = @{Repo='owner/ext'}
+            $empty = @{retiredCards=@{}; loadedProcessings=@{}; actionsDone=@()}
+            $archived = @($rows | Where-Object { $_.ref -eq $first.ref })[0]
+            Check ((Get-GitCardProof $setup $empty @{} $archived) -eq 'retired') 'не подтверждён точный отпечаток'
+            Check (-not (Get-GitCardProof @{Repo='other/ext'} $empty @{} $archived)) 'подтверждение из другого репозитория'
+            foreach ($change in @(@{use='Используется'},@{deleted=$false},@{folder='Печать'},@{title='Правка'},@{fileHash=('sha256:' + ('0' * 64))},@{ref='cccccccc-0000-0000-0000-000000000004'})) {
+                $copy = $archived.PSObject.Copy()
+                foreach ($key in $change.Keys) { $copy.$key = $change[$key] }
+                Check (-not (Get-GitCardProof $setup $empty @{} $copy)) 'изменённая карточка пропущена'
+            }
+            foreach ($change in @(@{use='Используется'},@{deleted=$false},@{folder='Печать'},@{fileHash=('sha256:' + ('0' * 64))})) {
+                $copy = $archived.PSObject.Copy()
+                foreach ($key in $change.Keys) { $copy.$key = $change[$key] }
+                $cfg.GitProcessingCardProofs = @(@{Repo=$setup.Repo; Ref=$copy.ref; Fingerprint=(Get-GitCardFingerprint $copy); ArchivedFileHash=$archived.fileHash})
+                Check (-not (Get-GitCardProof $setup $empty @{} $copy)) 'одного совпадения отпечатка недостаточно'
+            }
+            $first.content = $printNew
+            $manual = Invoke-Script @git -Arguments $mode -Com (New-ComState -TempProcessings @($active,$first,$second))
+            $pending = (Read-GitStateFile $sb).pendingCommit
+            Check ($manual.ExitCode -eq 0 -and $pending) 'изменение файла архивной копии не сохранено'
+            if ($pending) {
+                $files = Get-GhFiles $gh $pending
+                Check (@($files.Keys -like 'processings/Печать~aaaaaaaa/*').Count -gt 0 -and -not @($files.Keys -like 'processings/Печать~bbbbbbbb/*').Count) 'выгрузка не отделила изменившуюся копию'
+            }
+        }
+    },
+    @{
         Name = 'git-import-retired-processing'
         Text = 'Действие архивирует удалённую из Git обработку. Повтор загрузки и выгрузка пусты, ручные изменения сохраняются.'
         Run = {
