@@ -100,8 +100,15 @@ param(
     [string]$OnNotGreen = '',
 
     [Parameter(ParameterSetName = 'Run')]
-    [ValidateSet('Ask', 'Continue', 'Exit', 'Terminate')]
+    [ValidateSet('Ask', 'Continue', 'Exit', 'Terminate', 'Warn')]
     [string]$OnSessions = '',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$CheckTestEntry,
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$ExpectedTestServer = '',
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$ExpectedTestBase = '',
 
     [Parameter(ParameterSetName = 'Run')]
     [switch]$ReleaseJobsLock,
@@ -2940,7 +2947,16 @@ if ($standOnly -and
 Initialize-Ui -Channel $UiChannel
 $menuKeys = @($PSBoundParameters.Keys | Where-Object { $_ -notin @('UiChannel','CheckUpdate') })
 $showMainMenu = $PSCmdlet.ParameterSetName -eq 'Run' -and $menuKeys.Count -eq 0 -and (Test-UiCanAsk)
-if (-not $showMainMenu) {
+if ($CheckTestEntry -or $OnSessions -eq 'Warn') {
+    Assert-GateExpectedTestTarget $cfg $ExpectedTestServer $ExpectedTestBase
+    if ($CheckTestEntry -and @($PSBoundParameters.Keys | Where-Object {
+        $_ -notin @('CheckTestEntry', 'ExpectedTestServer', 'ExpectedTestBase', 'Config', 'UiChannel')
+    }).Count) { throw 'Проверка входа выполняется отдельно от прогона.' }
+}
+elseif ($PSBoundParameters.ContainsKey('ExpectedTestServer') -or $PSBoundParameters.ContainsKey('ExpectedTestBase')) {
+    throw 'Адрес ожидаемой базы указывается с -OnSessions Warn или -CheckTestEntry.'
+}
+if (-not $showMainMenu -and -not $CheckTestEntry) {
     $runOperationName = 'run'
     if ($Resume) { $runOperationName = 'run-resume' }
     elseif ($Tests) { $runOperationName = 'unit-' + $Tests.ToLowerInvariant() }
@@ -3043,6 +3059,67 @@ function Test-DeliveryPath {
 }
 # Меню и вопросы (ui.ps1): из ci.exe их рисует ci.exe, без него - консоль.
 . (Join-Path $Root 'locks.ps1')
+
+function Connect-TestBaseAgent {
+    # Агент сервера 1С (COM, V83.COMConnector) для тестовой базы. Имя базы проверяется ещё раз:
+    # запрещённые и нетестовые базы отсечены при запуске, но здесь гейт трогает сеансы и свойства базы.
+    # Возвращает Connector, Agent, кластеры, в которые пустило, и тексты ошибок.
+    $targetBase = $script:Base
+    foreach ($name in @(Get-Setting $cfg 'ForbiddenBases' @() | Where-Object { $_ })) {
+        if ($targetBase -ieq ([string]$name).Trim()) { throw "Агент сервера: база «$targetBase» в списке запрещённых." }
+    }
+    $prodBaseCheck = ([string](Get-Setting $cfg 'ProdBase' '')).Trim()
+    if ($prodBaseCheck -and ($targetBase -ieq $prodBaseCheck)) { throw "Агент сервера: база «$targetBase» указана как рабочая (ProdBase)." }
+    if (-not (Test-GateAllowedTestBaseName -BaseName $targetBase -Config $cfg -Pattern $TestBasePattern)) { throw "Агент сервера: база «$targetBase» не похожа на тестовую и не указана в AllowedTestBases." }
+    $link = [pscustomobject]@{
+        Connector       = $null
+        Agent           = $null
+        Server          = $script:Server
+        AliasBinding    = $cfg['ClusterAliasBinding']
+        Clusters        = @()
+        Errors          = @()
+        ClusterUser     = [string](Get-Setting $cfg 'ClusterAdmin' '')
+        ClusterPassword = [string](Get-PlainPassword ([string](Get-Setting $cfg 'ClusterAdminPassFile' '')))
+    }
+    if ($link.AliasBinding) { $link | Add-Member NoteProperty RacPath (Join-Path $binDir 'rac.exe') }
+    $agentAddress = [string](Get-Setting $cfg 'ClusterAgent' '')
+    if (-not $agentAddress) { $agentAddress = 'tcp://' + ($script:Server -split ':')[0] }
+    try {
+        $link.Connector = New-Object -ComObject V83.COMConnector
+        $link.Agent = $link.Connector.ConnectAgent($agentAddress)
+    }
+    catch {
+        $link.Errors = @(("не подключился к агенту сервера {0}: {1}" -f $agentAddress, $_.Exception.Message))
+        return $link
+    }
+    $clusters = New-Object System.Collections.Generic.List[object]
+    $errors = New-Object System.Collections.Generic.List[string]
+    foreach ($cluster in @($link.Agent.GetClusters())) {
+        try {
+            $link.Agent.Authenticate($cluster, $link.ClusterUser, $link.ClusterPassword)
+            $clusters.Add($cluster)
+        }
+        catch {
+            $errors.Add(("кластер {0}: не пустил ({1}); если у кластера есть администратор - заполни ClusterAdmin и ClusterAdminPassFile" -f $cluster.HostName, $_.Exception.Message))
+        }
+    }
+    $link.Clusters = $clusters.ToArray()
+    $link.Errors = $errors.ToArray()
+    return $link
+}
+
+if ($CheckTestEntry) {
+    # Свежее чтение свойств регистрации без входа пользователя, прогона или изменения запретов.
+    $adminUser = [string](Get-Setting $cfg 'AdminUser' '')
+    $adminPassword = Get-GateAdminPassword -Config $cfg -Server $script:Server -Base $script:Base -User $adminUser -PassFile ([string](Get-Setting $cfg 'AdminPassFile' ''))
+    $target = Resolve-ClusterBase (Connect-TestBaseAgent) $script:Base $adminUser $adminPassword
+    if ((Get-GateSessionPeriod $target.InfoBase) -notin @('Open', 'Expired')) {
+        throw ('Вход не подтверждён. ' + (Get-GateSessionPeriodText $target.InfoBase))
+    }
+    Write-Output 'TEST_ENTRY_OPEN'
+    exit 0
+}
+
 . (Join-Path $Root 'canary-users.ps1')
 . (Join-Path $Root 'post-update.ps1')
 :GateUiWork do {
@@ -6331,12 +6408,14 @@ if (@('Ask', 'Keep', 'Rollback') -notcontains $kitPolicy) {
 # Exit - выйти, Terminate - поставить блокировку начала сеансов и завершить сеансы. Ключ запуска важнее настройки.
 $sessionPolicy = $OnSessions
 if (-not $sessionPolicy) { $sessionPolicy = [string](Get-Setting $cfg 'OnSessions' 'Ask') }
-if (@('Ask', 'Continue', 'Exit', 'Terminate') -notcontains $sessionPolicy) {
+# Только явный запуск с проверенным адресом может выбрать фоновое предупреждение.
+if ($OnSessions -ne 'Warn' -and @('Ask', 'Continue', 'Exit', 'Terminate') -notcontains $sessionPolicy) {
     throw "Настройка OnSessions в config.psd1: допустимо Ask, Continue, Exit или Terminate, а стоит «$sessionPolicy»."
 }
 $sessionLockHours = [int](Get-Setting $cfg 'SessionLockHours' 2)
 $tempSessionLockHours = [int](Get-Setting $cfg 'TempSessionLockHours' 1)
 $tempWarnMinutes = Get-GateTempWarnMinutes $cfg
+if ($OnSessions -eq 'Warn' -and $tempWarnMinutes -ne 10) { throw 'Для фонового предупреждения требуется TempWarnMinutes = 10.' }
 $autoTerminateTempUsers = @((Get-Setting $cfg 'AutoTerminateTempUsers' @()) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne '' })
 $script:JobsLockRelease = ([bool]$ReleaseJobsLock -or [bool](Get-Setting $cfg 'ReleaseJobsLock' $false))
 if ($sessionLockHours -lt 1) { $sessionLockHours = 1 }
@@ -8781,54 +8860,6 @@ function Invoke-KitRollback {
 
 # Get-SessionAppName, Format-ClusterSession — в common.ps1.
 
-function Connect-TestBaseAgent {
-    # Агент сервера 1С (COM, V83.COMConnector) для тестовой базы. Имя базы проверяется ещё раз:
-    # запрещённые и нетестовые базы отсечены при запуске, но здесь гейт трогает сеансы и свойства базы.
-    # Возвращает Connector, Agent, кластеры, в которые пустило, и тексты ошибок.
-    $targetBase = $script:Base
-    foreach ($name in @(Get-Setting $cfg 'ForbiddenBases' @() | Where-Object { $_ })) {
-        if ($targetBase -ieq ([string]$name).Trim()) { throw "Агент сервера: база «$targetBase» в списке запрещённых." }
-    }
-    $prodBaseCheck = ([string](Get-Setting $cfg 'ProdBase' '')).Trim()
-    if ($prodBaseCheck -and ($targetBase -ieq $prodBaseCheck)) { throw "Агент сервера: база «$targetBase» указана как рабочая (ProdBase)." }
-    if (-not (Test-GateAllowedTestBaseName -BaseName $targetBase -Config $cfg -Pattern $TestBasePattern)) { throw "Агент сервера: база «$targetBase» не похожа на тестовую и не указана в AllowedTestBases." }
-    $link = [pscustomobject]@{
-        Connector       = $null
-        Agent           = $null
-        Server          = $script:Server
-        AliasBinding    = $cfg['ClusterAliasBinding']
-        Clusters        = @()
-        Errors          = @()
-        ClusterUser     = [string](Get-Setting $cfg 'ClusterAdmin' '')
-        ClusterPassword = [string](Get-PlainPassword ([string](Get-Setting $cfg 'ClusterAdminPassFile' '')))
-    }
-    if ($link.AliasBinding) { $link | Add-Member NoteProperty RacPath (Join-Path $binDir 'rac.exe') }
-    $agentAddress = [string](Get-Setting $cfg 'ClusterAgent' '')
-    if (-not $agentAddress) { $agentAddress = 'tcp://' + ($script:Server -split ':')[0] }
-    try {
-        $link.Connector = New-Object -ComObject V83.COMConnector
-        $link.Agent = $link.Connector.ConnectAgent($agentAddress)
-    }
-    catch {
-        $link.Errors = @(("не подключился к агенту сервера {0}: {1}" -f $agentAddress, $_.Exception.Message))
-        return $link
-    }
-    $clusters = New-Object System.Collections.Generic.List[object]
-    $errors = New-Object System.Collections.Generic.List[string]
-    foreach ($cluster in @($link.Agent.GetClusters())) {
-        try {
-            $link.Agent.Authenticate($cluster, $link.ClusterUser, $link.ClusterPassword)
-            $clusters.Add($cluster)
-        }
-        catch {
-            $errors.Add(("кластер {0}: не пустил ({1}); если у кластера есть администратор - заполни ClusterAdmin и ClusterAdminPassFile" -f $cluster.HostName, $_.Exception.Message))
-        }
-    }
-    $link.Clusters = $clusters.ToArray()
-    $link.Errors = $errors.ToArray()
-    return $link
-}
-
 # Чтение свойств через рабочий процесс открывает COMConsole даже при запрете входа.
 # Для списка сеансов и их завершения агенту достаточно проверенной короткой регистрации.
 function Close-TestWorkerConnection {
@@ -8976,14 +9007,29 @@ function Wait-TestSessionWarning {
                 $list = @(Get-TestBaseSessions $window.Link)
                 if (@($list | Where-Object { $_.IsError }).Count) { return 'error' }
                 $status = 'До закрытия {0}. Сеансов осталось {1}' -f (Format-UiDuration $remaining.TotalSeconds), $list.Count
-                Update-UiSessionList -Header $title -Lines (@($status) + @($list | ForEach-Object { $_.Text }))
+                if ($sessionPolicy -eq 'Warn') {
+                    $seconds = [math]::Max(0, 600 - [math]::Ceiling($remaining.TotalSeconds))
+                    Write-UiProgress -Title $title -Elapsed $seconds -Expected 600 -Done $seconds -Total 600 -Detail $status
+                }
+                else { Update-UiSessionList -Header $title -Lines (@($status) + @($list | ForEach-Object { $_.Text })) }
                 return ''
             }
             catch { return 'error' }
         }
     }
     Write-RunLog $title
-    $answer = Read-UiChoice @warning
+    if ($sessionPolicy -eq 'Warn') {
+        # Тот же опрос кластера, без ожидания ввода и без досрочного завершения при пустом списке.
+        try {
+            do {
+                Test-UiStop
+                $answer = & $warning.Poll
+                if (-not $answer) { Start-Sleep -Seconds 3 }
+            } while (-not $answer)
+        }
+        finally { Complete-UiProgress }
+    }
+    else { $answer = Read-UiChoice @warning }
     if ($answer -eq 'changed') { throw 'Запрет входа изменили во время предупреждения. Прогон остановлен.' }
     if ($answer -eq 'error') { throw 'Не удалось проверить предупреждение или сеансы. Прогон остановлен.' }
     if ($answer -ne 'ready') { throw [OperationCanceledException]::new('Предупреждение отменено. Загрузку не начинаю.') }
@@ -8993,7 +9039,7 @@ function Stop-WarnedTestSessions {
     param($Link, [object[]]$Sessions, [hashtable]$Sent)
     # После отсчёта действует запрет на вход в эту базу. Агент может показать
     # последний вход только при повторном чтении. Каждому сеансу даём одну команду.
-    if (@($Sessions | Where-Object { $_.IsDesigner }).Count) {
+    if ($sessionPolicy -ne 'Warn' -and @($Sessions | Where-Object { $_.IsDesigner }).Count) {
         throw 'Во время предупреждения открыли конфигуратор. Закрой его и повтори запуск.'
     }
     $target = Get-TestSessionAddress $Link
@@ -9124,6 +9170,10 @@ function Exit-TestWriteWindow {
     if ($window.State.Expected.Count) {
         # Свежая связь с кластером на случай долгой загрузки или потери соединения.
         $released = Restore-TestBaseLocks $window.State $false
+        if ($sessionPolicy -eq 'Warn') {
+            $after = Get-TestSessionSettings (Connect-TestBaseAgent)
+            if ((Get-GateSessionPeriod $after) -notin @('Open', 'Expired')) { throw 'Открытие входа после предупреждения не подтверждено.' }
+        }
         if ($released) { Add-PrepLine ("Снял у {0} {1}." -f $script:Base, $released) 'Green' }
     }
     $script:TestWindow = $null
@@ -9136,7 +9186,7 @@ function Enter-TestWriteWindow {
     if ($null -ne $script:TestWindow) {
         if (-not $script:TestWindow.State.Expected.Count) { return }
         try {
-            Wait-TestSessionExit -Link $script:TestWindow.Link
+            Wait-TestSessionExit -Link $script:TestWindow.Link -AfterWarning:($sessionPolicy -eq 'Warn')
             return
         }
         catch {
@@ -9172,7 +9222,11 @@ function Enter-TestWriteWindow {
             # и отмена не дают права продолжить с неопределённым состоянием кластера.
             if (-not $window.State.Conflict -or $window.State.Expected.Count) { throw }
         }
-        if (-not $window.State.Conflict) { return }
+        if (-not $window.State.Conflict) {
+            # Пустой список до одной команды не гарантирует, что перед следующей никто не вошёл.
+            if ($sessionPolicy -eq 'Warn' -and -not $window.State.Expected.Count) { $script:TestWindow = $null }
+            return
+        }
         $reason = 'Блокировка входа в {0} — {1}.' -f $script:Base, $window.State.Conflict
         Add-PrepLine $reason 'Yellow'
         if ($sessionPolicy -ne 'Ask' -or -not (Test-UiCanAsk)) { throw $reason }
@@ -9209,7 +9263,7 @@ function Start-TestWriteWindow {
         return
     }
     if (-not $sessions.Count) { return }
-    if (@($sessions | Where-Object { $_.IsDesigner }).Count) { throw 'Перед обновлением открыли конфигуратор. Закрой его и повтори запуск.' }
+    if ($sessionPolicy -ne 'Warn' -and @($sessions | Where-Object { $_.IsDesigner }).Count) { throw 'Перед обновлением открыли конфигуратор. Закрой его и повтори запуск.' }
     $choice = $sessionPolicy
     if ($choice -eq 'Ask') {
         if (-not $SkipAutoTerminate -and (Test-AutoTerminateTempSessions -Sessions $sessions -Patterns $autoTerminateTempUsers)) {
@@ -9258,11 +9312,13 @@ function Start-TestWriteWindow {
 
     $minutes = $tempSessionLockHours * 60
     if ($choice -eq 'Warn') {
-        $minutes = Read-GateTempLockMinutes $script:Base $tempWarnMinutes $minutes
-        if ($null -eq $minutes) { throw [OperationCanceledException]::new('Отмена до предупреждения пользователей.') }
+        if ($sessionPolicy -ne 'Warn') {
+            $minutes = Read-GateTempLockMinutes $script:Base $tempWarnMinutes $minutes
+            if ($null -eq $minutes) { throw [OperationCanceledException]::new('Отмена до предупреждения пользователей.') }
+        }
         # За время ответа список мог измениться. Учитываем всех, кто работает к моменту предупреждения.
         $sessions = @(Get-TestBaseSessions $link)
-        if (@($sessions | Where-Object { $_.IsError -or $_.IsDesigner }).Count) { throw 'Нельзя подтвердить список сеансов для предупреждения. Повтори проверку.' }
+        if (@($sessions | Where-Object { $_.IsError -or ($_.IsDesigner -and $sessionPolicy -ne 'Warn') }).Count) { throw 'Нельзя подтвердить список сеансов для предупреждения. Повтори проверку.' }
         if (-not $sessions.Count) { return }
     }
     $window.Approved = $sessions
@@ -10630,7 +10686,7 @@ else {
     catch {
         # Явная привязка требует подтверждения цели и при запуске без вопросов.
         # Без привязки сохраняем прежний режим диагностики при недоступности агента.
-        if ($_.Exception.Message -match '^Неоднозначная цель' -or
+        if ($sessionPolicy -eq 'Warn' -or $_.Exception.Message -match '^Неоднозначная цель' -or
             ($null -eq $prepTarget -and $prepLink.AliasBinding)) { throw }
         $prepTarget = $null
         Add-PrepLine ("блокировку регламентных заданий поставить не смог: {0}. Поставь её в консоли кластера (erp_temp - Свойства) или задай AdminUser с паролем" -f $_.Exception.Message) 'Yellow'
@@ -10645,9 +10701,16 @@ else {
     $prepErrors = @($prepSessions | Where-Object { $_.IsError })
     foreach ($entry in $prepErrors) { Add-PrepLine ('сеансы проверить не смог: ' + $entry.Text) 'Yellow' }
 
+    if ($prepErrors.Count -and $sessionPolicy -eq 'Warn') { throw 'Не удалось убедиться, что тестовая база свободна.' }
+
     # Открытый конфигуратор - первым делом: пока он открыт, пакетный конфигуратор гейта базу не получит.
     $prepDesigners = @($prepSessions | Where-Object { -not $_.IsError -and $_.IsDesigner })
-    if ($prepDesigners.Count -gt 0) {
+    if ($prepDesigners.Count -gt 0 -and $sessionPolicy -eq 'Warn') {
+        # Конфигуратор помешает уже резервной выгрузке. Не подключаемся к нему до завершения отсчёта.
+        Enter-TestWriteWindow
+        $prepSessions = @()
+    }
+    elseif ($prepDesigners.Count -gt 0) {
         Add-PrepLine ("открыт конфигуратор {0}: закрой его, чтобы продолжить" -f $script:Base) 'Yellow'
         foreach ($entry in $prepDesigners) { Add-PrepLine ('  ' + $entry.Text) 'Yellow' }
         $answer = ''

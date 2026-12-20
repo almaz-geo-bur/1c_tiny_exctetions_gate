@@ -443,6 +443,98 @@ if (Test-Path $log) {
         }
     },
     @{
+        Name = 'gate-temp-sessions-unattended-warn'
+        Text = 'без оператора предупреждение на десять минут охватывает поздний вход, не затрагивая соседнюю базу'
+        Run = {
+            param($Name)
+            # Первый опрос выполняется внутри отсчёта, проверяем и повторное чтение после срока.
+            $params = New-TempSessionCase $Name 599
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            $params.Com.lateClient = @{ id = 154; base = 'erp_temp_test'; app = '1CV8C'; user = 'Late'; host = 'pc4' }
+            $params.Com.terminateDelayReads = 2
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            $log = $r.ComLog -join ' '
+            Check ($r.Questions.Count -eq 0) 'задан вопрос без оператора'
+            Check ($log -match 'sessionsDenied=1 deniedFromSec=(59[8-9]|60[0-2]) .*TerminateSession 4 .*TerminateSession 7 .*TerminateSession 154 .*Designer /LoadCfg .*sessionsDenied=0 ') 'порядок предупреждения, отключения сеансов и открытия входа'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession ' }).Count -eq 3) 'лишняя команда завершения'
+            Check (@($r.ComState.sessions).Count -eq 1 -and $r.ComState.sessions[0].id -eq 5) 'нарушены границы базы'
+            Check (-not $r.ComState.bases.erp_temp_test.sessionsDenied) 'вход остался закрытым'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-unattended-designer'
+        Text = 'в явном режиме предупреждения отключаются оставшиеся и вновь вошедшие конфигураторы только выбранной базы'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            $params.Com.sessions[0].app = 'Designer'
+            $params.Com.lateClient = @{ id = 155; base = 'erp_temp_test'; app = 'Designer'; user = 'Late'; host = 'pc4' }
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check (($r.ComLog -join ' ') -match 'sessionsDenied=1 .*TerminateSession 4 .*TerminateSession 7 .*TerminateSession 155 .*Designer /DumpCfg .*Designer /LoadCfg .*sessionsDenied=0 ') 'сеансы конфигуратора закрыты вне предупреждения'
+            Check (-not $r.Questions.Count -and @($r.ComState.sessions).Count -eq 1 -and $r.ComState.sessions[0].id -eq 5) 'лишний вопрос или нарушены границы базы'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-unattended-error'
+        Text = 'ошибка фонового обновления освобождает вход и сохраняет запрет заданий'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            $params.Fake = @{ designer = @(@{ match = @('/UpdateDBCfg', 'Адаптация'); exit = 1; log = 'Ошибка обновления'; times = 1 }) }
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'RED' 1
+            Check (($r.ComLog -join ' ') -match 'sessionsDenied=1 .*Designer /UpdateDBCfg .*scheduledJobsDenied=1 sessionsDenied=0 ') 'не подтверждено снятие запрета после ошибки'
+            Check (-not $r.ComState.bases.erp_temp_test.sessionsDenied) 'вход остался закрытым'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-unattended-guard'
+        Text = 'неверный адрес или чужая блокировка не дают начать фоновое обновление'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $argsKit = $params.Arguments + ' -OnSessions Warn'
+            foreach ($target in '', ' -ExpectedTestServer fake -ExpectedTestBase wrong_test', ' -ExpectedTestServer other -ExpectedTestBase erp_temp_test') {
+                $params.Arguments = $argsKit + $target
+                $r = Invoke-Script @params
+                Check ($r.ExitCode -ne 0 -and -not $r.Calls.Count -and -not $r.ComLog.Count) 'до проверки цели началась работа с базой'
+            }
+            $params.Arguments = $argsKit + ' -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            $params.Com.bases.erp_temp_test.sessionsDenied = $true
+            $params.Com.bases.erp_temp_test.deniedMessage = 'Обслуживание'
+            $r = Invoke-Script @params
+            Check ($r.ExitCode -ne 0 -and $r.Questions.Count -eq 0 -and ($r.ComLog -join ' ') -notmatch 'TerminateSession|Designer /LoadCfg') 'не остановились при чужом запрете'
+            Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.deniedMessage -eq 'Обслуживание') 'изменён чужой запрет'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-unattended-entry'
+        Text = 'независимое чтение запрета входа без старта прогона и без изменения параметров'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $params.Arguments = '-CheckTestEntry -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            $r = Invoke-Script @params
+            Check ($r.ExitCode -eq 0 -and $r.Output -contains 'TEST_ENTRY_OPEN' -and -not $r.RunDir) 'не подтверждён открытый вход без прогона'
+            $params.Com.bases.erp_temp_test.sessionsDenied = $true
+            $r = Invoke-Script @params
+            Check ($r.ExitCode -ne 0 -and $r.Output -notcontains 'TEST_ENTRY_OPEN' -and -not $r.RunDir) 'пропущен запрет'
+            Check (($r.ComLog -join ' ') -notmatch 'TerminateSession|UpdateInfoBase' -and -not $r.Calls.Count) 'проверка изменила состояние базы'
+        }
+    },
+    @{
         Name = 'gate-temp-sessions-warn'
         Text = '10 минут до закрытия, заданный срок от закрытия и вход сразу после обновления, до проверок'
         Run = {

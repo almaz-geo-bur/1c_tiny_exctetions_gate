@@ -42,6 +42,15 @@ function Get-GhKeyringToken {
     return ([string]$token).Trim()
 }
 
+function Assert-GateExpectedTestTarget {
+    param($Config, [string]$ServerName, [string]$BaseName)
+    # Дополнительная проверка конкретной пары перед запуском. Штатные запреты и привязка к кластеру остаются в силе.
+    if (-not $ServerName -or -not $BaseName -or (Get-Setting $Config 'File' '') -or
+        $ServerName -ine [string](Get-Setting $Config 'Server' '') -or $BaseName -ine [string](Get-Setting $Config 'Base' '')) {
+        throw 'Не подтверждены адрес сервера и имя тестовой базы. Сверьте -ExpectedTestServer и -ExpectedTestBase с профилем.'
+    }
+}
+
 function Get-PlainPassword {
     param([string]$PassFile)
     if ($PassFile -eq 'gh-keyring') { return (Get-GhKeyringToken) }

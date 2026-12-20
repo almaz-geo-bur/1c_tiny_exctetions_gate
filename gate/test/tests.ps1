@@ -735,10 +735,10 @@ $gitBootstrapAnswers = @(
 
 # Заглушка run.ps1 для «Загрузить из git»: записывает, с каким комплектом её позвали, и итог прогона - всё загрузилось.
 $gitRunStub = @'
-param([string]$Kit = '', [string]$GitCardWatchFile = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '', [switch]$FullCheckConfig)
+param([string]$Kit = '', [string]$GitCardWatchFile = '', [string]$KitSource = '', [string]$KitBranch = '', [string]$ActionsDir = '', [string]$Config = '', [string]$UiChannel = '', [string]$OnNotGreen = '', [string]$OnSessions = '', [switch]$FullCheckConfig, [string]$ExpectedTestServer = '', [string]$ExpectedTestBase = '')
 $dir = Join-Path $PSScriptRoot ('runs\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
-$lines = @(('Kit=' + $Kit), ('KitSource=' + $KitSource), ('KitBranch=' + $KitBranch), ('ActionsFrom=' + $ActionsDir), ('OnNotGreen=' + $OnNotGreen), ('OnSessions=' + $OnSessions), ('FullCheckConfig=' + $FullCheckConfig))
+$lines = @(('Kit=' + $Kit), ('KitSource=' + $KitSource), ('KitBranch=' + $KitBranch), ('ActionsFrom=' + $ActionsDir), ('OnNotGreen=' + $OnNotGreen), ('OnSessions=' + $OnSessions), ('FullCheckConfig=' + $FullCheckConfig), ('Expected=' + $ExpectedTestServer + '/' + $ExpectedTestBase))
 $items = @()
 if ($Kit) {
     foreach ($sub in @(Get-ChildItem -LiteralPath $Kit -Directory | Sort-Object Name)) { $lines += ('dir=' + $sub.Name) }
@@ -1493,13 +1493,22 @@ function Original-Save-ProcessWindows {
             Check (-not $mixed.ComState.bases.erp_temp_test.sessionsDenied) 'свой запрет входа не снят'
             Check-Step $mixed 'Действия после обновления' 'OK'
 
+            # Для отдельного пакета действий в фоновом режиме тоже требуется десятиминутный отсчёт.
+            $code = [IO.File]::ReadAllText($runScript).Replace('function Get-TestLockTime { Get-Date }', 'function Get-TestLockTime { (Get-Date).AddSeconds(601) }')
+            [IO.File]::WriteAllText($runScript, $code, $utf8Bom)
+            $warn = Invoke-Script -Sandbox $sb -Arguments '-ActionsDir actions -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test' -Com $com
+            Check-Common $warn
+            Check-Step $warn 'Действия после обновления' 'OK'
+            $log = @($warn.ComLog | Select-Object -Skip $mixed.ComLog.Count) -join ' '
+            Check ($log -match 'sessionsDenied=1 deniedFromSec=(59[8-9]|60[0-2]) .*TerminateSession 4 .*sessionsDenied=0 ' -and -not $warn.Questions.Count) 'не подтверждено предупреждение перед действиями'
+
             # Если все действия в регистре уже отмечены, то даже Terminate не должен закрыть вход.
             $null = Add-InboxFile $sb 'Печать.epf'
             $com.bases.erp_temp_test.doneActions = @('20000101-01-Тест')
             $again = Invoke-Script -Sandbox $sb -Arguments ($argsKit + ' -ActionsDir actions -OnSessions Terminate') -Com $com
             Check-Common $again
             Check (@($again.ComState.sessions).Count -eq 2) 'повтор действий завершил сеанс'
-            Check (@($again.ComLog | Select-Object -Skip @($mixed.ComLog).Count | Where-Object { $_ -match 'sessionsDenied=1' }).Count -eq 0) 'при повторе действий вход закрылся'
+            Check (@($again.ComLog | Select-Object -Skip @($warn.ComLog).Count | Where-Object { $_ -match 'sessionsDenied=1' }).Count -eq 0) 'при повторе действий вход закрылся'
         }
     },
     @{
@@ -7934,6 +7943,38 @@ $card.use = 'Отключена'
             }
             $loaded = Read-GitStateFile $sb
             Check ($loaded.commit -eq $accepted -and -not $loaded.pendingCommit) 'после загрузки state.json не на принятом коммите'
+        }
+    },
+    @{
+        Name = 'git-temp-sessions-unattended-import'
+        Text = 'фоновый импорт сверяет адрес и коммит и передаёт режим предупреждения только дочерней проверке'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $boot = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = (New-GitDumps) } -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $head = (Read-GitStateFile $sb).pendingCommit
+            $merged = New-GhCommit -Gh $gh -Parent $head -Changes @([pscustomobject]@{ Path = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'; Bytes = $utf8.GetBytes('Процедура Д2() КонецПроцедуры') }) -Message 'изменение'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $merged
+            [IO.File]::WriteAllText((Join-Path $sb 'run.ps1'), $gitRunStub, $utf8Bom)
+            $cmd = '-GitImport -GitUnattended -GitWarnSessions -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            foreach ($parameters in $cmd, ($cmd.Replace(' fake ', ' other ') + ' -GitCommit ' + $merged), ($cmd + ' -GitCommit ' + $merged + ' -GitProd')) {
+                Reset-FakeState $sb
+                $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments $parameters -Fake @{ dumps = (New-GitDumps) } -Com $com
+                Check ($r.ExitCode -ne 0 -and -not $r.Calls.Count -and -not $r.RunDir) 'допущены противоречивые параметры'
+            }
+            Reset-FakeState $sb
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments ($cmd + ' -GitCommit ' + $head) -Fake @{ dumps = (New-GitDumps) } -Com $com
+            Check ($r.ExitCode -eq 0 -and -not $r.RunDir) 'загружена сдвинувшаяся ветка'
+            Reset-FakeState $sb
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments ($cmd + ' -GitCommit ' + $merged) -Fake @{ dumps = (New-GitDumps) } -Com $com
+            Check ($r.ExitCode -eq 0 -and $r.RunDir -and $r.Questions.Count -eq 0) 'не началась проверка без вопросов'
+            if ($r.RunDir) {
+                $stub = [IO.File]::ReadAllText((Join-Path $r.RunDir 'stub.txt'))
+                Check ($stub -match 'OnSessions=Warn' -and $stub -match 'Expected=fake/erp_temp_test' -and $stub -match 'OnNotGreen=Keep') 'утеряна привязка цели или предупреждение'
+            }
         }
     },
     @{
