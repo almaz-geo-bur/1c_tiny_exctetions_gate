@@ -10287,6 +10287,31 @@ exit 0
         }
     },
     @{
+        Name = 'selfcheck-time-markers'
+        Text = 'Время в 12-часовом формате не меняет результат сравнения самопроверки'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'run.ps1'), [ref]$null, [ref]$null)
+            $code = $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $n.Name -in @('Compare-SelfCheck','Format-SelfCheckText')}, $false)
+            foreach ($fn in $code) { . ([scriptblock]::Create($fn.Extent.Text)) }
+            $ref = Join-Path $sb 'ref.txt'
+            $legacy = '[ВНИМАНИЕ] Запись копии :: от N/N/N <время> AM недоступна'
+            $next = '[ВНИМАНИЕ] Запись копии :: от 1/2/2026 1:05:11 PM недоступна'
+            Set-Content -LiteralPath $ref -Value $legacy -Encoding UTF8
+            $cmp = Compare-SelfCheck @($next) $ref
+            Check ($cmp.NewWarnings.Count -eq 0) 'PM после обеда не должен менять утреннюю запись эталона'
+            Set-Content -LiteralPath $ref -Value $legacy.Replace(' AM',' PM') -Encoding UTF8
+            $cmp = Compare-SelfCheck @($next.Replace(' PM',' AM'), $next.Replace('1:05:11 PM','13:05:11'),
+                $next.Replace('недоступна','отменена'), $next.Replace('ВНИМАНИЕ','ОШИБКА')) $ref
+            Check ($cmp.NewWarnings.Count -eq 1 -and $cmp.NewWarnings[0].Contains('отменена')) 'Изменившаяся причина должна остаться'
+            Check ($cmp.NewErrors.Count -eq 1) 'Повышение уровня до ошибки должно остаться'
+            Check ((Format-SelfCheckText ('1:02:03' + [char]0x202F + 'pm.')) -ceq '<время>.') 'Узкий пробел в метке времени'
+            Check ((Format-SelfCheckText 'AM и PM, 01:02:03 PMCode') -ceq 'AM и PM, <время> PMCode') 'Слова вне метки времени сохраняются'
+        }
+    },
+    @{
         Name = 'diagnostics-cross-extension'
         Text = 'Вызов из соседнего расширения требует подтверждения модуля, экспорта и контекста'
         Run = {
