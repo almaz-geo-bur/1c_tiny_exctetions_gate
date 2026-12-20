@@ -6251,6 +6251,14 @@ if ($Tests) { $RunDir = Join-Path (Resolve-RootPath 'tests-runs') ('{0}-{1}' -f 
 # ** Хлебников С.Ю. 20261120 Замеры одной группы самопроверки (-SelfCheckGroup) - в selfcheck-runs: имя папки - время запуска.
 if ($SelfCheckGroup) { $RunDir = Join-Path (Resolve-RootPath 'selfcheck-runs') $runId }
 if ($Tests -or $SelfCheckGroup) { New-Item -ItemType Directory -Path $RunDir -Force | Out-Null }
+$exchangeDir = ''
+if (-not ($Tests -or $SelfCheckGroup)) {
+    $exchangeDir = Get-GateExchangeDir $cfg
+    if ($exchangeDir) {
+        # До публикации нового итога на другом компьютере нельзя использовать предыдущий.
+        [IO.File]::WriteAllText((Join-Path $exchangeDir ($runId + '.pending')), $runId)
+    }
+}
 $script:RunLogPath = Join-Path $RunDir 'run.log'
 if ($UiChannel) { Send-UiEvent @{ kind = 'run-log'; text = $script:RunLogPath } }
 $script:Steps = New-Object System.Collections.Generic.List[object]
@@ -11872,6 +11880,7 @@ function Write-RunSummary {
         runId       = $runId
         baseKey     = $baseKey
         server      = $script:Server
+        targetDigest = if ($script:Base -and $script:ClusterBasePins.ContainsKey($script:Base)) { Get-GateTargetDigest $script:ClusterBasePins[$script:Base] } else { '' }
         verificationId = $VerificationId
         erpChecksComplete = [bool]$erpChecksComplete
         checkedExtensionNames = if ($processingOnly -or $SkipChecks -or -not (Get-Setting $cfg 'RunCheckConfig' $true)) {
@@ -11926,6 +11935,10 @@ function Write-RunSummary {
     }
     [System.IO.File]::WriteAllLines((Join-Path $RunDir 'summary.txt'), $text.ToArray(), $Utf8Bom)
     Save-RunState
+    if ($exchangeDir -and $script:VerifiedActionPackage) {
+        try { Save-GateExchangeAction $exchangeDir $RunDir $script:VerifiedActionPackage }
+        catch { Write-RunLog ("Не передан исполнитель действий на другой компьютер. " + $_.Exception.Message) }
+    }
 }
 
 # Итог пишется сразу: вопрос про комплект может ждать ответа сколько угодно.

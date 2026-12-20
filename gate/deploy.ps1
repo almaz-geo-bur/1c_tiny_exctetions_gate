@@ -3410,6 +3410,75 @@ function Test-ActionCarryoverSnapshotMatch {
     return $true
 }
 
+function Sync-GateRunHistory {
+    # Git даёт исходные файлы отчёта. Из общей папки берём только исполнитель с подтверждённым SHA-256.
+    param($Gh, [string]$Branch, [string]$Directory, [string]$Runs, [string]$Base, [string[]]$Servers)
+    $null = [IO.Directory]::CreateDirectory($Runs)
+    $local = ''
+    foreach ($f in @(Get-ChildItem -LiteralPath $Runs -Directory -ErrorAction Stop | Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name -Descending)) {
+        $path = Join-Path $f.FullName 'verdict.json'
+        if (-not [IO.File]::Exists($path)) { continue }
+        $v = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+        if ((Get-JsonValue $v 'baseKey' '') -ieq $Base -and (Get-JsonValue $v 'server' '') -in $Servers) {
+            $local = $f.Name
+            break
+        }
+    }
+    $tip = (Get-GhHead $Gh $Branch).Sha
+    if (-not $tip) { throw 'Не найдена ветка с итогами прогонов.' }
+    $dirs = @(Get-GhTreeEntries $Gh ($tip + ':runs') | Where-Object {
+        $_.Type -eq 'tree' -and $_.Path -match '^\d{8}-\d{6}$' -and $_.Path -cgt $local
+    } | Sort-Object Path -Descending)
+    $latest = $local
+    $batch = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in $dirs) {
+        $files = Get-GhFiles $Gh $entry.Sha
+        if (-not $files.ContainsKey('verdict.json')) { continue }
+        $data = Get-GhBlob $Gh $files['verdict.json']
+        $v = [Text.Encoding]::UTF8.GetString($data).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        if ((Get-JsonValue $v 'baseKey' '') -ine $Base -or (Get-JsonValue $v 'server' '') -notin $Servers) { continue }
+        if ($v.runId -cne $entry.Path -or $v.verdict -notin @('RED','YELLOW','GREEN')) { throw 'Повреждён отчёт о прогоне.' }
+        if (-not $batch.Count) { $latest = $entry.Path }
+        $proof = Get-JsonValue $v 'verifiedActions' $null
+        $batch.Add([pscustomobject]@{ Id = $entry.Path; Files = $files; Data = $data; Actions = $proof })
+        # Проверки «как есть» идут вслед за загрузкой. Нужен также её проверенный исполнитель.
+        if ($null -ne $proof -or (Get-JsonValue $v 'kit' '') -or (Get-JsonValue $v 'requestedActionIds' @())) { break }
+    }
+    $pending = Get-ChildItem -LiteralPath $Directory -Filter '*.pending' -File -ErrorAction Stop |
+        Where-Object { $_.BaseName -match '^\d{8}-\d{6}$' -and $_.BaseName -cgt $latest } | Sort-Object Name -Descending | Select-Object -First 1
+    if ($pending) { throw ("Итог прогона {0} ещё не опубликован. Дождитесь публикации, прежний результат не использую." -f $pending.BaseName) }
+    # Прежнюю загрузку переносим первой. Обрыв не должен сделать доступным новый итог без действий.
+    foreach ($item in @($batch | Sort-Object Id)) {
+        $dest = Join-Path $Runs $item.Id
+        if (Test-Path -LiteralPath $dest) { throw ("Уже есть локальная папка {0}. Проверьте незавершённый или одноимённый прогон." -f $item.Id) }
+        $stage = Join-Path $Runs ('.receive-' + [guid]::NewGuid().ToString('N'))
+        $null = [IO.Directory]::CreateDirectory($stage)
+        try {
+            [IO.File]::WriteAllBytes((Join-Path $stage 'verdict.json'), $item.Data)
+            if ($null -ne $item.Actions) {
+                $sum = [string]$item.Actions.sha256
+                if ($sum -notmatch '^[A-F0-9]{64}$') { throw 'Нет контрольной суммы действий.' }
+                $null = [IO.Directory]::CreateDirectory((Join-Path $stage 'actions'))
+                $epf = Join-Path $stage 'actions\ДействияПослеОбновления.epf'
+                [IO.File]::Copy((Join-Path $Directory ($sum + '.epf')), $epf)
+                if ((Get-FileHash -LiteralPath $epf -Algorithm SHA256).Hash -ine $sum) { throw 'Не совпадает контрольная сумма исполнителя действий.' }
+            }
+            foreach ($name in 'unittests.txt','coverage.txt','summary.txt','report.txt','actions/params.txt') {
+                if (-not $item.Files.ContainsKey($name)) { continue }
+                $file = Join-Path $stage $name
+                $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+                [IO.File]::WriteAllBytes($file, (Get-GhBlob $Gh $item.Files[$name]))
+            }
+            [IO.Directory]::Move($stage,$dest)
+        } finally {
+            if ((Split-Path -Parent $stage) -eq $Runs.TrimEnd('\') -and (Split-Path -Leaf $stage) -match '^\.receive-[0-9a-f]{32}$' -and [IO.Directory]::Exists($stage)) {
+                Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop
+            }
+        }
+    }
+    return $latest
+}
+
 function Find-CarryoverVerifiedActions {
     param(
         [string]$RunsRoot,
@@ -3419,7 +3488,9 @@ function Find-CarryoverVerifiedActions {
         [string]$TempBase,
         [string]$Server,
         [string]$ActionsRegister,
-        [string]$HistoryRegister
+        [string]$HistoryRegister,
+        [hashtable]$ExchangeSettings,
+        [string]$TempIdentity
     )
     if ($null -eq $LastRun -or $null -eq $LastVerdict -or -not $RunsRoot -or -not (Test-Path -LiteralPath $RunsRoot)) { return $null }
     if ($null -ne (Get-JsonValue $LastVerdict 'verifiedActions' $null)) { return $null }
@@ -3442,8 +3513,8 @@ function Find-CarryoverVerifiedActions {
         $cb = [string](Get-JsonValue $cv 'baseKey' '')
         if ($cb -and $TempBase -and $cb -ine $TempBase) { continue }
         $cs = [string](Get-JsonValue $cv 'server' '')
-        if ($cs -and $Server -and $cs -ine $Server) { continue }
-        if ($cs -and $lastServer -and $cs -ine $lastServer) { continue }
+        $crossHost = ($cs -and (($Server -and $cs -ine $Server) -or ($lastServer -and $cs -ine $lastServer)))
+        if ($crossHost -and (-not $TempIdentity -or $null -eq $ExchangeSettings -or $cs -notin @(Get-Setting $ExchangeSettings 'GateExchangeServers' @()))) { continue }
 
         $cva = Get-JsonValue $cv 'verifiedActions' $null
         $cReq = @(Get-JsonValue $cv 'requestedActionIds' @() | Where-Object { $_ })
@@ -3454,6 +3525,7 @@ function Find-CarryoverVerifiedActions {
             if ([string](Get-JsonValue $cv 'kit' '') -ne '') { return $null }
             continue
         }
+        if ($crossHost) { Assert-GateRunServer $ExchangeSettings $cv $vf $TempIdentity }
         if ([string](Get-JsonValue $cv 'kitDecision' '') -in @('rolledBack', 'rollbackFailed')) { return $null }
         $failedActionSteps = @(Get-JsonValue $cv 'steps' @() | Where-Object { $_ -and [string](Get-JsonValue $_ 'status' '') -ceq 'FAIL' -and [string](Get-JsonValue $_ 'name' '') -ceq 'Действия после обновления' })
         if ($failedActionSteps.Count -gt 0) { return $null }
@@ -9160,11 +9232,13 @@ if ($ErpUpdateTemp -or $ErpUpdateProd) {
     . (Join-Path $Root 'erp-update.ps1')
     try { $deployGuard = [IO.File]::Open((Join-Path $deployRoot 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch { throw 'Каталог обновлений занят или недоступен. Обновление ERP не начато.' }
+    $erpGuard = $null
     try {
+        $erpGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
         if (Test-Path -LiteralPath (Join-Path $deployRoot 'prepared.json')) { throw 'Сначала завершите или отмените подготовленное обновление.' }
         $erpCode = if ($ErpUpdateTemp) { Invoke-ErpUpdateTemp -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended } else { Invoke-ErpUpdateProd -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended }
     }
-    finally { $deployGuard.Dispose() }
+    finally { if ($null -ne $erpGuard) { $erpGuard.Dispose() }; $deployGuard.Dispose() }
     Set-DeployReportResult $(if ($erpCode -ne 0) { 'failed' } else { 'completed' })
     exit $erpCode
 }
@@ -9202,7 +9276,10 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         exit 0
     }
     Write-UiSection ("ЗАГРУЗИТЬ ИЗ GIT В {0} ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch)
-    $gitCode = Invoke-GitImport -Setup $gitSetup -State $gitState -Unattended:$GitUnattended -ExpectCommit $GitCommit
+    $importGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
+    try {
+        $gitCode = Invoke-GitImport -Setup $gitSetup -State $gitState -Unattended:$GitUnattended -ExpectCommit $GitCommit
+    } finally { if ($null -ne $importGuard) { $importGuard.Dispose() } }
     $importOutcome = [string]$script:GitImportLast.outcome
     $importNote = $script:GitImportLast.note
     if ($script:DeployBranchOutcome -eq 'cancelled') {
@@ -9416,14 +9493,33 @@ if ($writeRun) {
 }
 $script:DeployReportDeferred = $true
 $script:DeployReportOutcome = 'cancelled'   # штатная остановка конвейера тоже выполняет finally
+$exchangeGuard = $null
+$exchangeDir = ''
+$tempIdentity = ''
 try {
+if ($writeRun -and -not $CancelPrepared) {
+    $exchangeDir = Get-GateExchangeDir $cfg
+    $exchangeGuard = Enter-GateTransfer $exchangeDir
+}
 $prepared = Read-PreparedState
+if ($exchangeDir -and -not ($Rollback -or $Resume -or $ApplyPrepared)) {
+    Write-Line 'Сверяю прогоны тестовой базы на других компьютерах...' 'Cyan'
+    . (Join-Path $Root 'github.ps1')
+    $historyRepo = [string](Get-Setting $cfg 'RunFilesRepo' '')
+    $historyBranch = [string](Get-Setting $cfg 'RunFilesBranch' 'gate-runs')
+    $historyGh = New-GhContext -Repo $historyRepo -Token ([string](Get-PlainPassword ([string](Get-Setting $cfg 'GitHubTokenPassFile' '')))).Trim()
+    $historyId = Sync-GateRunHistory $historyGh $historyBranch $exchangeDir $runsRoot $script:TempBase @(Get-Setting $cfg 'GateExchangeServers' @())
+    if ($historyId) { Write-Line ("Последний прогон тестовой базы после сверки: {0}" -f $historyId) 'Cyan' }
+}
 $deployTarget = $null
 if ($writeRun -and (-not $CancelPrepared -or $null -ne $prepared)) {
     $deployLink = Connect-ClusterAgent
     $deployTarget = Get-BaseInfo $deployLink $script:ProdBase $script:ProdUser $script:ProdPassword
     if ($null -ne $prepared) { Assert-DeployRecordTarget $prepared $deployTarget.Identity $preparedPath }
-    if (-not $CancelPrepared) { $null = Get-BaseInfo $deployLink $script:TempBase $script:TempUser $script:TempPassword }
+    if (-not $CancelPrepared) {
+        $checkedTempTarget = Get-BaseInfo $deployLink $script:TempBase $script:TempUser $script:TempPassword
+        $tempIdentity = [string]$checkedTempTarget.Identity
+    }
 }
 
 if ($CancelPrepared) {
@@ -10229,7 +10325,7 @@ else {
     if (-not $Resume -and -not $ApplyPrepared) {
         $actionsRun = $lastRun
         $actionsVerdict = $lastVerdict
-        $carryoverActions = Find-CarryoverVerifiedActions -RunsRoot $runsRoot -LastRun $lastRun -LastVerdict $lastVerdict `
+        $carryoverActions = Find-CarryoverVerifiedActions -ExchangeSettings $cfg -TempIdentity $tempIdentity -RunsRoot $runsRoot -LastRun $lastRun -LastVerdict $lastVerdict `
             -DeployExtensions $deployExtensions -TempBase $script:TempBase -Server $script:Server `
             -ActionsRegister ([string](Get-Setting $cfg 'ActionsRegister' '')) -HistoryRegister ([string](Get-Setting $cfg 'HistoryRegister' ''))
     }
@@ -10936,7 +11032,9 @@ else {
     }
     if ($null -ne $lastVerdict) {
         $checkedServer = [string](Get-JsonValue $lastVerdict 'server' '')
-        if ($checkedServer -and $checkedServer -ine $script:Server) { throw 'Прогон выполнен на другом сервере.' }
+        if ($checkedServer) {
+            Assert-GateRunServer $cfg $lastVerdict (Join-Path $lastRun.FullName 'verdict.json') $tempIdentity
+        }
         if ($selected.Count -and $lastVerdict.PSObject.Properties['checkedExtensionNames']) {
             $scope = @($lastVerdict.checkedExtensionNames)
             foreach ($targetEntry in $selected) {
@@ -13502,6 +13600,7 @@ catch {
 }
 finally {
     Clear-ActiveDeployMarker
+    if ($null -ne $exchangeGuard) { $exchangeGuard.Dispose() }
     if ($null -ne $deployGuard) { $deployGuard.Dispose() }
     if ($script:UseIbcmdMetaIb -and $script:MetaIbNeedsSync -and -not $UiStopState.Stopping -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {
         try {

@@ -174,3 +174,88 @@ function Format-ClusterSession {
     if ($computer) { $text += (", компьютер {0}" -f $computer) }
     return $text
 }
+
+# Один каталог на пару «сервер и тестовая база», независимо от компьютера оператора.
+function Get-GateExchangeDir {
+    param([hashtable]$Settings)
+    $dir = [string](Get-Setting $Settings 'GateExchangeDir' '')
+    if (-not $dir) { return '' }
+    $target = [string](Get-Setting $Settings 'GateExchangeBase' '')
+    $hosts = @(Get-Setting $Settings 'GateExchangeServers' @())
+    if (-not $target -or -not $hosts.Count -or -not [IO.Path]::IsPathRooted($dir)) {
+        throw 'Для общей папки гейта укажите полный путь, тестовую базу и допустимые имена сервера.'
+    }
+    if ($target -ine [string](Get-Setting $Settings 'Base' '')) { return '' }
+    if ($hosts -notcontains [string](Get-Setting $Settings 'Server' '')) {
+        throw 'Сервер тестовой базы не совпадает с настройкой общей папки гейта.'
+    }
+    return $dir
+}
+
+function Enter-GateTransfer {
+    param([string]$Directory)
+    if (-not $Directory) { return $null }
+    # Важен открытый дескриптор SMB, а не наличие файла. Удалять файл при завершении нельзя.
+    try {
+        return [IO.File]::Open((Join-Path $Directory 'transfer.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+    }
+    catch {
+        throw "Занят общий каталог гейта или нет доступа к нему ($Directory). Дождитесь окончания обновления или загрузки из Git. Операция не начата."
+    }
+}
+
+function Save-GateExchangeAction {
+    param([string]$Directory, [string]$RunDirectory, $Package)
+    if (-not $Directory -or $null -eq $Package) { return }
+    $hash = ([string]$Package.sha256).ToUpperInvariant()
+    if ($hash -cnotmatch '^[A-F0-9]{64}$') { throw 'Не задана контрольная сумма проверенных действий.' }
+    $path = Join-Path $Directory ($hash + '.epf')
+    if (-not [IO.File]::Exists($path)) {
+        $tmp = Join-Path $Directory ([guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            [IO.File]::Copy((Join-Path $RunDirectory 'actions\ДействияПослеОбновления.epf'), $tmp)
+            if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -cne $hash) { throw 'Не совпадает контрольная сумма действий.' }
+            [IO.File]::Move($tmp,$path)
+        } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+    }
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $hash) { throw 'В общей папке другая контрольная сумма действий.' }
+}
+
+function Get-GateTargetDigest {
+    param([string]$Identity)
+    if (-not $Identity) { return '' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Identity))).Replace('-','') }
+    finally { $sha.Dispose() }
+}
+
+function Assert-GateRunServer {
+    param([hashtable]$Settings, $Verdict, [string]$VerdictPath, [string]$Identity)
+    $source = [string]$Verdict.server
+    $server = [string]$Settings.Server
+    $proof = ''
+    if ($Verdict.PSObject.Properties['targetDigest']) { $proof = [string]$Verdict.targetDigest }
+    if ($server -ieq $source) {
+        if ($proof -and $proof -ine (Get-GateTargetDigest $Identity)) { throw 'Изменилась регистрация проверенной базы.' }
+        return
+    }
+    # Совпадения IP, имени базы или настроенного псевдонима недостаточно.
+    $hosts = @(Get-Setting $Settings 'GateExchangeServers' @())
+    $pin = [string](Get-Setting $Settings 'GateExchangeTarget' '')
+    if (-not $source -or $source -notin $hosts -or $server -notin $hosts -or
+        $pin -notmatch '^[A-F0-9]{64}$' -or $pin -ine (Get-GateTargetDigest $Identity) -or
+        [string]$Settings.Base -ine [string](Get-Setting $Settings 'GateExchangeBase' '') -or
+        $Verdict.baseKey -ine $Settings.Base -or -not $Verdict.checkedState.ok -or $Verdict.checkedState.base -ine $Settings.Base) {
+        throw 'Прогон выполнен на другом сервере. Регистрация тестовой базы не подтверждена.'
+    }
+    if ($proof) {
+        if ($proof -ine $pin) { throw 'Прогон выполнен на другой регистрации тестовой базы.' }
+        return
+    }
+    # Только для итогов, полученных до появления targetDigest, сверяем исходный файл целиком.
+    $earlier = Get-Setting $Settings 'GateExchangeEarlier' @{}
+    $expected = [string]$earlier[[string]$Verdict.runId]
+    if ($expected -notmatch '^[A-F0-9]{64}$' -or (Get-FileHash -LiteralPath $VerdictPath -Algorithm SHA256).Hash -ine $expected) {
+        throw 'Прогон выполнен на другом сервере. Нет подтверждения для этого файла итога.'
+    }
+}
