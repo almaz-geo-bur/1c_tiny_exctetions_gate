@@ -74,7 +74,12 @@ function Assert-ClusterAliasBinding {
     if (($comClusterId -and [guid]$comClusterId -ne $clusterId) -or ($comBaseId -and [guid]$comBaseId -ne $baseId)) {
         throw 'UUID цели, полученный через COM, отличается от привязки.'
     }
-    $ras = '{0}:{1}' -f $server.Host, $binding.RasPort
+    $rasHost = $server.Host
+    if ($binding.ContainsKey('RasOnLocalhost')) {
+        if ($binding.RasOnLocalhost -isnot [bool]) { throw 'RasOnLocalhost должен иметь значение $true или $false.' }
+        if ($binding.RasOnLocalhost) { $rasHost = '127.0.0.1' }
+    }
+    $ras = '{0}:{1}' -f $rasHost, $binding.RasPort
     $clusters = @(Get-GateRacRecords $Link.RacPath @('cluster','list',$ras) |
         Where-Object { $_['host'] -ieq $Cluster.HostName -and [int]$_['port'] -eq $port })
     if ($clusters.Count -ne 1 -or [guid]$clusters[0]['cluster'] -ne $clusterId) { throw 'RAS не подтвердил зарегистрированный кластер для псевдонима.' }

@@ -10389,6 +10389,21 @@ exit 0
         }
     },
     @{
+        Name = 'gate-temp-cluster-alias-rejected'
+        Text = 'При неверной привязке кластера гейт не начинает загрузку даже с OnSessions Continue'
+        Run = {
+            param($Name)
+            $pin = @{ Alias = 'fake'; Host = 'other.invalid'; RasOnLocalhost = $true; RasPort = 51545 }
+            $sb = New-Sandbox $Name -Config @{ File = ''; Server = 'fake'; Base = 'erp_temp_test'; ClusterAliasBinding = $pin }
+            Use-ErpFakeAgent $sb
+            $file = Add-InboxFile $sb 'erp_temp_Адаптация_20261220.cfe'
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep -OnSessions Continue' -f $file) -Com (New-ComState)
+            Check (-not $r.TimedOut -and $r.ExitCode -ne 0) 'ожидалась остановка при несовпадении привязки'
+            Check ((($r.Output -join ' ') + $r.Stderr) -match 'привязки псевдонима') 'нет причины отказа'
+            Check ((Get-Calls $r @('/LoadCfg')).Count -eq 0) 'началась загрузка без подтверждения кластера'
+        }
+    },
+    @{
         Name = 'gate-temp-sessions-lock-1h'
         Text = 'блокировка тестовой базы по умолчанию ставится на 1 час даже при SessionLockHours = 2, сеанс temp завершается, блокировка снимается в конце'
         Run = {
