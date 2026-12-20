@@ -7189,6 +7189,15 @@ function Get-GitCardProof {
                 ($HeadFiles['actions/' + $proof.Action + '.bsl'] -ceq $proof.ActionBlob -or
                  $HeadFiles['actions/archive/' + $proof.Action + '.bsl'] -ceq $proof.ActionBlob)) { return 'retired' }
         }
+        elseif ($proof.ContainsKey('ArchivedFileHash')) {
+            # Проверенная архивная копия без записи о действии. Основную папку исключать нельзя.
+            if ($Row.deleted -is [bool] -and $Row.deleted -and $Row.use -ceq 'Отключена' -and
+                $ref -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -and
+                $folder -ceq ($Row.objectName + '~' + $ref.Substring(0,8)) -and
+                $Row.fileHash -cmatch '^sha256:[0-9a-f]{64}$' -and $Row.fileHash -ceq $proof.ArchivedFileHash) {
+                return 'retired'
+            }
+        }
         elseif ($loaded) { return 'registered' }
     }
     return ''
