@@ -121,6 +121,10 @@ param(
     # С -GitImport: без человека (ночной прогон): правки temp - веткой и pull request, temp не трогается;
     # правок нет и main ушёл вперёд - прогон гейта с ним без вопросов (-OnNotGreen Keep).
     [switch]$GitUnattended,
+    # Отдельный режим предупреждения. Адрес и полный коммит фиксирует вызывающая сторона.
+    [switch]$GitWarnSessions,
+    [string]$ExpectedTestServer = '',
+    [string]$ExpectedTestBase = '',
     # С -GitImport: грузить только этот коммит main (полный SHA); main уже другой - не грузить.
     [string]$GitCommit = '',
     # ** Хлебников С.Ю. 20261211 Передать -FullUnitTests, -FullCheckConfig и -UnitTestWorkers в дочерний run.ps1 (например, из ночного прогона).
@@ -1195,6 +1199,14 @@ if ($NsiCleanup) {
     }
 }
 # ** Хлебников С.Ю. 20261217 конец
+if ($GitWarnSessions -or $PSBoundParameters.ContainsKey('ExpectedTestServer') -or $PSBoundParameters.ContainsKey('ExpectedTestBase')) {
+    $allowed = @('GitImport','GitUnattended','GitCommit','GitWarnSessions','ExpectedTestServer','ExpectedTestBase',
+        'FullUnitTests','FullCheckConfig','UnitTestWorkers','Config','UiChannel','ParentOperationId','OperationContext')
+    if (-not ($GitWarnSessions -and $GitImport -and $GitUnattended) -or $GitCommit -cnotmatch '^[0-9a-f]{40}$' -or
+        @($PSBoundParameters.Keys | Where-Object { $_ -notin $allowed }).Count) {
+        throw 'Для предупреждения нужен отдельный запуск -GitImport -GitUnattended -GitWarnSessions -GitCommit с полным хешем.'
+    }
+}
 if ($PSBoundParameters.ContainsKey('GitImportMenuTarget')) {
     $fromMenu = $MyInvocation.ScriptName -eq (Join-Path $Root 'run.ps1')
     # После открытия журнала операций deploy.ps1 повторно вызывает себя с теми же параметрами.
@@ -1210,6 +1222,10 @@ if ($Resume) {
 }
 $cfg = Read-DeployConfig
 Assert-GateControlHost $cfg $Root -Deploy
+if ($GitWarnSessions) {
+    Assert-GateExpectedTestTarget $cfg $ExpectedTestServer $ExpectedTestBase
+    if ([string](Get-Setting $cfg 'ExtensionsBranch' 'main') -cne 'main') { throw 'Фоновое предупреждение разрешено только для основной ветки main.' }
+}
 # ** Хлебников С.Ю. 20261124 Один журнал на вызов из меню, CMD или планировщика. Код возврата сохраняется.
 . (Join-Path $Root 'operations.ps1')
 $script:GateOperation = $OperationContext
@@ -8387,7 +8403,10 @@ function Invoke-GitImport {
     # Без человека - как ночной прогон: вопросов нет, комплект остаётся (temp идёт за main, красное видно в итоге).
     if ($Unattended) {
         if ($toLoad.Count -gt 0) { $runArgs += @('-OnNotGreen', 'Keep') }
-        $runArgs += @('-OnSessions', 'Continue')
+        if ($GitWarnSessions) {
+            $runArgs += @('-OnSessions', 'Warn', '-ExpectedTestServer', (& $quote $ExpectedTestServer), '-ExpectedTestBase', (& $quote $ExpectedTestBase))
+        }
+        else { $runArgs += @('-OnSessions', 'Continue') }
     }
     $retiring = Get-GitRetirementCandidates $cards $headFiles
     if ($retiring.Count -and $actionFiles.Count) {
