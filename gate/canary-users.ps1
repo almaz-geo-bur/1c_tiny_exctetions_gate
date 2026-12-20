@@ -60,7 +60,13 @@ function Get-GateCanaryAuthArgs {
         # Формат отдельных аргументов 1cv8c.exe при сборке строки для Start-Process.
         # Строки в кавычках экранируем по правилам командной строки Windows.
         '/N"' + (ConvertTo-CanaryQuotedValue $Profile.Name) + '"'
-        if ($Profile.Mode -eq 'LocalCredential') { $password = Get-LocalGatePassword $Profile.Server $Profile.Base $Profile.Name }
+        if ($Profile.Mode -eq 'LocalCredential') {
+            # В чистом сеансе проверка входа может первой обратиться к хранилищу площадки.
+            if (-not (Get-Command Get-LocalGatePassword -CommandType Function -ErrorAction SilentlyContinue)) {
+                . (Join-Path $PSScriptRoot 'local-credential.ps1')
+            }
+            $password = Get-LocalGatePassword $Profile.Server $Profile.Base $Profile.Name
+        }
         else { $password = Get-PlainPassword $Profile.PassFile }
         if ($Profile.Mode -in @('Password', 'LocalCredential') -and [string]::IsNullOrEmpty($password)) { throw 'Пароль для выбранного пользователя не получен.' }
         if ($password) { '/P"' + (ConvertTo-CanaryQuotedValue $password) + '"' }

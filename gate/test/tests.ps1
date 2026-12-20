@@ -9055,6 +9055,29 @@ if ($env:CI_FAKE_HTTP) {
         }
     },
     @{
+        Name = 'review-gate-priority-canary-local-credential'
+        Text = 'повторный вход в чистом сеансе загружает локальный модуль площадки и требует непустой пароль'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            . (Join-Path $sb 'canary-users.ps1')
+            $localProfile = @{ Mode = 'LocalCredential'; Name = 'LocalCheck'; Server = 'sandbox'; Base = 'test'; PassFile = '' }
+            $helper = Join-Path $sb 'local-credential.ps1'
+            $stub = 'function Get-LocalGatePassword($Server, $Base, $User) { if ("$Server/$Base/$User" -eq "sandbox/test/LocalCheck") { return "fixture" } }'
+            [IO.File]::WriteAllText($helper, $stub, $utf8Bom)
+            $auth = @(Get-GateCanaryAuthArgs $localProfile)
+            Check (($auth -join ' ') -ceq '/WA- /N"LocalCheck" /P"fixture"') 'не подключён локальный модуль площадки'
+            $localProfile.Base = 'other'
+            $failed = $false
+            try { $null = Get-GateCanaryAuthArgs $localProfile } catch { $failed = $_.Exception.Message -like '*Пароль*не получен*' }
+            Check $failed 'принят пустой пароль'
+            Remove-Item -LiteralPath $helper -ErrorAction Stop
+            $failed = $false
+            try { $null = Get-GateCanaryAuthArgs $localProfile } catch { $failed = $_.Exception.Message -like '*local-credential.ps1*' }
+            Check $failed 'при отсутствии модуля вход не остановлен'
+        }
+    },
+    @{
         Name = 'review-gate-priority-canary-order'
         Text = 'именованные входы площадки идут раньше локальных; пароль и доменный токен выбираются по профилю'
         Run = {
