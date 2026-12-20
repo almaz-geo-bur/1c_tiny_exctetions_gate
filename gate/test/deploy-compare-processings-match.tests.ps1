@@ -74,6 +74,32 @@
                     throw ("кейс 5: в строке пропуска не хватает имени, версий или ссылок: '{0}'" -f $skipped5[0])
                 }
 
+                # 5б. 1 действующая в temp (refA) vs 1 Отключена без пометки удаления в prod (refB) с тем же хешем файла -> не пропуск и не обновление.
+                $t5b = [pscustomobject]@{ ObjName='ОбработкаОтклРавн'; Ref=$refA; FileUpdatedAt=''; CardUpdatedAt=''; Version='5.0'; Title='Откл равн'; File='ОбработкаОтклРавн.epf'; Hash='AA-50'; Use='Используется'; Deleted=$false }
+                $p5b = [pscustomobject]@{ ObjName='ОбработкаОтклРавн'; Ref=$refB; FileUpdatedAt=''; CardUpdatedAt=''; Version='5.0'; Title='Откл равн'; File='ОбработкаОтклРавн.epf'; Hash='AA-50'; Use='Отключена'; Deleted=$false }
+                $skipped5b = New-Object System.Collections.Generic.List[string]
+                $res5b = Compare-Processings @{ Items = @($t5b) } @{ Items = @($p5b) } -Skipped $skipped5b
+                if ($res5b.Count -ne 0 -or $skipped5b.Count -ne 0) {
+                    throw ("кейс 5б: отключённая карточка в prod с тем же хешем не должна попадать в пропущенные (res={0}, skip={1})" -f $res5b.Count, $skipped5b.Count)
+                }
+
+                # 5в. Контроль: одинаковый хеш, но в prod карточка помечена на удаление -> остаётся в пропущенных.
+                $p5c = [pscustomobject]@{ ObjName='ОбработкаОтклРавн'; Ref=$refB; FileUpdatedAt=''; CardUpdatedAt=''; Version='5.0'; Title='Откл равн'; File='ОбработкаОтклРавн.epf'; Hash='AA-50'; Use='Отключена'; Deleted=$true }
+                $skipped5c = New-Object System.Collections.Generic.List[string]
+                $res5c = Compare-Processings @{ Items = @($t5b) } @{ Items = @($p5c) } -Skipped $skipped5c
+                if ($res5c.Count -ne 0 -or $skipped5c.Count -ne 1) {
+                    throw ("кейс 5в: помеченная на удаление карточка в prod должна оставаться в пропущенных (res={0}, skip={1})" -f $res5c.Count, $skipped5c.Count)
+                }
+
+                # 5г. Контроль: пустые хеши в обеих базах при Отключена в prod -> остаётся в пропущенных.
+                $t5d = [pscustomobject]@{ ObjName='ОбработкаПустХеш'; Ref=$refA; FileUpdatedAt=''; CardUpdatedAt=''; Version='5.0'; Title='Пустой хеш'; File='ОбработкаПустХеш.epf'; Hash=''; Use='Используется'; Deleted=$false }
+                $p5d = [pscustomobject]@{ ObjName='ОбработкаПустХеш'; Ref=$refB; FileUpdatedAt=''; CardUpdatedAt=''; Version='5.0'; Title='Пустой хеш'; File='ОбработкаПустХеш.epf'; Hash=''; Use='Отключена'; Deleted=$false }
+                $skipped5d = New-Object System.Collections.Generic.List[string]
+                $res5d = Compare-Processings @{ Items = @($t5d) } @{ Items = @($p5d) } -Skipped $skipped5d
+                if ($res5d.Count -ne 0 -or $skipped5d.Count -ne 1) {
+                    throw ("кейс 5г: карточки с пустым хешем должны оставаться в пропущенных (res={0}, skip={1})" -f $res5d.Count, $skipped5d.Count)
+                }
+
                 # 6. 2 действующих дубля в prod -> остаётся в пропущенных с деталями.
                 $p6a = [pscustomobject]@{ ObjName='ДубльАкт'; Ref=$refB; FileUpdatedAt=''; CardUpdatedAt=''; Version='6.0'; Title='Дубль 1'; File='ДубльАкт.epf'; Hash='BB-60'; Use='Используется'; Deleted=$false }
                 $p6b = [pscustomobject]@{ ObjName='ДубльАкт'; Ref=$refExtraActive; FileUpdatedAt=''; CardUpdatedAt=''; Version='6.1'; Title='Дубль 2'; File='ДубльАкт.epf'; Hash='BB-61'; Use='Используется'; Deleted=$false }
@@ -196,6 +222,26 @@
             $folds = @($uiEvents | Where-Object { $_.kind -eq 'fold' -and ([string]$_.text) -match 'Пропущены карточки \(1\)' })
             Check ($folds.Count -eq 1 -and [bool]$folds[0].expanded) 'кат пропущенных карточек должен приходить в @@ui уже раскрытым (expanded=true)'
             Check-OperationDispatch $sb 'status' 'completed' @('ПропущеннаяФорма', '2\.0', '1\.5', 'НЕ войдут в обновление')
+
+            # 7б. Сквозной deploy.ps1 -StatusOnly: отключённая карточка в рабочей с тем же файлом не создаёт пропуск и предупреждение.
+            $sbSame = New-ReportingDeploySandbox ($Name + '-status-same')
+            $tSame = New-PrintProcessing '1.5' $printOld
+            $tSame.objName = 'СовпадающаяФорма'
+            $tSame.title = 'Совпадающая форма'
+            $tSame.ref = '30000000-0000-0000-0000-000000000011'
+            $tSame.use = 'Используется'
+
+            $pSame = New-PrintProcessing '1.5' $printOld
+            $pSame.objName = 'СовпадающаяФорма'
+            $pSame.title = 'Совпадающая форма'
+            $pSame.ref = '40000000-0000-0000-0000-000000000012'
+            $pSame.use = 'Отключена'
+
+            $comSame = New-ComState -TempProcessings @($tSame) -ProdProcessings @($pSame)
+            $rSame = Invoke-Script -Sandbox $sbSame -Script 'deploy.ps1' -Arguments '-StatusOnly' -Com $comSame
+            Check ($rSame.ExitCode -eq 0 -and -not $rSame.TimedOut) ("deploy -StatusOnly (кейс 7б) завершился с кодом {0}" -f $rSame.ExitCode)
+            $outSame = $rSame.Output -join "`n"
+            Check ($outSame -notmatch 'Пропущено карточек' -and $outSame -notmatch 'НЕ войдут в обновление') 'при совпадающем хеше отключённой карточки не должно быть пропуска или предупреждения'
 
             # 10. Сквозной deploy.ps1: EventLogSince через fake COM делает Preselect=$true, когда в prod за окно ЖР не было правок, а в temp файл заменён.
             $sbPre = New-Sandbox ($Name + '-preselect') -Config $deployConfig

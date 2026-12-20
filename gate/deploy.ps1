@@ -3079,6 +3079,14 @@ function Compare-Processings {
                 }
             }
         }
+        elseif ($vendorProcessings -notcontains $item.ObjName -and $itemActive -and $sameNameTempActive.Count -eq 1 -and $sameNameProdActive.Count -eq 0 -and $null -eq $prodItem -and $sameName.Count -eq 1) {
+            $candidateProd = $sameName[0]
+            $claimedByOther = @($TempExport.Items | Where-Object { $_.Ref -eq $candidateProd.Ref -and $_.ObjName -ne $item.ObjName })
+            $candHash = [string](Get-JsonValue $candidateProd 'Hash' '')
+            if ($claimedByOther.Count -eq 0 -and -not [bool](Get-JsonValue $candidateProd 'Deleted' $false) -and $candHash -and $candHash -eq [string]$item.Hash) {
+                continue
+            }
+        }
         $needsSkip = (-not $matchedByActive -and -not $matchedByName) -and (
             $sameNameTempActive.Count -gt 1 -or
             ($sameNameTemp.Count -gt 1 -and -not $itemActive) -or
