@@ -425,3 +425,423 @@ function Get-GateParentDeployMarker {
         return $null
     }
 }
+
+function Initialize-GateNativeLock {
+    if ('GateNativeLock' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class GateChildProcess : IDisposable {
+    private IntPtr _processHandle;
+    private int _exitCode;
+    private bool _exited;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    internal GateChildProcess(int pid, IntPtr processHandle) {
+        Id = pid;
+        _processHandle = processHandle;
+    }
+
+    public int Id { get; private set; }
+    public int ExitCode { get { return _exitCode; } }
+
+    public void WaitForExit() {
+        if (_exited || _processHandle == IntPtr.Zero) { return; }
+        uint wait = WaitForSingleObject(_processHandle, uint.MaxValue);
+        if (wait == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        uint code;
+        if (!GetExitCodeProcess(_processHandle, out code)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        _exitCode = unchecked((int)code);
+        _exited = true;
+    }
+
+    public void Dispose() {
+        if (_processHandle != IntPtr.Zero) {
+            CloseHandle(_processHandle);
+            _processHandle = IntPtr.Zero;
+        }
+    }
+}
+
+public static class GateNativeLock {
+    private const uint DUPLICATE_SAME_ACCESS = 0x00000002;
+    private const uint HANDLE_FLAG_INHERIT = 0x00000001;
+    private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    private const uint STARTF_USESTDHANDLES = 0x00000100;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint FILE_SHARE_DELETE = 0x00000004;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    private const uint FILE_TYPE_DISK = 0x0001;
+    private const uint FILE_TYPE_PIPE = 0x0003;
+    private const int STD_INPUT_HANDLE = -10;
+    private const int STD_OUTPUT_HANDLE = -11;
+    private const int STD_ERROR_HANDLE = -12;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+    private static readonly IntPtr PROC_THREAD_ATTRIBUTE_HANDLE_LIST = new IntPtr(0x00020002);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION {
+        public uint dwFileAttributes;
+        public FILETIME ftCreationTime;
+        public FILETIME ftLastAccessTime;
+        public FILETIME ftLastWriteTime;
+        public uint dwVolumeSerialNumber;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint nNumberOfLinks;
+        public uint nFileIndexHigh;
+        public uint nFileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public uint dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct STARTUPINFOEX {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DuplicateHandle(
+        IntPtr hSourceProcessHandle,
+        IntPtr hSourceHandle,
+        IntPtr hTargetProcessHandle,
+        out IntPtr lpTargetHandle,
+        uint dwDesiredAccess,
+        bool bInheritHandle,
+        uint dwOptions);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetHandleInformation(IntPtr hObject, out uint lpdwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetFileType(IntPtr hFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool InitializeProcThreadAttributeList(
+        IntPtr lpAttributeList,
+        int dwAttributeCount,
+        int dwFlags,
+        ref IntPtr lpSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool UpdateProcThreadAttribute(
+        IntPtr lpAttributeList,
+        uint dwFlags,
+        IntPtr Attribute,
+        IntPtr lpValue,
+        IntPtr cbSize,
+        IntPtr lpPreviousValue,
+        IntPtr lpReturnSize);
+
+    [DllImport("kernel32.dll")]
+    private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFOEX lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    public static IntPtr DuplicateInheritable(SafeFileHandle source) {
+        if (source == null || source.IsInvalid || source.IsClosed) {
+            throw new ArgumentException("Invalid lock handle.");
+        }
+        bool added = false;
+        try {
+            source.DangerousAddRef(ref added);
+            IntPtr cur = GetCurrentProcess();
+            IntPtr dup;
+            if (!DuplicateHandle(cur, source.DangerousGetHandle(), cur, out dup, 0, true, DUPLICATE_SAME_ACCESS)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return dup;
+        }
+        finally {
+            if (added) { source.DangerousRelease(); }
+        }
+    }
+
+    public static void CloseNativeHandle(IntPtr handle) {
+        if (handle != IntPtr.Zero && handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+        }
+    }
+
+    public static bool ClearInheritAndVerifyIdentity(IntPtr handle, string expectedPath) {
+        if (handle == IntPtr.Zero || handle == INVALID_HANDLE_VALUE || string.IsNullOrWhiteSpace(expectedPath)) {
+            return false;
+        }
+        BY_HANDLE_FILE_INFORMATION actualInfo;
+        if (!GetFileInformationByHandle(handle, out actualInfo)) {
+            return false;
+        }
+        IntPtr checkHandle = CreateFileW(
+            expectedPath,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero);
+        if (checkHandle == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        try {
+            BY_HANDLE_FILE_INFORMATION expectedInfo;
+            if (!GetFileInformationByHandle(checkHandle, out expectedInfo)) {
+                return false;
+            }
+            if (actualInfo.dwVolumeSerialNumber != expectedInfo.dwVolumeSerialNumber ||
+                actualInfo.nFileIndexHigh != expectedInfo.nFileIndexHigh ||
+                actualInfo.nFileIndexLow != expectedInfo.nFileIndexLow) {
+                return false;
+            }
+        }
+        finally {
+            CloseHandle(checkHandle);
+        }
+        if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0)) {
+            return false;
+        }
+        return true;
+    }
+
+    private static IntPtr GetInheritableStdHandle(int id, out bool isRedirected) {
+        isRedirected = false;
+        IntPtr h = GetStdHandle(id);
+        if (h == IntPtr.Zero || h == INVALID_HANDLE_VALUE) { return IntPtr.Zero; }
+        uint flags;
+        if (!GetHandleInformation(h, out flags) || (flags & HANDLE_FLAG_INHERIT) == 0) { return IntPtr.Zero; }
+        uint fileType = GetFileType(h);
+        if (fileType == FILE_TYPE_PIPE || fileType == FILE_TYPE_DISK) { isRedirected = true; }
+        return h;
+    }
+
+    private static void AddUniqueHandle(List<IntPtr> list, IntPtr h) {
+        if (h == IntPtr.Zero || h == INVALID_HANDLE_VALUE) { return; }
+        if (!list.Contains(h)) { list.Add(h); }
+    }
+
+    public static GateChildProcess StartProcessWithInheritedHandles(
+        string filePath,
+        string argumentLine,
+        string workingDirectory,
+        IntPtr[] lockHandles) {
+        List<IntPtr> handles = new List<IntPtr>();
+        if (lockHandles != null) {
+            foreach (IntPtr lh in lockHandles) { AddUniqueHandle(handles, lh); }
+        }
+        bool inRedir, outRedir, errRedir;
+        IntPtr hIn = GetInheritableStdHandle(STD_INPUT_HANDLE, out inRedir);
+        IntPtr hOut = GetInheritableStdHandle(STD_OUTPUT_HANDLE, out outRedir);
+        IntPtr hErr = GetInheritableStdHandle(STD_ERROR_HANDLE, out errRedir);
+        bool useStdHandles = (inRedir || outRedir || errRedir);
+        if (useStdHandles) {
+            AddUniqueHandle(handles, hIn);
+            AddUniqueHandle(handles, hOut);
+            AddUniqueHandle(handles, hErr);
+        }
+        IntPtr attrSize = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+        if (attrSize == IntPtr.Zero) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        IntPtr attrList = Marshal.AllocHGlobal(attrSize);
+        IntPtr handleBuf = IntPtr.Zero;
+        bool attrInitialized = false;
+        try {
+            if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            attrInitialized = true;
+            IntPtr[] handleArr = handles.ToArray();
+            int bufBytes = handleArr.Length * IntPtr.Size;
+            handleBuf = Marshal.AllocHGlobal(bufBytes);
+            Marshal.Copy(handleArr, 0, handleBuf, handleArr.Length);
+            if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handleBuf, new IntPtr(bufBytes), IntPtr.Zero, IntPtr.Zero)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            STARTUPINFOEX si = new STARTUPINFOEX();
+            si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            si.lpAttributeList = attrList;
+            if (useStdHandles) {
+                si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+                si.StartupInfo.hStdInput = hIn;
+                si.StartupInfo.hStdOutput = hOut;
+                si.StartupInfo.hStdError = hErr;
+            }
+            StringBuilder cmd = new StringBuilder();
+            cmd.Append('"').Append(filePath).Append('"');
+            if (!string.IsNullOrEmpty(argumentLine)) {
+                cmd.Append(' ').Append(argumentLine);
+            }
+            PROCESS_INFORMATION pi;
+            string cwd = string.IsNullOrEmpty(workingDirectory) ? null : workingDirectory;
+            if (!CreateProcessW(filePath, cmd, IntPtr.Zero, IntPtr.Zero, true, EXTENDED_STARTUPINFO_PRESENT, IntPtr.Zero, cwd, ref si, out pi)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            if (pi.hThread != IntPtr.Zero) { CloseHandle(pi.hThread); }
+            return new GateChildProcess(unchecked((int)pi.dwProcessId), pi.hProcess);
+        }
+        finally {
+            if (attrInitialized) { DeleteProcThreadAttributeList(attrList); }
+            if (handleBuf != IntPtr.Zero) { Marshal.FreeHGlobal(handleBuf); }
+            if (attrList != IntPtr.Zero) { Marshal.FreeHGlobal(attrList); }
+        }
+    }
+}
+'@ -ErrorAction Stop
+}
+
+function Start-GateProcessWithLocks {
+    param(
+        [string]$FilePath,
+        [string]$ArgumentLine,
+        [string]$WorkingDirectory = '',
+        $RunLockStream = $null,
+        $TransferLockStream = $null
+    )
+    $prevRun = [Environment]::GetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', 'Process')
+    $prevTransfer = [Environment]::GetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', 'Process')
+    $dupRun = [IntPtr]::Zero
+    $dupTransfer = [IntPtr]::Zero
+    try {
+        if ($null -eq $RunLockStream -and $null -eq $TransferLockStream) {
+            [Environment]::SetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', $null, 'Process')
+            [Environment]::SetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', $null, 'Process')
+            if ($WorkingDirectory) {
+                return (Start-Process -FilePath $FilePath -ArgumentList $ArgumentLine -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru)
+            }
+            return (Start-Process -FilePath $FilePath -ArgumentList $ArgumentLine -NoNewWindow -PassThru)
+        }
+        Initialize-GateNativeLock
+        $list = New-Object 'System.Collections.Generic.List[IntPtr]'
+        if ($null -ne $RunLockStream) {
+            $dupRun = [GateNativeLock]::DuplicateInheritable($RunLockStream.SafeFileHandle)
+            $list.Add($dupRun)
+            [Environment]::SetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', $dupRun.ToInt64().ToString([System.Globalization.CultureInfo]::InvariantCulture), 'Process')
+        }
+        else {
+            [Environment]::SetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', $null, 'Process')
+        }
+        if ($null -ne $TransferLockStream) {
+            $dupTransfer = [GateNativeLock]::DuplicateInheritable($TransferLockStream.SafeFileHandle)
+            $list.Add($dupTransfer)
+            [Environment]::SetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', $dupTransfer.ToInt64().ToString([System.Globalization.CultureInfo]::InvariantCulture), 'Process')
+        }
+        else {
+            [Environment]::SetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', $null, 'Process')
+        }
+        return [GateNativeLock]::StartProcessWithInheritedHandles($FilePath, $ArgumentLine, $WorkingDirectory, $list.ToArray())
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', $prevRun, 'Process')
+        [Environment]::SetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', $prevTransfer, 'Process')
+        if ($dupRun -ne [IntPtr]::Zero -or $dupTransfer -ne [IntPtr]::Zero) {
+            Initialize-GateNativeLock
+            if ($dupRun -ne [IntPtr]::Zero) { [GateNativeLock]::CloseNativeHandle($dupRun) }
+            if ($dupTransfer -ne [IntPtr]::Zero) { [GateNativeLock]::CloseNativeHandle($dupTransfer) }
+        }
+    }
+}
+
+function Take-GateInheritedLock {
+    param([string]$HandleText, [string]$ExpectedPath)
+    if ([string]::IsNullOrWhiteSpace($HandleText) -or [string]::IsNullOrWhiteSpace($ExpectedPath)) { return $null }
+    [long]$raw = 0
+    if (-not [long]::TryParse($HandleText.Trim(), [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$raw) -or $raw -le 0) {
+        return $null
+    }
+    try {
+        Initialize-GateNativeLock
+        $ptr = [IntPtr]$raw
+        if (-not [GateNativeLock]::ClearInheritAndVerifyIdentity($ptr, $ExpectedPath)) {
+            return $null
+        }
+        $sfh = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle ($ptr, $true)
+        return (New-Object System.IO.FileStream ($sfh, [System.IO.FileAccess]::ReadWrite))
+    }
+    catch {
+        return $null
+    }
+}

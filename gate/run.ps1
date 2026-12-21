@@ -6281,16 +6281,29 @@ $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
 $runsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
 $deployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
 $exchangeDir = ''
-# Захватываем имя атомарно: два процесса в одну секунду не должны писать в один журнал.
-if (-not $Tests -and -not $SelfCheckGroup) {
+# Переданные родителем дескрипторы читаем и сразу убираем из окружения, чтобы не ушли дальше в 1С.
+$inheritedRunHandle = [Environment]::GetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', 'Process')
+$inheritedTransferHandle = [Environment]::GetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', 'Process')
+[Environment]::SetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', $null, 'Process')
+[Environment]::SetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', $null, 'Process')
+# Захватываем блокировки и имя атомарно: два процесса (включая -Tests Run/Load/Take) не должны пересекаться.
+if (-not $SelfCheckGroup) {
     $inProcessDeploy = ($MyInvocation.ScriptName -in @((Join-Path $Root 'deploy.ps1'), (Join-Path $Root 'erp-update.ps1')))
     $parentMarker = Get-GateParentDeployMarker -DeployRoot $deployRoot -InProcess:$inProcessDeploy
     $excludePids = @($PID)
     if ($null -ne $parentMarker) { $excludePids += $parentMarker.Pid }
     $parentHoldsRunLock = ($null -ne $parentMarker -and $parentMarker.Mode -eq 'GitImport')
     if ($parentHoldsRunLock) {
-        if (-not (Test-GateFileLockHeld (Join-Path $deployRoot 'run.lock'))) {
-            throw 'Не подтверждена локальная блокировка прогона (run.lock). Операция не начата.'
+        if ($inProcessDeploy) {
+            if (-not (Test-GateFileLockHeld (Join-Path $deployRoot 'run.lock'))) {
+                throw 'Не подтверждена локальная блокировка прогона (run.lock). Операция не начата.'
+            }
+        }
+        else {
+            $script:RunLocalGuard = Take-GateInheritedLock -HandleText $inheritedRunHandle -ExpectedPath (Join-Path $deployRoot 'run.lock')
+            if ($null -eq $script:RunLocalGuard) {
+                throw 'Не подтверждена переданная локальная блокировка прогона (run.lock). Операция не начата.'
+            }
         }
     }
     else {
@@ -6310,28 +6323,40 @@ if (-not $Tests -and -not $SelfCheckGroup) {
     if ($exchangeDir) {
         $parentHoldsTransfer = ($null -ne $parentMarker -and $parentMarker.Mode -in @('GitImport', 'ErpUpdateTemp', 'Rollback', 'Deploy', 'Prepare', 'ApplyPrepared', 'Resume'))
         if ($parentHoldsTransfer) {
-            if (-not (Test-GateTransferHeld $exchangeDir)) {
-                throw "Не подтверждена блокировка общего каталога гейта ($exchangeDir). Операция не начата."
+            if ($inProcessDeploy) {
+                if (-not (Test-GateTransferHeld $exchangeDir)) {
+                    throw "Не подтверждена блокировка общего каталога гейта ($exchangeDir). Операция не начата."
+                }
+            }
+            else {
+                $script:RunTransferGuard = Take-GateInheritedLock -HandleText $inheritedTransferHandle -ExpectedPath (Join-Path $exchangeDir 'transfer.lock')
+                if ($null -eq $script:RunTransferGuard) {
+                    throw "Не подтверждена переданная блокировка общего каталога гейта ($exchangeDir). Операция не начата."
+                }
             }
         }
         else {
             $script:RunTransferGuard = Enter-GateTransfer $exchangeDir
         }
     }
-    $null = [IO.Directory]::CreateDirectory($runsRoot)
-    while ($true) {
-        $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $RunDir = Join-Path $runsRoot $runId
-        try { New-Item -ItemType Directory -Path $RunDir -ErrorAction Stop | Out-Null; break }
-        catch [IO.IOException] {
-            if (-not [IO.Directory]::Exists($RunDir)) { throw }
-            Start-Sleep -Milliseconds 200
+    if (-not $Tests) {
+        $null = [IO.Directory]::CreateDirectory($runsRoot)
+        while ($true) {
+            $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
+            $RunDir = Join-Path $runsRoot $runId
+            try { New-Item -ItemType Directory -Path $RunDir -ErrorAction Stop | Out-Null; break }
+            catch [IO.IOException] {
+                if (-not [IO.Directory]::Exists($RunDir)) { throw }
+                Start-Sleep -Milliseconds 200
+            }
         }
     }
-    $script:ActiveRunMarker = Join-Path $runsRoot ('active-run.{0}.pid' -f $PID)
+    $markerDir = if ($Tests) { $deployRoot } else { $runsRoot }
+    $markerMode = if ($Tests) { 'tests-' + $Tests.ToLowerInvariant() } else { 'run' }
+    $script:ActiveRunMarker = Join-Path $markerDir ('active-run.{0}.pid' -f $PID)
     try {
         $markerProc = Get-Process -Id $PID
-        [System.IO.File]::WriteAllText($script:ActiveRunMarker, ('run|{0}|{1}|{2}' -f $runId, $PID, $markerProc.StartTime.ToString('o')), $Utf8Bom)
+        [System.IO.File]::WriteAllText($script:ActiveRunMarker, ('{0}|{1}|{2}|{3}' -f $markerMode, $runId, $PID, $markerProc.StartTime.ToString('o')), $Utf8Bom)
     } catch { $script:ActiveRunMarker = '' }
 }
 # Служебные запуски для тестов (-Tests) - в tests-runs: в список прогонов гейта и в эталон они не попадают.
@@ -10583,8 +10608,9 @@ if ($Tests) {
         if ($script:Steps.Count -eq 0) { Write-Host 'Загружать нечего: файлы тестов не менялись или их нет (подробности - run.log).' }
     }
     Write-Host ("Папка запуска: {0}" -f $RunDir)
-    if ($serviceFailed -gt 0) { Complete-RunTelemetry 'failed' 1; exit 1 }
+    if ($serviceFailed -gt 0) { Complete-RunTelemetry 'failed' 1; Clear-ActiveRunMarker; exit 1 }
     Complete-RunTelemetry 'completed' 0
+    Clear-ActiveRunMarker
     exit 0
 }
 

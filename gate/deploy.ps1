@@ -173,12 +173,17 @@ $script:DeploySessionsReport = 'этот запуск не ставил'
 $script:DeployJobsReport = 'этот запуск не ставил'
 $script:ActiveDeployMarker = ''
 $script:DeployRunGuard = $null
+$script:DeployTransferGuard = $null
 
 function Clear-ActiveDeployMarker {
     if ($script:ActiveDeployMarker -and (Test-Path -LiteralPath $script:ActiveDeployMarker)) {
         Remove-Item -LiteralPath $script:ActiveDeployMarker -Force -ErrorAction SilentlyContinue
     }
     $script:ActiveDeployMarker = ''
+    if ($null -ne $script:DeployTransferGuard) {
+        try { $script:DeployTransferGuard.Dispose() } catch { }
+        $script:DeployTransferGuard = $null
+    }
     if ($null -ne $script:DeployRunGuard) {
         try { $script:DeployRunGuard.Dispose() } catch { }
         $script:DeployRunGuard = $null
@@ -1255,6 +1260,10 @@ if (-not $OperationContext -and -not $NsiCleanup) {
             if ($null -ne $otherActive) {
                 throw ("Уже идёт другая операция гейта ({0}). Дождитесь её завершения и повторите запуск." -f $otherActive.Detail)
             }
+            $lockExchangeDir = Get-GateExchangeDir $cfg
+            if ($lockExchangeDir) {
+                $script:DeployTransferGuard = Enter-GateTransfer $lockExchangeDir
+            }
         }
         try {
             $markerDir = $lockDeployRoot
@@ -1266,12 +1275,16 @@ if (-not $OperationContext -and -not $NsiCleanup) {
     }
     $operation = Start-GateOperation $cfg $configPath $kind $ParentOperationId
     if ($operation) {
+        if ($null -ne $script:DeployRunGuard -or $null -ne $script:DeployTransferGuard) {
+            $operation | Add-Member -NotePropertyName LockGuards -NotePropertyValue @{ Run = $script:DeployRunGuard; Transfer = $script:DeployTransferGuard } -Force
+        }
         $code = 1
         try {
             $LASTEXITCODE = 0
             & $PSCommandPath @PSBoundParameters -OperationContext $operation
             $code = $LASTEXITCODE
         } finally {
+            if ($operation.PSObject.Properties['LockGuards']) { $operation.LockGuards = $null }
             Clear-ActiveDeployMarker
             # ** Хлебников С.Ю. 20261124 Вложенный запуск мог записать результат до возврата управления в меню.
             $status = $operation.FinalStatus
@@ -8541,10 +8554,22 @@ function Invoke-GitImport {
     else { Write-Line ("Прогон гейта с действиями после обновления из git: {0}" -f $actionsDir) 'Cyan' }
     Test-UiStop
     Write-OperationEvent $script:GateOperation 'step' @{stage='run';title='Прогон гейта';step=5;total=5}
-    $process = Start-Process -FilePath 'powershell.exe' -ArgumentList ($runArgs -join ' ') -NoNewWindow -PassThru
-    $null = $process.Handle
-    $process.WaitForExit()  # вложенный гейт сам снимает свои блокировки
-    $runCode = $process.ExitCode
+    $runGuard = $script:DeployRunGuard
+    $transferGuard = $script:DeployTransferGuard
+    if ($null -eq $runGuard -and $script:GateOperation -and $script:GateOperation.PSObject.Properties['LockGuards'] -and $script:GateOperation.LockGuards) {
+        $runGuard = $script:GateOperation.LockGuards.Run
+        $transferGuard = $script:GateOperation.LockGuards.Transfer
+    }
+    $process = Start-GateProcessWithLocks -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentLine ($runArgs -join ' ') -RunLockStream $runGuard -TransferLockStream $transferGuard
+    $childPid = $process.Id
+    try {
+        if ($process -is [System.Diagnostics.Process]) { $null = $process.Handle }
+        $process.WaitForExit()  # вложенный гейт сам снимает свои блокировки
+        $runCode = $process.ExitCode
+    }
+    finally {
+        if ($process -is [System.IDisposable]) { $process.Dispose() }
+    }
     $fresh = @()
     if (Test-Path -LiteralPath $runsRoot) {
         $candidates = @(Get-ChildItem -LiteralPath $runsRoot -Directory | Where-Object {
@@ -8557,7 +8582,7 @@ function Invoke-GitImport {
                 if ($script:GateOperation -and [IO.File]::Exists($parent)) {
                     if ([IO.File]::ReadAllText($parent) -ceq [IO.Path]::GetFileName($script:GateOperation.Dir)) { $candidate }
                 }
-                elseif ([IO.File]::Exists($owner) -and ([IO.File]::ReadAllText($owner) -split '\|')[0] -eq [string]$process.Id) { $candidate }
+                elseif ([IO.File]::Exists($owner) -and ([IO.File]::ReadAllText($owner) -split '\|')[0] -eq [string]$childPid) { $candidate }
             } catch { }
         })
         if ($owned.Count -eq 1) {
@@ -9314,10 +9339,7 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         exit 0
     }
     Write-UiSection ("ЗАГРУЗИТЬ ИЗ GIT В {0} ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch)
-    $importGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
-    try {
-        $gitCode = Invoke-GitImport -Setup $gitSetup -State $gitState -Unattended:$GitUnattended -ExpectCommit $GitCommit
-    } finally { if ($null -ne $importGuard) { $importGuard.Dispose() } }
+    $gitCode = Invoke-GitImport -Setup $gitSetup -State $gitState -Unattended:$GitUnattended -ExpectCommit $GitCommit
     $importOutcome = [string]$script:GitImportLast.outcome
     $importNote = $script:GitImportLast.note
     if ($script:DeployBranchOutcome -eq 'cancelled') {

@@ -10783,6 +10783,201 @@ exit 0
         }
     },
     @{
+        Name = 'gate-lock-round2-guards'
+        Text = 'блокировки для -Tests Run/Load/Take, transfer.lock для GitExport с двумя каталогами гейта, наследование дескрипторов при аварийном завершении родителя GitImport и отказ без переданного дескриптора'
+        Run = {
+            param($Name)
+            # 1) -Tests Load, -Tests Run и -Tests Take отказывают до обращения к 1С при занятом deploy\run.lock.
+            $sbLocalTests = New-Sandbox ($Name + '-tests-local') -Config $unitConfig
+            $null = Add-UnitTestSource -Dir (Join-Path $sbLocalTests 'tests')
+            $null = [IO.Directory]::CreateDirectory((Join-Path $sbLocalTests 'deploy'))
+            $localGuard = [IO.File]::Open((Join-Path $sbLocalTests 'deploy\run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+            try {
+                foreach ($mode in @('Load', 'Run', 'Take')) {
+                    Reset-FakeState $sbLocalTests
+                    $rt = Invoke-Script -Sandbox $sbLocalTests -Arguments ('-Tests ' + $mode) -Fake @{ absent = @('Тесты'); unittests = @($unitAllOk) }
+                    Check ($rt.ExitCode -ne 0) ("-Tests $mode не отказал при занятом deploy\run.lock")
+                    Check (($rt.Output -join ' ') -match 'run\.lock') ("-Tests $mode не назвал run.lock: " + ($rt.Output -join ' '))
+                    Check (@($rt.Calls).Count -eq 0) ("-Tests $mode обратился к 1С при занятом run.lock")
+                    Check (-not (Test-Path -LiteralPath (Join-Path $sbLocalTests 'runs'))) ("-Tests $mode создал runs при занятом run.lock")
+                    Check (-not (Test-Path -LiteralPath (Join-Path $sbLocalTests 'tests-runs'))) ("-Tests $mode создал tests-runs при занятом run.lock")
+                }
+            } finally { $localGuard.Dispose() }
+
+            # 2) -Tests Load, -Tests Run и -Tests Take отказывают до обращения к 1С при занятом transfer.lock.
+            $testsExDir = Join-Path $workRoot ($Name + '-tests-exchange')
+            $null = [IO.Directory]::CreateDirectory($testsExDir)
+            $tCfg = @{}
+            foreach ($k in $unitConfig.Keys) { $tCfg[$k] = $unitConfig[$k] }
+            $tCfg['File'] = ''; $tCfg['Server'] = 'fake'; $tCfg['Base'] = 'erp_temp_test'
+            $tCfg['GateExchangeDir'] = $testsExDir; $tCfg['GateExchangeBase'] = 'erp_temp_test'; $tCfg['GateExchangeServers'] = @('fake')
+            $sbExTests = New-Sandbox ($Name + '-tests-ex') -Config $tCfg
+            $null = Add-UnitTestSource -Dir (Join-Path $sbExTests 'tests')
+            $exGuard = [IO.File]::Open((Join-Path $testsExDir 'transfer.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+            try {
+                foreach ($mode in @('Load', 'Run', 'Take')) {
+                    Reset-FakeState $sbExTests
+                    $rt2 = Invoke-Script -Sandbox $sbExTests -Arguments ('-Tests ' + $mode) -Com (New-ComState) -Fake @{ absent = @('Тесты'); unittests = @($unitAllOk) }
+                    Check ($rt2.ExitCode -ne 0) ("-Tests $mode не отказал при занятом transfer.lock")
+                    Check (($rt2.Output -join ' ') -match 'занят общий каталог') ("-Tests $mode не сообщил о занятом общем каталоге: " + ($rt2.Output -join ' '))
+                    Check (@($rt2.Calls).Count -eq 0) ("-Tests $mode обратился к 1С при занятом transfer.lock")
+                    Check (-not (Test-Path -LiteralPath (Join-Path $sbExTests 'runs'))) ("-Tests $mode создал runs при занятом transfer.lock")
+                    Check (-not (Test-Path -LiteralPath (Join-Path $sbExTests 'tests-runs'))) ("-Tests $mode создал tests-runs при занятом transfer.lock")
+                }
+            } finally { $exGuard.Dispose() }
+
+            # 3) Два отдельных локальных каталога гейта с одним GateExchangeDir: GitExport отказывает до обращения к 1С/COM.
+            $sharedExportDir = Join-Path $workRoot ($Name + '-export-exchange')
+            $null = [IO.Directory]::CreateDirectory($sharedExportDir)
+            $sbExpA = New-GitSandbox ($Name + '-exp-a') -Extra @{ GateExchangeDir = $sharedExportDir; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+            $sbExpB = New-GitSandbox ($Name + '-exp-b') -Extra @{ GateExchangeDir = $sharedExportDir; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+            $expGuard = [IO.File]::Open((Join-Path $sharedExportDir 'transfer.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+            try {
+                $expDenied = Invoke-Script -Sandbox $sbExpB -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = (New-GitDumps) } -Com (New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))) -Answers $gitBootstrapAnswers
+                Check ($expDenied.ExitCode -ne 0) 'GitExport не отказал при занятом transfer.lock другого каталога гейта'
+                Check (($expDenied.Output -join ' ') -match 'занят общий каталог') ("GitExport не сообщил о занятом общем каталоге: " + ($expDenied.Output -join ' '))
+                Check (@($expDenied.Calls).Count -eq 0) 'GitExport обратился к 1С при занятом transfer.lock'
+                Check (-not (Test-Path -LiteralPath (Join-Path $sbExpB 'deploy\active-run.*.pid'))) 'после отказа GitExport остался маркер active-run'
+            } finally { $expGuard.Dispose() }
+            $null = $sbExpA
+
+            # 4) Аварийное завершение родителя deploy.ps1 -GitImport: дочерний настоящий run.ps1 удерживает run.lock и transfer.lock до своего выхода.
+            $crashExDir = Join-Path $workRoot ($Name + '-crash-exchange')
+            $null = [IO.Directory]::CreateDirectory($crashExDir)
+            $sbCrash = New-GitSandbox ($Name + '-crash') -Extra @{ GateExchangeDir = $crashExDir; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+            $sbPeer = New-Sandbox ($Name + '-peer') -Config @{ File = ''; Server = 'fake'; Base = 'erp_temp_test'; GateExchangeDir = $crashExDir; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+            $ghCrash = Get-FakeGh $sbCrash
+            $comCrash = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $bootCrash = Invoke-Script -Sandbox $sbCrash -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = (New-GitDumps) } -Com $comCrash -Answers $gitBootstrapAnswers
+            Check-DeployCommon $bootCrash -LocksExpected $false
+            Set-GhBranch -Gh $ghCrash -Branch 'main' -Sha (Read-GitStateFile $sbCrash).pendingCommit
+            $headCrash = (Get-GhHead -Gh $ghCrash -Branch 'main').Sha
+            $changeCrash = [pscustomobject]@{ Path = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'; Bytes = $utf8.GetBytes('Процедура ДCrash() КонецПроцедуры') }
+            $mergedCrash = New-GhCommit -Gh $ghCrash -Parent $headCrash -Changes @($changeCrash) -Message 'правка для проверки аварии родителя'
+            Set-GhBranch -Gh $ghCrash -Branch 'main' -Sha $mergedCrash
+            Reset-FakeState $sbCrash
+            $crashScenario = Join-Path $sbCrash 'fake\scenario.json'
+            $crashCalls = Join-Path $sbCrash 'fake\calls.log'
+            $crashCom = Join-Path $sbCrash 'fake\com.json'
+            [IO.File]::WriteAllText($crashScenario, (ConvertTo-Json -InputObject @{
+                dumps = (New-GitDumps)
+                designer = @(@{ match = @('/LoadConfigFromFiles'); sleep = 8 })
+            } -Depth 10), $utf8)
+            [IO.File]::WriteAllText($crashCom, (ConvertTo-Json -InputObject $comCrash -Depth 10), $utf8)
+            $pCrash = New-Object System.Diagnostics.ProcessStartInfo
+            $pCrash.FileName = 'powershell.exe'
+            $pCrash.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -GitImport -GitUnattended' -f (Join-Path $sbCrash 'deploy.ps1'))
+            $pCrash.WorkingDirectory = $sbCrash
+            $pCrash.UseShellExecute = $false
+            $pCrash.RedirectStandardInput = $true
+            $pCrash.RedirectStandardOutput = $true
+            $pCrash.RedirectStandardError = $true
+            $pCrash.StandardOutputEncoding = $utf8
+            $pCrash.StandardErrorEncoding = $utf8
+            $pCrash.EnvironmentVariables['CI_FAKE_SCENARIO'] = $crashScenario
+            $pCrash.EnvironmentVariables['CI_FAKE_LOG'] = $crashCalls
+            $pCrash.EnvironmentVariables['CI_FAKE_COM'] = $crashCom
+            $pCrash.EnvironmentVariables['CI_FAKE_GITHUB'] = Join-Path $sbCrash 'fake-github'
+            $pCrash.EnvironmentVariables['CI_FAST_POLL'] = '1'
+            $parentProc = [Diagnostics.Process]::Start($pCrash)
+            $parentProc.StandardInput.Close()
+            $null = $parentProc.StandardOutput.ReadToEndAsync()
+            $null = $parentProc.StandardError.ReadToEndAsync()
+            $childPid = 0
+            try {
+                $deadline = (Get-Date).AddSeconds(60)
+                while ((Get-Date) -lt $deadline) {
+                    if ($parentProc.HasExited) { throw ('родитель deploy.ps1 завершился раньше запуска дочернего run.ps1, код ' + $parentProc.ExitCode) }
+                    $markers = @(Get-ChildItem -LiteralPath (Join-Path $sbCrash 'runs') -Filter 'active-run.*.pid' -File -ErrorAction SilentlyContinue)
+                    if ($markers.Count -eq 1) {
+                        $parts = ([IO.File]::ReadAllText($markers[0].FullName, $utf8).TrimStart([char]0xFEFF).Trim()).Split('|')
+                        if ($parts.Count -ge 3) { $childPid = [int]$parts[2]; break }
+                    }
+                    Start-Sleep -Milliseconds 150
+                }
+                Check ($childPid -gt 0) 'дочерний run.ps1 не записал активный маркер за 60 с'
+                Start-Sleep -Milliseconds 1000
+                Stop-Process -Id $parentProc.Id -Force -ErrorAction SilentlyContinue
+                $null = $parentProc.WaitForExit(10000)
+                $childProc = Get-Process -Id $childPid -ErrorAction SilentlyContinue
+                Check ($null -ne $childProc -and -not $childProc.HasExited) 'дочерний run.ps1 уже завершился до проверки удержания блокировки'
+                $runLockPath = Join-Path $sbCrash 'deploy\run.lock'
+                $transferLockPath = Join-Path $crashExDir 'transfer.lock'
+                $runLockBusy = $false
+                try { $tmp = [IO.File]::Open($runLockPath, 'OpenOrCreate', 'ReadWrite', 'None'); $tmp.Dispose() } catch [IO.IOException] { $runLockBusy = $true }
+                Check $runLockBusy 'после убийства родителя deploy\run.lock освободился, пока дочерний run.ps1 работает'
+                $transferLockBusy = $false
+                try { $tmp2 = [IO.File]::Open($transferLockPath, 'OpenOrCreate', 'ReadWrite', 'None'); $tmp2.Dispose() } catch [IO.IOException] { $transferLockBusy = $true }
+                Check $transferLockBusy 'после убийства родителя transfer.lock освободился, пока дочерний run.ps1 работает'
+                $peerRun = Invoke-Script -Sandbox $sbPeer -Arguments '-OnNotGreen Keep' -Com (New-ComState)
+                Check ($peerRun.ExitCode -ne 0) 'второй каталог гейта смог стартовать после убийства родителя, пока работает дочерний run.ps1'
+                Check (($peerRun.Output -join ' ') -match 'занят общий каталог') ("второй каталог гейта отказал с неожиданной причиной: " + ($peerRun.Output -join ' '))
+                Check (@($peerRun.Calls).Count -eq 0) 'второй каталог гейта обратился к 1С при живом дочернем run.ps1'
+                $waitChild = (Get-Date).AddSeconds(60)
+                while ((Get-Date) -lt $waitChild) {
+                    $cp = Get-Process -Id $childPid -ErrorAction SilentlyContinue
+                    if ($null -eq $cp -or $cp.HasExited) { break }
+                    Start-Sleep -Milliseconds 200
+                }
+                $cpEnd = Get-Process -Id $childPid -ErrorAction SilentlyContinue
+                Check ($null -eq $cpEnd -or $cpEnd.HasExited) 'дочерний run.ps1 не завершился после окончания сна'
+                Start-Sleep -Milliseconds 200
+                $tmpFree = [IO.File]::Open($runLockPath, 'OpenOrCreate', 'ReadWrite', 'None'); $tmpFree.Dispose()
+                $tmpFree2 = [IO.File]::Open($transferLockPath, 'OpenOrCreate', 'ReadWrite', 'None'); $tmpFree2.Dispose()
+                $verdictsCrash = @(Get-ChildItem -LiteralPath (Join-Path $sbCrash 'runs') -Recurse -Filter 'verdict.json' -ErrorAction SilentlyContinue)
+                Check ($verdictsCrash.Count -eq 1) ("ожидался один verdict.json дочернего run.ps1 после убийства родителя, найдено: {0}" -f $verdictsCrash.Count)
+            }
+            finally {
+                if ($parentProc -and -not $parentProc.HasExited) { Stop-Process -Id $parentProc.Id -Force -ErrorAction SilentlyContinue }
+                if ($parentProc) { $parentProc.Dispose() }
+                if ($childPid -gt 0) {
+                    $cpClean = Get-Process -Id $childPid -ErrorAction SilentlyContinue
+                    if ($null -ne $cpClean -and -not $cpClean.HasExited) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }
+                }
+            }
+
+            # 5) Отказ дочернего run.ps1 при живом маркере родителя GitImport, если дескриптор блокировки не передан.
+            $sbNoHandle = New-Sandbox ($Name + '-nohandle')
+            $fakeParentScript = @'
+param([string]$Sb)
+$deployDir = Join-Path $Sb 'deploy'
+$null = [IO.Directory]::CreateDirectory($deployDir)
+$rl = [IO.File]::Open((Join-Path $deployDir 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+$marker = Join-Path $deployDir ('active-run.{0}.pid' -f $PID)
+try {
+    [IO.File]::WriteAllText($marker, ('GitImport|20261221-235500|{0}|{1}' -f $PID, (Get-Process -Id $PID).StartTime.ToString('o')), (New-Object System.Text.UTF8Encoding($true)))
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -OnNotGreen Keep' -f (Join-Path $Sb 'run.ps1')) -NoNewWindow -PassThru -Wait
+    exit $p.ExitCode
+} finally {
+    Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+    $rl.Dispose()
+}
+'@
+            $fpPath = Join-Path $sbNoHandle 'fake-parent.ps1'
+            [IO.File]::WriteAllText($fpPath, $fakeParentScript, $utf8Bom)
+            $pNo = New-Object System.Diagnostics.ProcessStartInfo
+            $pNo.FileName = 'powershell.exe'
+            $pNo.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Sb "{1}"' -f $fpPath, $sbNoHandle)
+            $pNo.WorkingDirectory = $sbNoHandle
+            $pNo.UseShellExecute = $false
+            $pNo.RedirectStandardInput = $true
+            $pNo.RedirectStandardOutput = $true
+            $pNo.RedirectStandardError = $true
+            $pNo.StandardOutputEncoding = $utf8
+            $pNo.StandardErrorEncoding = $utf8
+            $noProc = [Diagnostics.Process]::Start($pNo)
+            $noProc.StandardInput.Close()
+            $noOut = $noProc.StandardOutput.ReadToEndAsync()
+            $noErr = $noProc.StandardError.ReadToEndAsync()
+            if (-not $noProc.WaitForExit(60000)) { try { $noProc.Kill() } catch { }; throw 'тест отказа без дескриптора завис' }
+            $null = $noOut.Wait(10000); $null = $noErr.Wait(10000)
+            $noText = $noOut.Result + "`n" + $noErr.Result
+            Check ($noProc.ExitCode -ne 0) 'дочерний run.ps1 запустился под маркером GitImport без переданного дескриптора run.lock'
+            Check ($noText -match 'Не подтверждена переданная локальная блокировка') ("неожиданный текст отказа без дескриптора: " + $noText)
+            $noProc.Dispose()
+        }
+    },
+    @{
         Name = 'gate-unittests-dump-busy-stop'
         Text = 'при занятом конфигураторе на выгрузке тестов нет второго полного дампа, кэш сохраняется, шаг получает FAIL и дальнейшие шаги пропускаются без каскадных WARN'
         Run = {
