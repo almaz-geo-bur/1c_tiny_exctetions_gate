@@ -9109,7 +9109,7 @@ function Wait-TestSessionExit {
     $waited = $false
     $confirmedAfterWait = $false
     try {
-        if ($AfterWarning -and $sessionPolicy -eq 'Warn') {
+        if ($autoTerminate -or ($AfterWarning -and $sessionPolicy -eq 'Warn')) {
             $batch = Get-TestBaseInfoBase $Link
         }
         Assert-TestWriteLock -Batch $batch

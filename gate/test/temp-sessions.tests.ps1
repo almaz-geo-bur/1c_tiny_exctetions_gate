@@ -37,6 +37,44 @@ function Enable-WorkerConsoleCase {
     [IO.File]::WriteAllText($path, $code, $utf8Bom)
 }
 
+# Новая служебная консоль появляется только после предупреждения, когда список
+# разрешённых сеансов уже определён. Подменяем запрет после реального ожидания.
+function Enable-LockReplacementAfterWait {
+    param($Params, [switch]$NewSession)
+    $Params.Com.sessions = @(
+        @{ id = 7; base = 'erp_temp_test'; app = '1CV8C'; user = 'BeforeWarning'; host = 'pc1' },
+        @{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Other'; host = 'pc3' })
+    $path = Join-Path $Params.Sandbox 'run.ps1'
+    $code = [IO.File]::ReadAllText($path)
+    $start = $code.IndexOf('function Wait-TestSessionExit {')
+    $enter = $code.IndexOf('$lastCount = -1', $start)
+    $sleep = 'Start-Sleep -Milliseconds 500'
+    $pause = $code.IndexOf($sleep, $enter)
+    $onEnter = @'
+    $fake = Read-FakeComState $env:CI_FAKE_COM
+    $fake.sessions = @($fake.sessions | Where-Object { $_.id -ne 7 }) + @(
+        [pscustomobject]@{ id=8; base="erp_temp_test"; app="COMConsole"; user="Svc"; host="srv1"; remainingReads=1 })
+    Save-FakeComState $env:CI_FAKE_COM $fake
+    Write-FakeComLog $env:CI_FAKE_COM 'AfterWarningConsole'
+'@
+    $onWake = @'
+            $fake = Read-FakeComState $env:CI_FAKE_COM
+            if ($fake.bases.erp_temp_test.permissionCode -ne 'other') {
+                if (ADD_CLIENT) {
+                    $fake.sessions = @($fake.sessions) + @(
+                        [pscustomobject]@{ id=9; base="erp_temp_test"; app="1CV8C"; user="NewUser"; host="pc9"; started="17.11.2026 10:02:00" })
+                }
+                $fake.bases.erp_temp_test.permissionCode = 'other'
+                $fake.bases.erp_temp_test.deniedMessage = 'OtherLock'
+                Save-FakeComState $env:CI_FAKE_COM $fake
+                Write-FakeComLog $env:CI_FAKE_COM 'ReplacedAfterWait'
+            }
+'@
+    $code = $code.Insert($pause + $sleep.Length, [Environment]::NewLine + $onWake.Replace('ADD_CLIENT', ('$' + $NewSession.IsPresent)))
+    $code = $code.Insert($enter, $onEnter + [Environment]::NewLine + '    ')
+    [IO.File]::WriteAllText($path, $code, $utf8Bom)
+}
+
 function New-TempAutoTerminateCase {
     param([string]$CaseName)
     $sb = New-Sandbox $CaseName -Config @{ File = ''; Server = 'fake'; Base = 'erp_temp_test'; UnlockCode = '123'; AutoTerminateTempUsers = @('BotUser') }
@@ -784,11 +822,20 @@ if (Test-Path $log) {
             $fakeCode = $fakeCode.Replace('if ($pending) {' + [Environment]::NewLine + '            $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties[''remainingReads''] -or $_.remainingReads -gt 0 })' + [Environment]::NewLine + '            Save-FakeComState $this.StateFile $state' + [Environment]::NewLine + '        }' + [Environment]::NewLine + '        return , $list.ToArray()', ('if ($pending) {' + [Environment]::NewLine + '            $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties[''remainingReads''] -or $_.remainingReads -gt 0 })' + [Environment]::NewLine + '            Save-FakeComState $this.StateFile $state' + [Environment]::NewLine + '        }' + [Environment]::NewLine + '        ' + $markSeen + [Environment]::NewLine + '        return , $list.ToArray()'))
             $respawn = 'if ($state.bases.erp_temp_test.sessionsDenied -and $state.PSObject.Properties["seenBg"] -and $state.seenBg) { $next = @(); foreach ($s in (Get-FakeComList $state "sessions")) { if ($s.base -ieq "erp_temp_test" -and $s.app -eq "BackgroundJob") { $next += [pscustomobject]@{ id = ([int]$s.id + 100); base = $s.base; app = $s.app; user = $s.user; host = $s.host; started = ("17.11.2026 10:01:{0:D2}" -f (([int]$s.id + 1) % 60)) } } else { $next += $s } }; $state.sessions = $next; $state.seenBg = $false; Save-FakeComState $this.StateFile $state }'
             $fakeCode = $fakeCode.Replace('Write-FakeComLog $this.StateFile ("OpenWorker {0}" -f $this.ConsoleId)', ($respawn + [Environment]::NewLine + '            Write-FakeComLog $this.StateFile ("OpenWorker {0}" -f $this.ConsoleId)'))
+            Check ($fakeCode.Contains($markSeen) -and $fakeCode.Contains($respawn)) 'не удалось воспроизвести смену фонового задания при повторном подключении'
+            $respawnGuard = 'if ($Session.SessionID -eq 2 -and -not @($state.sessions | Where-Object { $_.id -eq 2 }).Count) { Write-FakeComLog $this.StateFile "StaleJob"; throw "устаревший фоновый сеанс" }'
+            $method = $fakeCode.IndexOf('$agent | Add-Member -MemberType ScriptMethod -Name TerminateSession')
+            $point = $fakeCode.IndexOf('$state = Read-FakeComState $this.StateFile', $method)
+            $point = $fakeCode.IndexOf([Environment]::NewLine, $point)
+            $fakeCode = $fakeCode.Insert($point, [Environment]::NewLine + '        ' + $respawnGuard)
             [IO.File]::WriteAllText($fakePath, $fakeCode, $utf8Bom)
             $r = Invoke-Script @params
             Check-Common $r
             Check-Verdict $r 'GREEN' 0
             $log = $r.ComLog -join ' '
+            Check ($log -notmatch 'StaleJob') 'повторно открыли и закрыли канал, когда фоновое задание уже могло смениться'
+            Check (-not @($r.ComState.sessions | Where-Object { $_.base -eq 'erp_temp_test' }).Count) 'короткоживущий сеанс остался в базе'
+
             Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession (11|12|2)$' }).Count -eq 3) 'разрешённые сеансы не завершены ровно по одному разу'
             Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 13$' }).Count -eq 0) 'завершён сеанс другой базы'
             Check ($log -match 'TerminateSession 11 (?:(?!OpenWorker).)*TerminateSession 12 ') 'между командами автозавершения открывали рабочий процесс'
@@ -798,7 +845,7 @@ if (Test-Path $log) {
                 if ($line -match 'CloseWorker ') { $open-- }
                 Check ($open -ge 0 -and $open -le 1) "лишняя консоль при $line"
                 if ($line -match 'Designer |PendingSession ') { Check ($open -eq 0) "Собственная консоль открыта при $line" }
-                if ($line -match 'TerminateSession (4|7|11|12)$') { Check ($open -eq 1) "нет общего канала сверки запрета при $line" }
+                if ($line -match 'TerminateSession (11|12|2)$') { Check ($open -eq 1) "нет общего канала сверки запрета при $line" }
             }
             Check ($open -eq 0 -and -not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'консоль не закрыта или осталась блокировка входа'
         }
@@ -886,16 +933,10 @@ function Get-TestLockTime {
             $params = New-TempSessionCase $Name
             $params.Answers = @()
             $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
-            $params.Com.sessions = @(
-                @{ id = 8; base = 'erp_temp_test'; app = 'COMConsole'; user = 'Svc'; host = 'srv1'; remainingReads = 1 },
-                @{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Other'; host = 'pc3' })
-            $fakePath = Join-Path $params.Sandbox 'test\fakecom.ps1'
-            $fakeCode = [IO.File]::ReadAllText($fakePath)
-            $inject = 'if ($pending -and $state.bases.erp_temp_test.sessionsDenied) { $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties["remainingReads"] -or $_.remainingReads -gt 0 }) + @([pscustomobject]@{ id=9; base="erp_temp_test"; app="1CV8C"; user="NewUser"; host="pc9"; started="17.11.2026 10:02:00" }); $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock"; Save-FakeComState $this.StateFile $state }'
-            $target = 'if ($pending) {' + [Environment]::NewLine + '            $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties[''remainingReads''] -or $_.remainingReads -gt 0 })' + [Environment]::NewLine + '            Save-FakeComState $this.StateFile $state' + [Environment]::NewLine + '        }'
-            $fakeCode = $fakeCode.Replace($target, $inject)
-            [IO.File]::WriteAllText($fakePath, $fakeCode, $utf8Bom)
+            Enable-LockReplacementAfterWait $params -NewSession
             $r = Invoke-Script @params
+            Check (($r.ComLog -join ' ') -match 'AfterWarningConsole .*PendingSession 8 .*ReplacedAfterWait') 'запрет не сменился после ожидания консоли'
+            Check (($r.ComLog -join ' ') -notmatch 'TerminateSession ') 'отправлена лишняя команда завершения сеанса'
             $output = $r.Output -join ' '
             Check ($r.ExitCode -ne 0 -and $output -match 'Блокировку начала сеансов изменили или сняли') 'не остановились после замены блокировки во время ожидания'
             Check ($output -match 'Открытие входа после предупреждения не подтверждено') 'не зафиксировали отказ открытия входа из-за чужой блокировки'
@@ -912,16 +953,10 @@ function Get-TestLockTime {
             $params = New-TempSessionCase $Name
             $params.Answers = @()
             $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
-            $params.Com.sessions = @(
-                @{ id = 8; base = 'erp_temp_test'; app = 'COMConsole'; user = 'Svc'; host = 'srv1'; remainingReads = 1 },
-                @{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Other'; host = 'pc3' })
-            $fakePath = Join-Path $params.Sandbox 'test\fakecom.ps1'
-            $fakeCode = [IO.File]::ReadAllText($fakePath)
-            $inject = 'if ($pending -and $state.bases.erp_temp_test.sessionsDenied) { $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties["remainingReads"] -or $_.remainingReads -gt 0 }); $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock"; Save-FakeComState $this.StateFile $state }'
-            $target = 'if ($pending) {' + [Environment]::NewLine + '            $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties[''remainingReads''] -or $_.remainingReads -gt 0 })' + [Environment]::NewLine + '            Save-FakeComState $this.StateFile $state' + [Environment]::NewLine + '        }'
-            $fakeCode = $fakeCode.Replace($target, $inject)
-            [IO.File]::WriteAllText($fakePath, $fakeCode, $utf8Bom)
+            Enable-LockReplacementAfterWait $params
             $r = Invoke-Script @params
+            Check (($r.ComLog -join ' ') -match 'AfterWarningConsole .*PendingSession 8 .*ReplacedAfterWait') 'запрет не сменился после ожидания консоли'
+            Check (($r.ComLog -join ' ') -notmatch 'TerminateSession ') 'отправлена лишняя команда завершения сеанса'
             $output = $r.Output -join ' '
             Check ($r.ExitCode -ne 0 -and $output -match 'Блокировку начала сеансов изменили или сняли') 'пропустили заключительную проверку после ожидания'
             Check ($output -match 'Открытие входа после предупреждения не подтверждено') 'не зафиксировали отказ открытия входа из-за чужой блокировки'
