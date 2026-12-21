@@ -259,3 +259,164 @@ function Assert-GateRunServer {
         throw 'Прогон выполнен на другом сервере. Нет подтверждения для этого файла итога.'
     }
 }
+
+function Test-GatePidAlive {
+    param([string]$PidText, [string]$StartText = '', [int[]]$ExcludePids = @())
+    $procId = 0
+    if (-not [int]::TryParse([string]$PidText.Trim(), [ref]$procId) -or $procId -le 0) { return $false }
+    if ($ExcludePids -contains $procId) { return $false }
+    $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+    if ($null -eq $proc) { return $false }
+    if ([string]::IsNullOrWhiteSpace($StartText)) { return $true }
+    try {
+        $actualStart = $proc.StartTime
+        if ($actualStart.ToString('o') -eq $StartText.Trim()) { return $true }
+        $expected = [datetimeoffset]::MinValue
+        if ([datetimeoffset]::TryParse($StartText.Trim(), [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$expected)) {
+            return ([Math]::Abs(($actualStart.ToUniversalTime() - $expected.UtcDateTime).TotalMilliseconds) -lt 50)
+        }
+        return $false
+    }
+    catch {
+        # Нет доступа к времени запуска чужого процесса - считаем его живым.
+        return $true
+    }
+}
+
+function Get-GateParentProcessId {
+    try {
+        if (-not ('GateNativeProcess' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public static class GateNativeProcess {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_BASIC_INFORMATION {
+        public IntPtr ExitStatus;
+        public IntPtr PebBaseAddress;
+        public IntPtr AffinityMask;
+        public IntPtr BasePriority;
+        public IntPtr UniqueProcessId;
+        public IntPtr InheritedFromUniqueProcessId;
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        IntPtr processHandle,
+        int processInformationClass,
+        out PROCESS_BASIC_INFORMATION processInformation,
+        int processInformationLength,
+        out int returnLength);
+
+    public static int GetParentPid() {
+        PROCESS_BASIC_INFORMATION pbi = new PROCESS_BASIC_INFORMATION();
+        int retLen;
+        int status = NtQueryInformationProcess(Process.GetCurrentProcess().Handle, 0, out pbi, Marshal.SizeOf(pbi), out retLen);
+        if (status != 0) { return 0; }
+        return pbi.InheritedFromUniqueProcessId.ToInt32();
+    }
+}
+'@ -ErrorAction Stop
+        }
+        return [int][GateNativeProcess]::GetParentPid()
+    }
+    catch {
+        return 0
+    }
+}
+
+function Find-GateLocalActiveOperation {
+    param([string]$RunsRoot, [string]$DeployRoot = '', [int[]]$ExcludePids = @($PID))
+    $markerRoots = New-Object System.Collections.Generic.List[string]
+    if ($RunsRoot) { $markerRoots.Add($RunsRoot) }
+    if ($DeployRoot -and ($markerRoots -notcontains $DeployRoot)) { $markerRoots.Add($DeployRoot) }
+    foreach ($markerRoot in $markerRoots) {
+        if (-not (Test-Path -LiteralPath $markerRoot)) { continue }
+        foreach ($marker in @(Get-ChildItem -LiteralPath $markerRoot -Filter 'active-run.*.pid' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            try {
+                $raw = [System.IO.File]::ReadAllText($marker.FullName, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF).Trim()
+                if (-not $raw) { continue }
+                $parts = $raw.Split('|')
+                if ($parts.Count -lt 3) { continue }
+                $startPart = if ($parts.Count -ge 4) { $parts[3] } else { '' }
+                if (Test-GatePidAlive -PidText $parts[2] -StartText $startPart -ExcludePids $ExcludePids) {
+                    $label = if ($parts[1]) { $parts[1] } else { $marker.Name }
+                    $detailText = if ($parts[0] -eq 'run') {
+                        "прогон {0}, PID {1}" -f $label, $parts[2]
+                    } else {
+                        "операция {0} ({1}, PID {2})" -f $parts[0], $label, $parts[2]
+                    }
+                    return [pscustomobject]@{
+                        Path      = $marker.FullName
+                        Mode      = $parts[0]
+                        Label     = $label
+                        Pid       = [int]$parts[2]
+                        StartTime = $startPart
+                        Detail    = $detailText
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+    return $null
+}
+
+function Test-GateTransferHeld {
+    param([string]$Directory)
+    if ([string]::IsNullOrWhiteSpace($Directory)) { return $false }
+    $lockPath = Join-Path $Directory 'transfer.lock'
+    if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) { return $false }
+    try {
+        $stream = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'None')
+        $stream.Dispose()
+        return $false
+    }
+    catch [IO.IOException] {
+        $hr = $_.Exception.HResult
+        return ($hr -eq -2147024864 -or $hr -eq -2147024863)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-GateParentDeployMarker {
+    param([string]$DeployRoot, [switch]$InProcess)
+    if ([string]::IsNullOrWhiteSpace($DeployRoot)) { return $null }
+    $allowedModes = @('GitImport', 'Delivery', 'ErpUpdateTemp', 'Rollback', 'Deploy', 'Prepare', 'ApplyPrepared', 'Resume')
+    $parentPid = if ($InProcess) { $PID } else { Get-GateParentProcessId }
+    if ($parentPid -le 0) { return $null }
+    $markerPath = Join-Path $DeployRoot ('active-run.{0}.pid' -f $parentPid)
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return $null }
+    try {
+        $raw = [System.IO.File]::ReadAllText($markerPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF).Trim()
+        $parts = $raw.Split('|')
+        if ($parts.Count -lt 4) { return $null }
+        $mode = $parts[0]
+        $pidText = $parts[2]
+        $startText = $parts[3]
+        if ($allowedModes -notcontains $mode) { return $null }
+        $parsedPid = 0
+        if (-not [int]::TryParse($pidText, [ref]$parsedPid) -or $parsedPid -ne $parentPid) { return $null }
+        if (-not (Test-GatePidAlive -PidText $pidText -StartText $startText)) { return $null }
+        if (-not $InProcess) {
+            $parentStart = [datetimeoffset]::MinValue
+            if (-not [datetimeoffset]::TryParse($startText, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parentStart)) { return $null }
+            $selfStart = (Get-Process -Id $PID).StartTime.ToUniversalTime()
+            if ($parentStart.UtcDateTime -gt $selfStart.AddSeconds(1)) { return $null }
+        }
+        return [pscustomobject]@{
+            Path      = $markerPath
+            Mode      = $mode
+            Label     = $parts[1]
+            Pid       = $parentPid
+            StartTime = $startText
+        }
+    }
+    catch {
+        return $null
+    }
+}

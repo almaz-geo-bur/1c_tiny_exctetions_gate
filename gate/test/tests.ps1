@@ -10656,6 +10656,214 @@ exit 0
             Check-Common $rCont
             Check (@($rCont.ComLog | Select-Object -Skip @($rDesigner.ComLog).Count | Where-Object { $_ -match 'TerminateSession|sessionsDenied=1' }).Count -eq 0) 'явный -OnSessions Continue не отменил автозавершение'
         }
+    },
+    @{
+        Name = 'gate-run-concurrent-guard'
+        Text = 'самостоятельный run.ps1 не стартует при занятом transfer.lock или живом локальном маркере active-run, игнорирует мёртвый маркер и не блокирует сам себя внутри deploy.ps1 -GitImport'
+        Run = {
+            param($Name)
+            # 1) Занятый transfer.lock в GateExchangeDir: самостоятельный run.ps1 выходит до создания папки прогона и вызова 1С.
+            $dir = Join-Path $workRoot ($Name + '-exchange')
+            $null = [IO.Directory]::CreateDirectory($dir)
+            $sb = New-Sandbox $Name -Config @{ File = ''; Server = 'fake'; Base = 'erp_temp_test'; GateExchangeDir = $dir; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+            $guard = [IO.File]::Open((Join-Path $dir 'transfer.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+            try {
+                $rBusy = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Com (New-ComState)
+                Check ($rBusy.ExitCode -ne 0) 'при занятом transfer.lock самостоятельный run.ps1 завершился с кодом 0'
+                Check (($rBusy.Output -join ' ') -match 'занят общий каталог') ("нет сообщения о занятом общем каталоге: " + ($rBusy.Output -join ' '))
+                Check (-not (Test-Path -LiteralPath (Join-Path $sb 'runs'))) 'при занятом transfer.lock создана папка прогона'
+                Check (@($rBusy.Calls).Count -eq 0) 'при занятом transfer.lock были вызовы 1С'
+            } finally { $guard.Dispose() }
+
+            # 2) Живой локальный маркер deploy\active-run.<dummyPid>.pid без GateExchangeDir: самостоятельный run.ps1 не стартует.
+            $sbLocal = New-Sandbox ($Name + '-local')
+            $dummy = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 30' -PassThru -WindowStyle Hidden
+            try {
+                $deployDir = Join-Path $sbLocal 'deploy'
+                $null = [IO.Directory]::CreateDirectory($deployDir)
+                $markerPath = Join-Path $deployDir ('active-run.{0}.pid' -f $dummy.Id)
+                [IO.File]::WriteAllText($markerPath, ('GitImport|20261221-225147|{0}|{1}' -f $dummy.Id, $dummy.StartTime.ToString('o')), $utf8Bom)
+                $rLocal = Invoke-Script -Sandbox $sbLocal -Arguments '-OnNotGreen Keep' -Com (New-ComState)
+                Check ($rLocal.ExitCode -ne 0) 'при живом маркере deploy\active-run run.ps1 завершился с кодом 0'
+                Check (($rLocal.Output -join ' ') -match 'другая операция гейта|active-run|GitImport') ("нет сообщения об активной операции: " + ($rLocal.Output -join ' '))
+                Check (-not (Test-Path -LiteralPath (Join-Path $sbLocal 'runs'))) 'при живом маркере deploy\active-run создана папка прогона'
+                Check (@($rLocal.Calls).Count -eq 0) 'при живом маркере deploy\active-run были вызовы 1С'
+            }
+            finally {
+                if ($dummy -and -not $dummy.HasExited) { Stop-Process -Id $dummy.Id -Force -ErrorAction SilentlyContinue }
+                if ($dummy) { $dummy.Dispose() }
+            }
+
+            # 3) Устаревший маркер с мёртвым PID не мешает запуску.
+            $sbDead = New-Sandbox ($Name + '-dead')
+            $deadDir = Join-Path $sbDead 'deploy'
+            $null = [IO.Directory]::CreateDirectory($deadDir)
+            [IO.File]::WriteAllText((Join-Path $deadDir 'active-run.999999.pid'), 'GitImport|20261220-010000|999999|2000-01-01T00:00:00.0000000+03:00', $utf8Bom)
+            $rDead = Invoke-Script -Sandbox $sbDead -Arguments '-OnNotGreen Keep' -Com (New-ComState)
+            Check-Common $rDead; Check-Verdict $rDead 'GREEN' 0
+
+            # 4) Дочерний run.ps1 внутри deploy.ps1 -GitImport -GitUnattended при настроенном GateExchangeDir не блокирует сам себя.
+            $childExchange = Join-Path $workRoot ($Name + '-child-exchange')
+            $null = [IO.Directory]::CreateDirectory($childExchange)
+            $sbChild = New-GitSandbox ($Name + '-child') -Extra @{ GateExchangeDir = $childExchange; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+            $gh = Get-FakeGh $sbChild
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $boot = Invoke-Script -Sandbox $sbChild -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = (New-GitDumps) } -Com $com -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha (Read-GitStateFile $sbChild).pendingCommit
+            $head = (Get-GhHead -Gh $gh -Branch 'main').Sha
+            $change = [pscustomobject]@{ Path = 'extensions/Доработки/CommonModules/Д/Ext/Module.bsl'; Bytes = $utf8.GetBytes('Процедура Д2() КонецПроцедуры') }
+            $merged = New-GhCommit -Gh $gh -Parent $head -Changes @($change) -Message 'правка для проверки запуска'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $merged
+            Reset-FakeState $sbChild
+            $imp = Invoke-Script -Sandbox $sbChild -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended' -Fake @{ dumps = (New-GitDumps) } -Com $com
+            Check-DeployCommon $imp -LocksExpected $false
+            Check ($imp.ExitCode -eq 0) ("дочерний run.ps1 внутри -GitImport упал (код {0}): {1}" -f $imp.ExitCode, (($imp.Output | Select-Object -Last 8) -join ' | '))
+            $verdicts = @(Get-ChildItem -LiteralPath (Join-Path $sbChild 'runs') -Recurse -Filter 'verdict.json' -ErrorAction SilentlyContinue)
+            Check ($verdicts.Count -eq 1) ("ожидался один verdict.json дочернего прогона, найдено: {0}" -f $verdicts.Count)
+            if ($verdicts.Count -eq 1) {
+                $childVerdict = [IO.File]::ReadAllText($verdicts[0].FullName, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                Check ($childVerdict.verdict -eq 'GREEN') ("ожидался GREEN от дочернего прогона, получено: {0}" -f $childVerdict.verdict)
+            }
+        }
+    },
+    @{
+        Name = 'gate-unittests-dump-busy-stop'
+        Text = 'при занятом конфигураторе на выгрузке тестов нет второго полного дампа, кэш сохраняется, шаг получает FAIL и дальнейшие шаги пропускаются без каскадных WARN'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $unitConfig
+            $null = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+            $r1 = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ absent = @('Тесты'); unittests = @($unitAllOk) }
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+            $cacheXml = Join-Path $sb 'state\unittests\Тесты\temp\Configuration.xml'
+            Check (Test-Path -LiteralPath $cacheXml) 'после первого прогона нет кэша выгрузки тестов'
+
+            Reset-FakeState $sb
+            $busy = 'Ошибка блокировки информационной базы для конфигурирования. Возможно, информационная база уже открыта Конфигуратором. С этой информационной базой уже работает конфигуратор: компьютер: pc1, сеанс: 1'
+            # Запускаем без -UiChannel и с перенаправленным stdin, чтобы Test-UiCanAsk был $false (как в автоматическом прогоне).
+            $scenario2 = Join-Path $sb 'fake\scenario.json'
+            $calls2 = Join-Path $sb 'fake\calls.log'
+            [IO.File]::WriteAllText($scenario2, (ConvertTo-Json -InputObject @{
+                designer = @(@{ match = @('/DumpConfigToFiles', '-Extension Тесты'); exit = 1; log = $busy; times = 2 })
+                unittests = @($unitAllOk)
+            } -Depth 10), $utf8)
+            $beforeRuns = @{}
+            foreach ($d in @(Get-ChildItem -LiteralPath (Join-Path $sb 'runs') -Directory -ErrorAction SilentlyContinue)) { $beforeRuns[$d.Name] = $true }
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'powershell.exe'
+            $psi.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -OnNotGreen Keep' -f (Join-Path $sb 'run.ps1'))
+            $psi.WorkingDirectory = $sb
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = $utf8
+            $psi.StandardErrorEncoding = $utf8
+            $psi.EnvironmentVariables['CI_FAKE_SCENARIO'] = $scenario2
+            $psi.EnvironmentVariables['CI_FAKE_LOG'] = $calls2
+            $psi.EnvironmentVariables['CI_FAST_POLL'] = '1'
+            $proc2 = [Diagnostics.Process]::Start($psi)
+            $proc2.StandardInput.Close()
+            $outTask2 = $proc2.StandardOutput.ReadToEndAsync()
+            $errTask2 = $proc2.StandardError.ReadToEndAsync()
+            if (-not $proc2.WaitForExit(120000)) { try { $proc2.Kill() } catch { }; throw 'r2 не завершился за 120 с' }
+            $null = $outTask2.Wait(15000); $null = $errTask2.Wait(15000)
+            $r2Dir = @(Get-ChildItem -LiteralPath (Join-Path $sb 'runs') -Directory -ErrorAction SilentlyContinue | Where-Object { -not $beforeRuns.ContainsKey($_.Name) } | Sort-Object Name -Descending | Select-Object -First 1)
+            $r2Verdict = $null
+            if ($r2Dir.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $r2Dir[0].FullName 'verdict.json'))) {
+                $r2Verdict = [IO.File]::ReadAllText((Join-Path $r2Dir[0].FullName 'verdict.json'), $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            }
+            $r2Calls = @()
+            if (Test-Path -LiteralPath $calls2) {
+                $r2Calls = @(foreach ($ln in [IO.File]::ReadAllLines($calls2, $utf8)) { [pscustomobject]@{ Line = $ln } })
+            }
+            $r2 = [pscustomobject]@{
+                ExitCode = $proc2.ExitCode
+                Verdict  = $r2Verdict
+                RunDir   = $(if ($r2Dir.Count -eq 1) { $r2Dir[0].FullName } else { '' })
+                Calls    = $r2Calls
+                Output   = @($outTask2.Result -split "`r?`n")
+            }
+            $proc2.Dispose()
+            Check-Verdict $r2 'RED' 1
+            Check ((Get-Calls $r2 @('/DumpConfigToFiles', '-Extension Тесты')).Count -eq 1) 'при занятом конфигураторе выполнился повторный полный дамп тестов'
+            Check (Test-Path -LiteralPath $cacheXml) 'при занятом конфигураторе удалён кэш выгрузки тестов'
+            $dumpStep = Get-Step $r2 'Тесты: выгрузить Тесты'
+            Check ($null -ne $dumpStep -and $dumpStep.status -eq 'FAIL' -and [string]$dumpStep.detail -match 'конфигуратор этой базы открыт в другом сеансе') 'шаг выгрузки тестов должен завершиться FAIL с причиной занятости конфигуратора'
+            Check-Step $r2 'Остальные проверки конфигуратором' 'SKIP'
+            Check-Step $r2 'Канареечный вход' 'SKIP'
+            Check-Step $r2 'Самопроверка' 'SKIP'
+            Check-Step $r2 'Модульные тесты' 'SKIP'
+            Check ($null -eq (Get-Step $r2 'Карта покрытия')) 'при остановке из-за занятого конфигуратора не должно быть ложного WARN карты покрытия'
+
+            Reset-FakeState $sb
+            $r3 = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ unittests = @($unitAllOk) }
+            Check-Common $r3; Check-Verdict $r3 'GREEN' 0
+            $dumpCalls3 = @(Get-Calls $r3 @('/DumpConfigToFiles', '-Extension Тесты'))
+            Check ($dumpCalls3.Count -eq 1 -and $dumpCalls3[0].Line.Contains('-update')) 'после освобождения конфигуратора не переиспользован сохранённый кэш (-update)'
+        }
+    },
+    @{
+        Name = 'gate-unittests-dump-fail-no-stale'
+        Text = 'при обычном сбое или таймауте выгрузки тестов сохраняется отдельный лог полной попытки, не используется старый каталог, а шаг модульных тестов явно сообщает о сбое выгрузки'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $unitConfig
+            $null = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+            $r1 = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ absent = @('Тесты'); unittests = @($unitAllOk) }
+            Check-Common $r1; Check-Verdict $r1 'GREEN' 0
+
+            Reset-FakeState $sb
+            $r2 = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                designer = @(@{ match = @('/DumpConfigToFiles', '-Extension Тесты'); exit = 17; log = 'Ошибка диска'; times = 2 })
+                unittests = @($unitAllOk)
+            }
+            Check-Verdict $r2 'YELLOW' 2
+            Check (Test-Path -LiteralPath (Join-Path $r2.RunDir 'ut_dump_Тесты.log')) 'отсутствует журнал первой попытки ut_dump_Тесты.log'
+            Check (Test-Path -LiteralPath (Join-Path $r2.RunDir 'ut_dump_Тесты_full.log')) 'отсутствует отдельный журнал полной попытки ut_dump_Тесты_full.log'
+            $unitStep = Get-Step $r2 'Модульные тесты'
+            Check ($null -ne $unitStep -and $unitStep.status -eq 'WARN' -and [string]$unitStep.detail -match 'выгрузка тестовых расширений Тесты .* не удалась') ("неверное сообщение при сбое выгрузки: " + $(if ($null -ne $unitStep) { $unitStep.detail } else { 'шага нет' }))
+            Check ((Get-Calls $r2 @('RunUnitTests=')).Count -eq 0) 'после сбоя выгрузки нельзя запускать модульные тесты'
+
+            # Проверка таймаута через AST-загрузку функций: кэш не удаляется, Get-UtCatalogs пропускает расширение из UtDumpFailed.
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'run.ps1'), [ref]$null, [ref]$null)
+            $wanted = @('Invoke-UtDump', 'Invoke-UtPrepare', 'Get-UtCatalogs', 'Invoke-UtStep', 'Test-DesignerBusy')
+            $defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false))
+            foreach ($fn in $defs) { . ([scriptblock]::Create($fn.Extent.Text)) }
+            $unitStateDir = Join-Path $sb 'ast-state'
+            $unitTestsDir = Join-Path $sb 'ast-tests'
+            $RunDir = Join-Path $sb 'ast-run'
+            $null = [IO.Directory]::CreateDirectory($RunDir)
+            $unitTestExtensions = @('Тесты')
+            $baseKey = 'erp_temp_test'
+            $timeoutLoadSec = 60
+            $script:StopRun = $false
+            $script:UtDumpFailed = @{}
+            $script:AstSteps = New-Object System.Collections.Generic.List[object]
+            $cacheDir = Join-Path (Join-Path $unitStateDir 'Тесты') 'temp'
+            $null = [IO.Directory]::CreateDirectory($cacheDir)
+            [IO.File]::WriteAllText((Join-Path $cacheDir 'ConfigDumpInfo.xml'), '<ConfigDumpInfo/>', $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $cacheDir 'Configuration.xml'), '<MetaDataObject/>', $utf8Bom)
+            function Get-UtTempDir { param([string]$Extension) return (Join-Path (Join-Path $unitStateDir $Extension) 'temp') }
+            function Get-UtDirHash { param([string]$Dir) return '' }
+            function Get-UtStatePath { param([string]$Extension) return (Join-Path $unitStateDir ($Extension + '.state.txt')) }
+            function Read-KeyValueFile { param([string]$Path) return @{} }
+            function Get-Setting { param([hashtable]$Table, [string]$Key, $Default) return $Default }
+            function Write-RunLog { param([string]$Message) }
+            function New-StepTelemetryDiagnostic { param($Kind, $Code, $Counts, $Items) return @{ kind = $Kind; code = $Code } }
+            function New-UtTelemetry { param($Code, $Counts, $Catalog, $Results, $Missing) return @{ code = $Code } }
+            function Add-StepResult { param($Name, $Status, $Detail, $Log, $Seconds, $Diagnostic, $UnitTests) $script:AstSteps.Add([pscustomobject]@{ Name = $Name; Status = $Status; Detail = $Detail }) }
+            function Invoke-Designer { param($Command, $LogName, $TimeoutSec, $Title) return [pscustomobject]@{ ExitCode = $null; TimedOut = $true; Seconds = 60; Log = (Join-Path $RunDir $LogName); Lines = @('таймаут') } }
+            function Get-UtCatalog { param($Dir, $Extension) throw 'устаревший каталог не должен читаться после сбоя выгрузки' }
+            Invoke-UtPrepare
+            Check (Test-Path -LiteralPath (Join-Path $cacheDir 'Configuration.xml')) 'при таймауте выгрузки кэш тестов был удалён'
+            $cats = Get-UtCatalogs
+            Check (@($cats).Count -eq 0) 'после таймаута выгрузки Get-UtCatalogs вернул устаревший каталог'
+            Invoke-UtStep
+            $astUnit = @($script:AstSteps | Where-Object { $_.Name -eq 'Модульные тесты' } | Select-Object -First 1)
+            Check ($astUnit.Count -eq 1 -and $astUnit[0].Status -eq 'WARN' -and $astUnit[0].Detail -match 'выгрузка тестовых расширений Тесты .* не удалась') 'после таймаута выгрузки Invoke-UtStep не сообщил о сбое выгрузки'
+        }
     }
 )
 

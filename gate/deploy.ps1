@@ -1621,7 +1621,7 @@ function Update-DumpDir {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
     $result = Invoke-Designer -BaseName $BaseName -Command $command -LogName $logName -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1}" -f $Extension, $BaseName)
-    if ($result.ExitCode -ne 0 -and $hasDump -and -not $result.TimedOut) {
+    if ($result.ExitCode -ne 0 -and $hasDump -and -not $result.TimedOut -and -not (Test-DesignerBusy $result.Lines)) {
         Remove-Item -LiteralPath $dir -Recurse -Force
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         $result = Invoke-Designer -BaseName $BaseName -Command @('/DumpConfigToFiles', ('"{0}"' -f $dir), '-Extension', $Extension) `
@@ -1634,7 +1634,7 @@ function Update-DumpDir {
         Absent = $absent
         Dir    = $dir
         Detail = $result.Text
-        Busy   = ($result.Text.Contains('уже работает конфигуратор') -or $result.Text.Contains('уже открыта Конфигуратором'))
+        Busy   = (Test-DesignerBusy $result.Lines)
     }
 }
 
@@ -9279,6 +9279,10 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         exit 0
     }
     if ($GitExport) {
+        $otherActive = Find-GateLocalActiveOperation -RunsRoot $runsRoot -DeployRoot $deployRoot -ExcludePids @($PID)
+        if ($null -ne $otherActive) {
+            throw ("Уже идёт другая операция гейта ({0}). Выгрузка в Git не начата." -f $otherActive.Detail)
+        }
         Write-UiSection ("ВЫГРУЗИТЬ {0} В GIT ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch)
         Invoke-GitExport -Setup $gitSetup -State $gitState
         # Типовая - туда же, если задан TypicalRepo и её версия изменилась (после обновления типовой).
@@ -9291,6 +9295,10 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         Invoke-GitTypical
         Set-DeployReportResult $script:DeployBranchOutcome
         exit 0
+    }
+    $otherActive = Find-GateLocalActiveOperation -RunsRoot $runsRoot -DeployRoot $deployRoot -ExcludePids @($PID)
+    if ($null -ne $otherActive) {
+        throw ("Уже идёт другая операция гейта ({0}). Загрузка из Git не начата." -f $otherActive.Detail)
     }
     Write-UiSection ("ЗАГРУЗИТЬ ИЗ GIT В {0} ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch)
     $importGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
