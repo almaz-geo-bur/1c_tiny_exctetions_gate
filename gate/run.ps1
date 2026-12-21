@@ -4618,8 +4618,21 @@ function Invoke-UtLoad {
     $state = @{ sourcehash = $SourceHash; loaded = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); run = $runId; temphash = '' }
     if ($dump.Ok) { $state['temphash'] = Get-UtDirHash $dumpDir }
     Save-UtState -Extension $Extension -Values $state
+    if (-not $dump.Ok) {
+        $script:UtDumpFailed[$Extension] = $dump
+        if ($dump.Busy) {
+            $script:StopRun = $true
+            $busyDiag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'designer_busy'
+            $busyDetail = "загрузилось и обновилось из {0}, но при обратной выгрузке конфигуратор этой базы открыт в другом сеансе: закрой его и запусти прогон заново. {1}" -f $Source, (Get-LogTail $dump.Result.Lines 2)
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail $busyDetail -Log $dump.Result.Log -Seconds ($result.Seconds + $update.Seconds) -Diagnostic $busyDiag
+            return $false
+        }
+        $failDiag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'dump_failed'
+        $warnDetail = "загрузилось из {0} ({1} с), но выгрузить обратно не вышло ({2}): правки в конфигураторе temp гейт заметить не сможет, каталог тестов пропущен" -f $Source, ($result.Seconds + $update.Seconds), $dump.Text
+        Add-StepResult -Name $stepName -Status 'WARN' -Detail $warnDetail -Log $dump.Result.Log -Seconds ($result.Seconds + $update.Seconds) -Diagnostic $failDiag
+        return $false
+    }
     $detail = 'из {0}, {1} с' -f $Source, ($result.Seconds + $update.Seconds)
-    if (-not $dump.Ok) { $detail += ('; выгрузить обратно не вышло ({0}): правки в конфигураторе temp гейт заметить не сможет' -f $dump.Text) }
     Add-StepResult -Name $stepName -Status 'OK' -Detail $detail -Log $result.Log -Seconds ($result.Seconds + $update.Seconds)
     return $true
 }
@@ -4702,7 +4715,8 @@ function Invoke-UtPrepare {
                 continue
             }
         }
-        $null = Invoke-UtLoad -Extension $extension -Source $source -SourceHash $sourceHash
+        $loaded = Invoke-UtLoad -Extension $extension -Source $source -SourceHash $sourceHash
+        if (-not $loaded -and $script:StopRun) { break }
     }
 }
 
@@ -5469,6 +5483,7 @@ function Get-UtCheckIgnorePattern {
     # на каждый тест. Модуль теста, который не компилируется, видно в шаге «Модульные тесты».
     $names = New-Object System.Collections.Generic.List[string]
     foreach ($extension in $unitTestExtensions) {
+        if ($script:UtDumpFailed.ContainsKey($extension)) { continue }
         $modules = Join-Path (Get-UtTempDir $extension) 'CommonModules'
         if (-not (Test-Path -LiteralPath $modules)) { continue }
         foreach ($file in @(Get-ChildItem -LiteralPath $modules -Filter '*.xml' -File)) { $names.Add([regex]::Escape($file.BaseName)) }
@@ -6272,6 +6287,21 @@ if (-not $Tests -and -not $SelfCheckGroup) {
     $parentMarker = Get-GateParentDeployMarker -DeployRoot $deployRoot -InProcess:$inProcessDeploy
     $excludePids = @($PID)
     if ($null -ne $parentMarker) { $excludePids += $parentMarker.Pid }
+    $parentHoldsRunLock = ($null -ne $parentMarker -and $parentMarker.Mode -eq 'GitImport')
+    if ($parentHoldsRunLock) {
+        if (-not (Test-GateFileLockHeld (Join-Path $deployRoot 'run.lock'))) {
+            throw 'Не подтверждена локальная блокировка прогона (run.lock). Операция не начата.'
+        }
+    }
+    else {
+        $null = [IO.Directory]::CreateDirectory($deployRoot)
+        try {
+            $script:RunLocalGuard = [IO.File]::Open((Join-Path $deployRoot 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+        }
+        catch {
+            throw 'Уже идёт другой прогон гейта или операция Git (run.lock занят). Дождитесь его завершения и повторите запуск.'
+        }
+    }
     $otherActive = Find-GateLocalActiveOperation -RunsRoot $runsRoot -DeployRoot $deployRoot -ExcludePids $excludePids
     if ($null -ne $otherActive) {
         throw ("Уже идёт другая операция гейта ({0}). Дождитесь её завершения и повторите запуск." -f $otherActive.Detail)
@@ -6289,12 +6319,6 @@ if (-not $Tests -and -not $SelfCheckGroup) {
         }
     }
     $null = [IO.Directory]::CreateDirectory($runsRoot)
-    try {
-        $script:RunLocalGuard = [IO.File]::Open((Join-Path $runsRoot 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
-    }
-    catch {
-        throw 'Уже идёт другой прогон гейта (run.lock занят). Дождитесь его завершения и повторите запуск.'
-    }
     while ($true) {
         $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
         $RunDir = Join-Path $runsRoot $runId

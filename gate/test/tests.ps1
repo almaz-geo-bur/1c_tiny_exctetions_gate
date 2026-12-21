@@ -10725,6 +10725,61 @@ exit 0
                 $childVerdict = [IO.File]::ReadAllText($verdicts[0].FullName, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
                 Check ($childVerdict.verdict -eq 'GREEN') ("ожидался GREEN от дочернего прогона, получено: {0}" -f $childVerdict.verdict)
             }
+
+            # 5) Одновременный старт run.ps1 и deploy.ps1 -GitImport -GitUnattended без GateExchangeDir:
+            # атомарная блокировка runs\run.lock пропускает ровно один процесс.
+            $sbRace = New-GitSandbox ($Name + '-race')
+            $ghRace = Get-FakeGh $sbRace
+            $comRace = New-ComState -TempProcessings @((New-PrintProcessing '1' $printOld))
+            $bootRace = Invoke-Script -Sandbox $sbRace -Script 'deploy.ps1' -Arguments '-GitExport' -Fake @{ dumps = (New-GitDumps) } -Com $comRace -Answers $gitBootstrapAnswers
+            Check-DeployCommon $bootRace -LocksExpected $false
+            Set-GhBranch -Gh $ghRace -Branch 'main' -Sha (Read-GitStateFile $sbRace).pendingCommit
+            Reset-FakeState $sbRace
+            $raceScenario = Join-Path $sbRace 'fake\scenario.json'
+            $raceCalls = Join-Path $sbRace 'fake\calls.log'
+            $raceCom = Join-Path $sbRace 'fake\com.json'
+            [IO.File]::WriteAllText($raceScenario, (ConvertTo-Json -InputObject @{ dumps = (New-GitDumps) } -Depth 10), $utf8)
+            [IO.File]::WriteAllText($raceCom, (ConvertTo-Json -InputObject $comRace -Depth 10), $utf8)
+            $raceProcs = @()
+            foreach ($spec in @(
+                @{ File = 'run.ps1'; Args = '-OnNotGreen Keep' },
+                @{ File = 'deploy.ps1'; Args = '-GitImport -GitUnattended' }
+            )) {
+                $pInfo = New-Object System.Diagnostics.ProcessStartInfo
+                $pInfo.FileName = 'powershell.exe'
+                $pInfo.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f (Join-Path $sbRace $spec.File), $spec.Args)
+                $pInfo.WorkingDirectory = $sbRace
+                $pInfo.UseShellExecute = $false
+                $pInfo.RedirectStandardInput = $true
+                $pInfo.RedirectStandardOutput = $true
+                $pInfo.RedirectStandardError = $true
+                $pInfo.StandardOutputEncoding = $utf8
+                $pInfo.StandardErrorEncoding = $utf8
+                $pInfo.EnvironmentVariables['CI_FAKE_SCENARIO'] = $raceScenario
+                $pInfo.EnvironmentVariables['CI_FAKE_LOG'] = $raceCalls
+                $pInfo.EnvironmentVariables['CI_FAKE_COM'] = $raceCom
+                $pInfo.EnvironmentVariables['CI_FAKE_GITHUB'] = Join-Path $sbRace 'fake-github'
+                $pInfo.EnvironmentVariables['CI_FAST_POLL'] = '1'
+                $pr = [Diagnostics.Process]::Start($pInfo)
+                $pr.StandardInput.Close()
+                $raceProcs += [pscustomobject]@{
+                    Name = $spec.File; Proc = $pr
+                    Out = $pr.StandardOutput.ReadToEndAsync(); Err = $pr.StandardError.ReadToEndAsync()
+                }
+            }
+            $raceResults = @()
+            foreach ($rp in $raceProcs) {
+                if (-not $rp.Proc.WaitForExit(120000)) { try { $rp.Proc.Kill() } catch { }; throw ($rp.Name + ' завис при одновременном запуске') }
+                $null = $rp.Out.Wait(15000); $null = $rp.Err.Wait(15000)
+                $raceResults += [pscustomobject]@{ Name = $rp.Name; ExitCode = $rp.Proc.ExitCode; Output = ($rp.Out.Result + "`n" + $rp.Err.Result) }
+                $rp.Proc.Dispose()
+            }
+            $raceOk = @($raceResults | Where-Object { $_.ExitCode -eq 0 })
+            $raceDenied = @($raceResults | Where-Object { $_.ExitCode -ne 0 })
+            Check ($raceOk.Count -eq 1 -and $raceDenied.Count -eq 1) ("ожидался ровно один допущенный процесс, получено: " + (($raceResults | ForEach-Object { '{0}={1}' -f $_.Name, $_.ExitCode }) -join ', '))
+            if ($raceDenied.Count -eq 1) {
+                Check ($raceDenied[0].Output -match 'run\.lock|другая операция гейта|занят') ("неожиданная причина отказа в гонке: " + $raceDenied[0].Output)
+            }
         }
     },
     @{
@@ -10826,9 +10881,9 @@ exit 0
             Check ($null -ne $unitStep -and $unitStep.status -eq 'WARN' -and [string]$unitStep.detail -match 'выгрузка тестовых расширений Тесты .* не удалась') ("неверное сообщение при сбое выгрузки: " + $(if ($null -ne $unitStep) { $unitStep.detail } else { 'шага нет' }))
             Check ((Get-Calls $r2 @('RunUnitTests=')).Count -eq 0) 'после сбоя выгрузки нельзя запускать модульные тесты'
 
-            # Проверка таймаута через AST-загрузку функций: кэш не удаляется, Get-UtCatalogs пропускает расширение из UtDumpFailed.
+            # Проверка таймаута через AST-загрузку функций: кэш не удаляется, Get-UtCatalogs и Get-UtCheckIgnorePattern пропускают расширение из UtDumpFailed.
             $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'run.ps1'), [ref]$null, [ref]$null)
-            $wanted = @('Invoke-UtDump', 'Invoke-UtPrepare', 'Get-UtCatalogs', 'Invoke-UtStep', 'Test-DesignerBusy')
+            $wanted = @('Invoke-UtDump', 'Invoke-UtPrepare', 'Get-UtCatalogs', 'Invoke-UtStep', 'Get-UtCheckIgnorePattern', 'Test-DesignerBusy')
             $defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false))
             foreach ($fn in $defs) { . ([scriptblock]::Create($fn.Extent.Text)) }
             $unitStateDir = Join-Path $sb 'ast-state'
@@ -10836,15 +10891,19 @@ exit 0
             $RunDir = Join-Path $sb 'ast-run'
             $null = [IO.Directory]::CreateDirectory($RunDir)
             $unitTestExtensions = @('Тесты')
+            $excludedExtensions = @()
+            $cfg = @{}
             $baseKey = 'erp_temp_test'
             $timeoutLoadSec = 60
             $script:StopRun = $false
             $script:UtDumpFailed = @{}
             $script:AstSteps = New-Object System.Collections.Generic.List[object]
             $cacheDir = Join-Path (Join-Path $unitStateDir 'Тесты') 'temp'
-            $null = [IO.Directory]::CreateDirectory($cacheDir)
+            $staleModules = Join-Path $cacheDir 'CommonModules'
+            $null = [IO.Directory]::CreateDirectory($staleModules)
             [IO.File]::WriteAllText((Join-Path $cacheDir 'ConfigDumpInfo.xml'), '<ConfigDumpInfo/>', $utf8Bom)
             [IO.File]::WriteAllText((Join-Path $cacheDir 'Configuration.xml'), '<MetaDataObject/>', $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $staleModules 'УстаревшийМодуль.xml'), '<MetaDataObject/>', $utf8Bom)
             function Get-UtTempDir { param([string]$Extension) return (Join-Path (Join-Path $unitStateDir $Extension) 'temp') }
             function Get-UtDirHash { param([string]$Dir) return '' }
             function Get-UtStatePath { param([string]$Extension) return (Join-Path $unitStateDir ($Extension + '.state.txt')) }
@@ -10860,9 +10919,81 @@ exit 0
             Check (Test-Path -LiteralPath (Join-Path $cacheDir 'Configuration.xml')) 'при таймауте выгрузки кэш тестов был удалён'
             $cats = Get-UtCatalogs
             Check (@($cats).Count -eq 0) 'после таймаута выгрузки Get-UtCatalogs вернул устаревший каталог'
+            $ignorePattern = Get-UtCheckIgnorePattern
+            Check (-not ($ignorePattern -and ('{ДругоеРасширение ОбщийМодуль.УстаревшийМодуль.Модуль(1,1)}: Ошибка' -match $ignorePattern))) 'после таймаута выгрузки имя модуля из устаревшего кэша скрыло замечание конфигуратора'
             Invoke-UtStep
             $astUnit = @($script:AstSteps | Where-Object { $_.Name -eq 'Модульные тесты' } | Select-Object -First 1)
             Check ($astUnit.Count -eq 1 -and $astUnit[0].Status -eq 'WARN' -and $astUnit[0].Detail -match 'выгрузка тестовых расширений Тесты .* не удалась') 'после таймаута выгрузки Invoke-UtStep не сообщил о сбое выгрузки'
+
+            # Проверка обратной выгрузки после успешной загрузки изменённых тестов (ut_dump_*_after.log):
+            # а) обычный сбой -> WARN, модульные тесты не читают старый каталог и не запускаются;
+            # б) занятый конфигуратор -> FAIL, StopRun, дальнейшие шаги SKIP, кэш сохранён.
+            $sbAfterWarn = New-Sandbox ($Name + '-after-warn') -Config $unitConfig
+            $srcAfterWarn = Add-UnitTestSource -Dir (Join-Path $sbAfterWarn 'tests')
+            $aw1 = Invoke-Script -Sandbox $sbAfterWarn -Arguments '-OnNotGreen Keep' -Fake @{ absent = @('Тесты'); unittests = @($unitAllOk) }
+            Check-Common $aw1; Check-Verdict $aw1 'GREEN' 0
+            [IO.File]::AppendAllText((Join-Path $srcAfterWarn 'CommonModules\ОМ_Пример\Ext\Module.bsl'), "`r`n// изменение для повторной загрузки", $utf8Bom)
+            Reset-FakeState $sbAfterWarn
+            $aw2 = Invoke-Script -Sandbox $sbAfterWarn -Arguments '-OnNotGreen Keep' -Fake @{
+                designer = @(@{ match = @('/DumpConfigToFiles', 'ut_dump_Тесты_after'); exit = 17; log = 'Ошибка диска'; times = 2 })
+                unittests = @($unitAllOk)
+            }
+            Check-Verdict $aw2 'YELLOW' 2
+            $awLoad = Get-Step $aw2 'Тесты: загрузить Тесты'
+            Check ($null -ne $awLoad -and $awLoad.status -eq 'WARN') 'при сбое обратной выгрузки шаг загрузки должен иметь статус WARN'
+            $awUnit = Get-Step $aw2 'Модульные тесты'
+            Check ($null -ne $awUnit -and $awUnit.status -eq 'WARN' -and [string]$awUnit.detail -match 'выгрузка тестовых расширений Тесты .* не удалась') 'после сбоя обратной выгрузки шаг модульных тестов не сообщил о сбое выгрузки'
+            Check ((Get-Calls $aw2 @('RunUnitTests=')).Count -eq 0) 'после сбоя обратной выгрузки модульные тесты не должны запускаться по старому каталогу'
+
+            $sbAfterBusy = New-Sandbox ($Name + '-after-busy') -Config $unitConfig
+            $srcAfterBusy = Add-UnitTestSource -Dir (Join-Path $sbAfterBusy 'tests')
+            $ab1 = Invoke-Script -Sandbox $sbAfterBusy -Arguments '-OnNotGreen Keep' -Fake @{ absent = @('Тесты'); unittests = @($unitAllOk) }
+            Check-Common $ab1; Check-Verdict $ab1 'GREEN' 0
+            $abCacheXml = Join-Path $sbAfterBusy 'state\unittests\Тесты\temp\Configuration.xml'
+            [IO.File]::AppendAllText((Join-Path $srcAfterBusy 'CommonModules\ОМ_Пример\Ext\Module.bsl'), "`r`n// изменение для занятого конфигуратора", $utf8Bom)
+            Reset-FakeState $sbAfterBusy
+            $busyAfter = 'Ошибка блокировки информационной базы для конфигурирования. Возможно, информационная база уже открыта Конфигуратором. С этой информационной базой уже работает конфигуратор: компьютер: pc1, сеанс: 2'
+            $abScenario = Join-Path $sbAfterBusy 'fake\scenario.json'
+            $abCalls = Join-Path $sbAfterBusy 'fake\calls.log'
+            [IO.File]::WriteAllText($abScenario, (ConvertTo-Json -InputObject @{
+                designer = @(@{ match = @('/DumpConfigToFiles', 'ut_dump_Тесты_after'); exit = 1; log = $busyAfter; times = 2 })
+                unittests = @($unitAllOk)
+            } -Depth 10), $utf8)
+            $abBefore = @{}
+            foreach ($d in @(Get-ChildItem -LiteralPath (Join-Path $sbAfterBusy 'runs') -Directory -ErrorAction SilentlyContinue)) { $abBefore[$d.Name] = $true }
+            $abPsi = New-Object System.Diagnostics.ProcessStartInfo
+            $abPsi.FileName = 'powershell.exe'
+            $abPsi.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -OnNotGreen Keep' -f (Join-Path $sbAfterBusy 'run.ps1'))
+            $abPsi.WorkingDirectory = $sbAfterBusy
+            $abPsi.UseShellExecute = $false
+            $abPsi.RedirectStandardInput = $true
+            $abPsi.RedirectStandardOutput = $true
+            $abPsi.RedirectStandardError = $true
+            $abPsi.StandardOutputEncoding = $utf8
+            $abPsi.StandardErrorEncoding = $utf8
+            $abPsi.EnvironmentVariables['CI_FAKE_SCENARIO'] = $abScenario
+            $abPsi.EnvironmentVariables['CI_FAKE_LOG'] = $abCalls
+            $abPsi.EnvironmentVariables['CI_FAST_POLL'] = '1'
+            $abProc = [Diagnostics.Process]::Start($abPsi)
+            $abProc.StandardInput.Close()
+            $abOut = $abProc.StandardOutput.ReadToEndAsync(); $abErr = $abProc.StandardError.ReadToEndAsync()
+            if (-not $abProc.WaitForExit(120000)) { try { $abProc.Kill() } catch { }; throw 'ab2 не завершился за 120 с' }
+            $null = $abOut.Wait(15000); $null = $abErr.Wait(15000)
+            $abDir = @(Get-ChildItem -LiteralPath (Join-Path $sbAfterBusy 'runs') -Directory -ErrorAction SilentlyContinue | Where-Object { -not $abBefore.ContainsKey($_.Name) } | Sort-Object Name -Descending | Select-Object -First 1)
+            $abVerdict = $null
+            if ($abDir.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $abDir[0].FullName 'verdict.json'))) {
+                $abVerdict = [IO.File]::ReadAllText((Join-Path $abDir[0].FullName 'verdict.json'), $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            }
+            $abObj = [pscustomobject]@{ ExitCode = $abProc.ExitCode; Verdict = $abVerdict; RunDir = $(if ($abDir.Count -eq 1) { $abDir[0].FullName } else { '' }) }
+            $abProc.Dispose()
+            Check-Verdict $abObj 'RED' 1
+            Check (Test-Path -LiteralPath $abCacheXml) 'при занятом конфигураторе на обратной выгрузке удалён кэш тестов'
+            $abLoad = Get-Step $abObj 'Тесты: загрузить Тесты'
+            Check ($null -ne $abLoad -and $abLoad.status -eq 'FAIL' -and [string]$abLoad.detail -match 'конфигуратор этой базы открыт в другом сеансе') 'при занятом конфигураторе на обратной выгрузке шаг загрузки должен получить FAIL'
+            Check-Step $abObj 'Остальные проверки конфигуратором' 'SKIP'
+            Check-Step $abObj 'Канареечный вход' 'SKIP'
+            Check-Step $abObj 'Самопроверка' 'SKIP'
+            Check-Step $abObj 'Модульные тесты' 'SKIP'
         }
     }
 )

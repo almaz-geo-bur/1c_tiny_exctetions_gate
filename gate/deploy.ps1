@@ -172,12 +172,17 @@ $script:DeployBranchOutcome = 'completed'
 $script:DeploySessionsReport = 'этот запуск не ставил'
 $script:DeployJobsReport = 'этот запуск не ставил'
 $script:ActiveDeployMarker = ''
+$script:DeployRunGuard = $null
 
 function Clear-ActiveDeployMarker {
     if ($script:ActiveDeployMarker -and (Test-Path -LiteralPath $script:ActiveDeployMarker)) {
         Remove-Item -LiteralPath $script:ActiveDeployMarker -Force -ErrorAction SilentlyContinue
     }
     $script:ActiveDeployMarker = ''
+    if ($null -ne $script:DeployRunGuard) {
+        try { $script:DeployRunGuard.Dispose() } catch { }
+        $script:DeployRunGuard = $null
+    }
 }
 
 trap {
@@ -1236,8 +1241,23 @@ if (-not $OperationContext -and -not $NsiCleanup) {
         if ($PSBoundParameters[$flag]) { $kind = $flag; break }
     }
     if ($kind -in @('Deploy', 'Prepare', 'ApplyPrepared', 'Resume', 'Rollback', 'GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp', 'ErpUpdateProd')) {
+        $lockDeployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
+        if ($kind -in @('GitImport', 'GitExport')) {
+            $lockRunsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
+            $null = [IO.Directory]::CreateDirectory($lockDeployRoot)
+            try {
+                $script:DeployRunGuard = [IO.File]::Open((Join-Path $lockDeployRoot 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+            }
+            catch {
+                throw 'Уже идёт другой прогон гейта или операция Git (run.lock занят). Дождитесь его завершения и повторите запуск.'
+            }
+            $otherActive = Find-GateLocalActiveOperation -RunsRoot $lockRunsRoot -DeployRoot $lockDeployRoot -ExcludePids @($PID)
+            if ($null -ne $otherActive) {
+                throw ("Уже идёт другая операция гейта ({0}). Дождитесь её завершения и повторите запуск." -f $otherActive.Detail)
+            }
+        }
         try {
-            $markerDir = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
+            $markerDir = $lockDeployRoot
             $null = [IO.Directory]::CreateDirectory($markerDir)
             $script:ActiveDeployMarker = Join-Path $markerDir ('active-run.{0}.pid' -f $PID)
             $markerProc = Get-Process -Id $PID
@@ -9279,10 +9299,6 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         exit 0
     }
     if ($GitExport) {
-        $otherActive = Find-GateLocalActiveOperation -RunsRoot $runsRoot -DeployRoot $deployRoot -ExcludePids @($PID)
-        if ($null -ne $otherActive) {
-            throw ("Уже идёт другая операция гейта ({0}). Выгрузка в Git не начата." -f $otherActive.Detail)
-        }
         Write-UiSection ("ВЫГРУЗИТЬ {0} В GIT ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch)
         Invoke-GitExport -Setup $gitSetup -State $gitState
         # Типовая - туда же, если задан TypicalRepo и её версия изменилась (после обновления типовой).
@@ -9294,11 +9310,8 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         $script:DeployBranchOutcome = 'completed'
         Invoke-GitTypical
         Set-DeployReportResult $script:DeployBranchOutcome
+        Clear-ActiveDeployMarker
         exit 0
-    }
-    $otherActive = Find-GateLocalActiveOperation -RunsRoot $runsRoot -DeployRoot $deployRoot -ExcludePids @($PID)
-    if ($null -ne $otherActive) {
-        throw ("Уже идёт другая операция гейта ({0}). Загрузка из Git не начата." -f $otherActive.Detail)
     }
     Write-UiSection ("ЗАГРУЗИТЬ ИЗ GIT В {0} ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch)
     $importGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
@@ -9324,6 +9337,7 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         } catch { Add-GateOperationLine -Context $script:DeployReport -Text ('Статус слияния PR не прочитан: ' + $_.Exception.Message) }
     }
     Set-DeployReportResult $importOutcome -Text ('{0}. Коммит {1}, прогон {2}, код {3}.' -f $importNote, $script:GitImportLast.commit, $script:GitImportLast.run, $gitCode)
+    Clear-ActiveDeployMarker
     exit $gitCode
 }
 

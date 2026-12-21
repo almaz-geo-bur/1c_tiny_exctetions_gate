@@ -364,13 +364,12 @@ function Find-GateLocalActiveOperation {
     return $null
 }
 
-function Test-GateTransferHeld {
-    param([string]$Directory)
-    if ([string]::IsNullOrWhiteSpace($Directory)) { return $false }
-    $lockPath = Join-Path $Directory 'transfer.lock'
-    if (-not (Test-Path -LiteralPath $lockPath -PathType Leaf)) { return $false }
+function Test-GateFileLockHeld {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     try {
-        $stream = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'None')
+        $stream = [IO.File]::Open($Path, 'Open', 'ReadWrite', 'None')
         $stream.Dispose()
         return $false
     }
@@ -381,6 +380,12 @@ function Test-GateTransferHeld {
     catch {
         return $false
     }
+}
+
+function Test-GateTransferHeld {
+    param([string]$Directory)
+    if ([string]::IsNullOrWhiteSpace($Directory)) { return $false }
+    return (Test-GateFileLockHeld (Join-Path $Directory 'transfer.lock'))
 }
 
 function Get-GateParentDeployMarker {
