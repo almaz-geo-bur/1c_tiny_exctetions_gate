@@ -873,5 +873,85 @@ function Get-TestLockTime {
             Check (($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg') 'начали загрузку при потере блокировки'
             Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other' -and $r.ComState.bases.erp_temp_test.deniedMessage -eq 'OtherLock') 'изменили чужую блокировку'
         }
+    },
+    @{
+        Name = 'gate-temp-sessions-lock-lost-after-wait'
+        Text = 'если запрет заменили во время ожидания COMConsole до первой серии команд, новый сеанс не завершается и чужая блокировка не меняется'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            $params.Com.sessions = @(
+                @{ id = 8; base = 'erp_temp_test'; app = 'COMConsole'; user = 'Svc'; host = 'srv1'; remainingReads = 1 },
+                @{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Other'; host = 'pc3' })
+            $fakePath = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $fakeCode = [IO.File]::ReadAllText($fakePath)
+            $inject = 'if ($pending -and $state.bases.erp_temp_test.sessionsDenied) { $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties["remainingReads"] -or $_.remainingReads -gt 0 }) + @([pscustomobject]@{ id=9; base="erp_temp_test"; app="1CV8C"; user="NewUser"; host="pc9"; started="17.11.2026 10:02:00" }); $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock"; Save-FakeComState $this.StateFile $state }'
+            $target = 'if ($pending) {' + [Environment]::NewLine + '            $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties[''remainingReads''] -or $_.remainingReads -gt 0 })' + [Environment]::NewLine + '            Save-FakeComState $this.StateFile $state' + [Environment]::NewLine + '        }'
+            $fakeCode = $fakeCode.Replace($target, $inject)
+            [IO.File]::WriteAllText($fakePath, $fakeCode, $utf8Bom)
+            $r = Invoke-Script @params
+            $output = $r.Output -join ' '
+            Check ($r.ExitCode -ne 0 -and $output -match 'Блокировку начала сеансов изменили или сняли') 'не остановились после замены блокировки во время ожидания'
+            Check ($output -match 'Открытие входа после предупреждения не подтверждено') 'не зафиксировали отказ открытия входа из-за чужой блокировки'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 9$' }).Count -eq 0) 'завершили новый сеанс при чужой блокировке'
+            Check (($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg') 'начали загрузку при потере блокировки'
+            Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other' -and $r.ComState.bases.erp_temp_test.deniedMessage -eq 'OtherLock') 'изменили чужую блокировку'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-lock-lost-before-empty'
+        Text = 'если запрет заменили до получения пустого списка после ожидания COMConsole, гейт останавливается без загрузки и не трогает чужую блокировку'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            $params.Com.sessions = @(
+                @{ id = 8; base = 'erp_temp_test'; app = 'COMConsole'; user = 'Svc'; host = 'srv1'; remainingReads = 1 },
+                @{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Other'; host = 'pc3' })
+            $fakePath = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $fakeCode = [IO.File]::ReadAllText($fakePath)
+            $inject = 'if ($pending -and $state.bases.erp_temp_test.sessionsDenied) { $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties["remainingReads"] -or $_.remainingReads -gt 0 }); $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock"; Save-FakeComState $this.StateFile $state }'
+            $target = 'if ($pending) {' + [Environment]::NewLine + '            $state.sessions = @($state.sessions | Where-Object { -not $_.PSObject.Properties[''remainingReads''] -or $_.remainingReads -gt 0 })' + [Environment]::NewLine + '            Save-FakeComState $this.StateFile $state' + [Environment]::NewLine + '        }'
+            $fakeCode = $fakeCode.Replace($target, $inject)
+            [IO.File]::WriteAllText($fakePath, $fakeCode, $utf8Bom)
+            $r = Invoke-Script @params
+            $output = $r.Output -join ' '
+            Check ($r.ExitCode -ne 0 -and $output -match 'Блокировку начала сеансов изменили или сняли') 'пропустили заключительную проверку после ожидания'
+            Check ($output -match 'Открытие входа после предупреждения не подтверждено') 'не зафиксировали отказ открытия входа из-за чужой блокировки'
+            Check (($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg') 'начали загрузку при потере блокировки перед пустым списком'
+            Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other' -and $r.ComState.bases.erp_temp_test.deniedMessage -eq 'OtherLock') 'изменили чужую блокировку'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-autoterm-worker-delay'
+        Text = 'при автозавершении с задержкой закрытия служебной консоли гейт не зацикливается и завершает работу успешно без отключения COMConsole'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            Enable-WorkerConsoleCase $params
+            $params.Com.workerDelayReads = 2
+            $params.Com.sessions = @(
+                @{ id = 11; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc1'; started = '17.11.2026 10:00:00' },
+                @{ id = 13; base = 'erp_base'; app = '1CV8C'; user = 'ProdUser'; host = 'pc3' })
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 11$' }).Count -eq 1) 'разрешённый сеанс не завершён ровно один раз'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession (?!11$)' }).Count -eq 0) 'отключили служебную консоль или сеанс другой базы'
+            $lockIdx = -1
+            $termIdx = -1
+            for ($i = 0; $i -lt @($r.ComLog).Count; $i++) {
+                if ($lockIdx -lt 0 -and $r.ComLog[$i] -match 'sessionsDenied=1') { $lockIdx = $i }
+                if ($termIdx -lt 0 -and $r.ComLog[$i] -match 'TerminateSession 11$') { $termIdx = $i }
+            }
+            $stopWorkers = @($r.ComLog[($lockIdx + 1)..($termIdx - 1)] | Where-Object { $_ -match 'OpenWorker ' }).Count
+            $allWorkers = @($r.ComLog | Where-Object { $_ -match 'OpenWorker ' }).Count
+            Check ($lockIdx -ge 0 -and $termIdx -gt $lockIdx -and $stopWorkers -le 2) ("повторные открытия рабочего процесса перед TerminateSession 11: $stopWorkers (всего $allWorkers)")
+            Check ($allWorkers -le 12) ("слишком много открытий рабочего процесса за прогон: $allWorkers")
+            Check (-not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'блокировка входа не снята'
+        }
     }
 )

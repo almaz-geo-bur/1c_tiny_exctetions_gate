@@ -9203,6 +9203,8 @@ function Wait-TestSessionExit {
                 }
             }
             $waited = $true
+            # Подтверждение запрета действительно только для непосредственно следующего чтения списка.
+            $lockFresh = $false
             Write-UiProgress -Title $title -Elapsed $clock.Elapsed.TotalSeconds -Detail $detail
             Start-Sleep -Milliseconds 500
         }
@@ -9437,6 +9439,7 @@ function Stop-TestBaseSessions {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $waiting = $false
     $lockFresh = [bool]$LockVerified
+    $reconfirmedLock = $false
     try {
         while ($true) {
             $current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))
@@ -9464,10 +9467,11 @@ function Stop-TestBaseSessions {
                 throw $message
             }
             if (-not $pending) {
-                if ($lockFresh) { break }
-                # После ожидания консоли или без внешнего подтверждения заново сверяем запрет перед серией команд.
+                if ($lockFresh -or $reconfirmedLock) { break }
+                # После ожидания консоли или без внешнего подтверждения делаем одну сверку запрета,
+                # чтобы создаваемая проверкой COMConsole не зациклила ожидание.
                 Assert-TestWriteLock
-                $lockFresh = $true
+                $reconfirmedLock = $true
                 continue
             }
             $lockFresh = $false
