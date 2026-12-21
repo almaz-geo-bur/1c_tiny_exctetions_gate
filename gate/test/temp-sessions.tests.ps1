@@ -757,7 +757,9 @@ if (Test-Path $log) {
             foreach ($line in $r.ComLog) {
                 if ($line -match 'OpenWorker ') { $open++ }
                 if ($line -match 'CloseWorker ') { $open-- }
-                if ($line -match 'Designer |TerminateSession |PendingSession ') { Check ($open -eq 0) "Собственная консоль открыта при $line" }
+                Check ($open -ge 0 -and $open -le 1) "лишняя консоль при $line"
+                if ($line -match 'Designer |PendingSession ') { Check ($open -eq 0) "Собственная консоль открыта при $line" }
+                if ($line -match 'TerminateSession (4|7|11|12)$') { Check ($open -eq 1) "нет общего канала сверки запрета при $line" }
             }
             Check ($open -eq 0 -and @($r.ComState.sessions).Count -eq 1 -and $r.ComState.sessions[0].id -eq 5) 'консоль не закрыта или нарушены границы базы'
         }
@@ -794,7 +796,9 @@ if (Test-Path $log) {
             foreach ($line in $r.ComLog) {
                 if ($line -match 'OpenWorker ') { $open++ }
                 if ($line -match 'CloseWorker ') { $open-- }
-                if ($line -match 'Designer |TerminateSession |PendingSession ') { Check ($open -eq 0) "Собственная консоль открыта при $line" }
+                Check ($open -ge 0 -and $open -le 1) "лишняя консоль при $line"
+                if ($line -match 'Designer |PendingSession ') { Check ($open -eq 0) "Собственная консоль открыта при $line" }
+                if ($line -match 'TerminateSession (4|7|11|12)$') { Check ($open -eq 1) "нет общего канала сверки запрета при $line" }
             }
             Check ($open -eq 0 -and -not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'консоль не закрыта или осталась блокировка входа'
         }
@@ -923,6 +927,54 @@ function Get-TestLockTime {
             Check ($output -match 'Открытие входа после предупреждения не подтверждено') 'не зафиксировали отказ открытия входа из-за чужой блокировки'
             Check (($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg') 'начали загрузку при потере блокировки перед пустым списком'
             Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other' -and $r.ComState.bases.erp_temp_test.deniedMessage -eq 'OtherLock') 'изменили чужую блокировку'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-lost-after-warning'
+        Text = 'после предупреждения смена запрета между двумя командами останавливает серию и сохраняет чужую блокировку'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            Enable-WorkerConsoleCase $params
+            $params.Com.sessions = @(
+                @{ id = 11; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc1' },
+                @{ id = 12; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc2' })
+            $fakePath = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $fakeCode = [IO.File]::ReadAllText($fakePath)
+            $inject = 'if ($Session.SessionID -eq 11) { $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock" }'
+            $save = '$state | Add-Member -NotePropertyName sessions -NotePropertyValue $left'
+            [IO.File]::WriteAllText($fakePath, $fakeCode.Replace($save, ($inject + '; ' + $save)), $utf8Bom)
+            $r = Invoke-Script @params
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($r.ExitCode -ne 0 -and $report -match 'Открытие входа после предупреждения не подтверждено') 'не остановились после смены запрета'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 11$' }).Count -eq 1) 'первая команда не выполнена'
+            Check (($r.ComLog -join ' ') -notmatch 'TerminateSession 12|Designer /LoadCfg') 'отключили второй сеанс или начали загрузку при чужом запрете'
+            Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other') 'изменили чужой запрет'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-lost-between-commands'
+        Text = 'смена запрета между двумя командами останавливает серию и сохраняет чужую блокировку'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            Enable-WorkerConsoleCase $params
+            $params.Com.sessions = @(
+                @{ id = 11; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc1' },
+                @{ id = 12; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc2' })
+            $fakePath = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $fakeCode = [IO.File]::ReadAllText($fakePath)
+            $inject = 'if ($Session.SessionID -eq 11) { $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock" }'
+            $save = '$state | Add-Member -NotePropertyName sessions -NotePropertyValue $left'
+            [IO.File]::WriteAllText($fakePath, $fakeCode.Replace($save, ($inject + '; ' + $save)), $utf8Bom)
+            $r = Invoke-Script @params
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($r.ExitCode -ne 0 -and $report -match 'Кластер не подтвердил наш запрет входа') 'не остановились после смены запрета'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 11$' }).Count -eq 1) 'первая команда не выполнена'
+            Check (($r.ComLog -join ' ') -notmatch 'TerminateSession 12|Designer /LoadCfg') 'отключили второй сеанс или начали загрузку при чужом запрете'
+            Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other') 'изменили чужой запрет'
         }
     },
     @{
