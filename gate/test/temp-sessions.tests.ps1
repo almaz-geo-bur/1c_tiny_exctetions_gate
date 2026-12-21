@@ -930,6 +930,48 @@ function Get-TestLockTime {
         }
     },
     @{
+        Name = 'gate-temp-sessions-replaced-at-first-read-warn'
+        Text = 'смена запрета во время выборки первого списка до команды warn'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            Enable-WorkerConsoleCase $params
+            $params.Com.sessions = @(
+                @{ id = 11; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc1' })
+            $path = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $code = [IO.File]::ReadAllText($path)
+            $idx = $code.IndexOf('return , $list.ToArray()', $code.IndexOf('$agent | Add-Member -MemberType ScriptMethod -Name GetInfoBaseSessions'))
+            $change = 'if ($state.bases.erp_temp_test.sessionsDenied) { $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock"; Save-FakeComState $this.StateFile $state }'
+            [IO.File]::WriteAllText($path, $code.Insert($idx, $change + [Environment]::NewLine + '        '), $utf8Bom)
+            $r = Invoke-Script @params
+            Check ($r.ExitCode -ne 0) 'потерю блокировки не заметили'
+            Check (($r.ComLog -join ' ') -notmatch 'TerminateSession |Designer /LoadCfg') 'отключили первый сеанс или начали загрузку после смены запрета'
+            Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other') 'изменили чужой запрет'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-replaced-at-first-read-auto'
+        Text = 'смена запрета во время выборки первого списка до команды auto'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            Enable-WorkerConsoleCase $params
+            $params.Com.sessions = @(
+                @{ id = 11; base = 'erp_temp_test'; app = '1CV8C'; user = 'BotUser'; host = 'pc1' })
+            $path = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $code = [IO.File]::ReadAllText($path)
+            $idx = $code.IndexOf('return , $list.ToArray()', $code.IndexOf('$agent | Add-Member -MemberType ScriptMethod -Name GetInfoBaseSessions'))
+            $change = 'if ($state.bases.erp_temp_test.sessionsDenied) { $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock"; Save-FakeComState $this.StateFile $state }'
+            [IO.File]::WriteAllText($path, $code.Insert($idx, $change + [Environment]::NewLine + '        '), $utf8Bom)
+            $r = Invoke-Script @params
+            Check ($r.ExitCode -ne 0) 'потерю блокировки не заметили'
+            Check (($r.ComLog -join ' ') -notmatch 'TerminateSession |Designer /LoadCfg') 'отключили первый сеанс или начали загрузку после смены запрета'
+            Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other') 'изменили чужой запрет'
+        }
+    },
+    @{
         Name = 'gate-temp-sessions-lost-after-warning'
         Text = 'после предупреждения смена запрета между двумя командами останавливает серию и сохраняет чужую блокировку'
         Run = {
@@ -995,7 +1037,7 @@ function Get-TestLockTime {
             $wait = $code.IndexOf('Start-Sleep -Milliseconds 500', $end)
             Check ($wait -gt $end) 'не нашли ожидание служебной консоли'
             $inject = @'
-if ($reconfirmedLock) {
+if (([IO.File]::ReadAllText((Join-Path (Split-Path $env:CI_FAKE_COM) 'com.log')) -match 'sessionsDenied=1 (?s:.*)OpenWorker (?s:.*)OpenWorker ')) {
     $state = [IO.File]::ReadAllText($env:CI_FAKE_COM) | ConvertFrom-Json
     $state.bases.erp_temp_test.permissionCode = 'other'
     $state.bases.erp_temp_test.deniedMessage = 'OtherLock'
@@ -1045,9 +1087,9 @@ if ($reconfirmedLock) {
             }
             $allWorkers = @($r.ComLog | Where-Object { $_ -match 'OpenWorker ' }).Count
             Check ($lockIdx -ge 0 -and $termIdx -gt $lockIdx -and $stopWorkers -le 2) ("повторные открытия рабочего процесса перед TerminateSession 11: $stopWorkers (всего $allWorkers)")
-            # Первый PendingSession отмечает само чтение списка. Второй означал бы,
-            # что после подтверждения блокировки опять ждали закрытия той же консоли.
-            Check ($waitsAfterLastWorker.Count -eq 1) ("ожидалось одно чтение служебного сеанса сразу после повторной сверки: $($waitsAfterLastWorker -join ', ')")
+            # После чтения запрета сразу отправляем команду, без ожидания консоли.
+            Check ($waitsAfterLastWorker.Count -eq 0) ("после сверки запрета ждали консоль: $($waitsAfterLastWorker -join ', ')")
+            Check (($r.ComLog[($lockIdx + 1)..($lastWorkerBeforeTerm - 1)] -join ' ') -match 'PendingSession ') 'не воспроизведено ожидание консоли до финальной сверки'
             Check ($allWorkers -le 12) ("слишком много открытий рабочего процесса за прогон: $allWorkers")
             Check (-not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'блокировка входа не снята'
         }
