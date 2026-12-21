@@ -828,5 +828,50 @@ function Get-TestLockTime {
             Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 12$' }).Count -eq 0) 'второй сеанс завершён после истечения срока'
             Check (($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg' -and -not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'началась загрузка или осталась блокировка входа'
         }
+    },
+    @{
+        Name = 'gate-temp-sessions-lock-lost-before-next-batch'
+        Text = 'если после первой серии команд запрет входа заменили и появился новый сеанс, гейт останавливается без его завершения и не трогает чужую блокировку'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            $params.Com.terminateDelayReads = 1
+            $fakePath = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $fakeCode = [IO.File]::ReadAllText($fakePath)
+            $inject = 'if ($Session.SessionID -eq 7) { $left += [pscustomobject]@{ id=9; base="erp_temp_test"; app="1CV8C"; user="NewUser"; host="pc9"; started="17.11.2026 10:02:00" }; $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock" }'
+            $save = '$state | Add-Member -NotePropertyName sessions -NotePropertyValue $left'
+            $fakeCode = $fakeCode.Replace($save, ($inject + '; ' + $save))
+            [IO.File]::WriteAllText($fakePath, $fakeCode, $utf8Bom)
+            $r = Invoke-Script @params
+            $output = $r.Output -join ' '
+            Check ($r.ExitCode -ne 0 -and $output -match 'Блокировку начала сеансов изменили или сняли') 'не зафиксировали изменение блокировки перед новой серией'
+            Check ($output -match 'Открытие входа после предупреждения не подтверждено') 'не зафиксировали отказ открытия входа из-за чужой блокировки'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 9$' }).Count -eq 0) 'завершили новый сеанс при чужой блокировке'
+            Check (($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg') 'начали загрузку при потере блокировки'
+            Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other' -and $r.ComState.bases.erp_temp_test.deniedMessage -eq 'OtherLock') 'изменили чужую блокировку'
+        }
+    },
+    @{
+        Name = 'gate-temp-sessions-autoterm-lock-lost-before-next-batch'
+        Text = 'при автозавершении замена запрета после первой серии останавливает отключение нового разрешённого сеанса'
+        Run = {
+            param($Name)
+            $params = New-TempAutoTerminateCase $Name
+            $params.Com.terminateDelayReads = 1
+            $fakePath = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $fakeCode = [IO.File]::ReadAllText($fakePath)
+            $inject = 'if ($Session.SessionID -eq 11) { $left += [pscustomobject]@{ id=2; base="erp_temp_test"; app="1CV8C"; user="BotUser"; host="pc2"; started="17.11.2026 10:02:00" }; $b=$state.bases.erp_temp_test; $b.permissionCode="other"; $b.deniedMessage="OtherLock" }'
+            $save = '$state | Add-Member -NotePropertyName sessions -NotePropertyValue $left'
+            $fakeCode = $fakeCode.Replace($save, ($inject + '; ' + $save))
+            [IO.File]::WriteAllText($fakePath, $fakeCode, $utf8Bom)
+            $r = Invoke-Script @params
+            $report = [IO.File]::ReadAllText((Join-Path $r.RunDir 'run.log'))
+            Check ($r.ExitCode -ne 0 -and $report -match 'Кластер не подтвердил наш запрет входа') 'не остановились после замены блокировки при автозавершении'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession 2$' }).Count -eq 0) 'завершили новый сеанс при чужой блокировке'
+            Check (($r.ComLog -join ' ') -notmatch 'Designer /LoadCfg') 'начали загрузку при потере блокировки'
+            Check ($r.ComState.bases.erp_temp_test.sessionsDenied -and $r.ComState.bases.erp_temp_test.permissionCode -eq 'other' -and $r.ComState.bases.erp_temp_test.deniedMessage -eq 'OtherLock') 'изменили чужую блокировку'
+        }
     }
 )

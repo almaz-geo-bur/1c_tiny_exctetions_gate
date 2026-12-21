@@ -9045,14 +9045,9 @@ function Wait-TestSessionWarning {
     if ($answer -ne 'ready') { throw [OperationCanceledException]::new('Предупреждение отменено. Загрузку не начинаю.') }
 }
 
-function Stop-WarnedTestSessions {
-    param($Link, [object[]]$Sessions, [hashtable]$Sent)
-    # После отсчёта действует запрет на вход в эту базу. Агент может показать
-    # последний вход только при повторном чтении. Каждому сеансу даём одну команду.
-    if ($sessionPolicy -ne 'Warn' -and @($Sessions | Where-Object { $_.IsDesigner }).Count) {
-        throw 'Во время предупреждения открыли конфигуратор. Закрой его и повтори запуск.'
-    }
-    $target = Get-TestSessionAddress $Link
+function Get-PendingWarnedTestSessions {
+    param([object[]]$Sessions, [hashtable]$Sent)
+    $list = New-Object System.Collections.Generic.List[object]
     foreach ($entry in $Sessions) {
         # Чтение свойств само создаёт COMConsole. Не отключаем такую консоль принудительно.
         if ($entry.App -eq 'COMConsole' -and -not @($script:TestWindow.Approved | Where-Object {
@@ -9060,9 +9055,26 @@ function Stop-WarnedTestSessions {
         }).Count) { continue }
         $key = Get-TestSessionKey $entry.Id $entry.Started $entry.App $entry.User
         if ($Sent.ContainsKey($key)) { continue }
+        $list.Add($entry)
+    }
+    return $list.ToArray()
+}
+
+function Stop-WarnedTestSessions {
+    param($Link, [object[]]$Sessions, [hashtable]$Sent, [switch]$LockVerified)
+    # После отсчёта действует запрет на вход в эту базу. Агент может показать
+    # последний вход только при повторном чтении. Каждому сеансу даём одну команду.
+    if ($sessionPolicy -ne 'Warn' -and @($Sessions | Where-Object { $_.IsDesigner }).Count) {
+        throw 'Во время предупреждения открыли конфигуратор. Закрой его и повтори запуск.'
+    }
+    $pending = @(Get-PendingWarnedTestSessions $Sessions $Sent)
+    if (-not $pending.Count) { return }
+    # Принадлежность запрета подтверждается один раз перед серией команд, без OpenWorker на каждый сеанс.
+    if (-not $LockVerified) { Assert-TestWriteLock }
+    $target = Get-TestSessionAddress $Link
+    foreach ($entry in $pending) {
+        $key = Get-TestSessionKey $entry.Id $entry.Started $entry.App $entry.User
         Test-UiStop
-        # Запрет входа уже подтверждён на входе ожидания и перепроверяется после выхода сеансов.
-        # Повторное подключение к рабочему процессу здесь создаёт COMConsole и задерживает TerminateSession.
         Assert-TestLockTime
         $Sent[$key] = $true
         try {
@@ -9084,6 +9096,7 @@ function Wait-TestSessionExit {
     # Пока сеансы уходят, опрашиваем только агент. Повторное чтение свойств
     # через рабочий процесс само может создавать новые COMConsole.
     Assert-TestWriteLock
+    $lockFresh = $true
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $autoTerminate = (-not $AfterWarning -and $null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('AutoTerminate') -and [bool]$script:TestWindow.AutoTerminate)
     $sent = @{}
@@ -9105,7 +9118,7 @@ function Wait-TestSessionExit {
             }
             else {
                 if (-not $sessions.Count) {
-                    if (-not $waited -or $confirmedAfterWait) { break }
+                    if (-not $waited -or $confirmedAfterWait -or $lockFresh) { break }
                     # Только одно повторное чтение свойств. Если оно породит ещё одну
                     # консоль, далее ждём её выхода исключительно через агент.
                     Assert-TestWriteLock
@@ -9115,10 +9128,23 @@ function Wait-TestSessionExit {
                 $readErrors = 0
                 if ($AfterWarning) {
                     if ($clock.Elapsed.TotalSeconds -lt $TimeoutSec) {
-                        $sentBefore = $sent.Count
-                        Stop-WarnedTestSessions $Link $sessions $sent
-                        # Минуту на подтверждение считаем после первой серии команд.
-                        if ($sentBefore -eq 0 -and $sent.Count -gt 0) { $clock.Restart() }
+                        if ($sessionPolicy -ne 'Warn' -and @($sessions | Where-Object { $_.IsDesigner }).Count) {
+                            throw 'Во время предупреждения открыли конфигуратор. Закрой его и повтори запуск.'
+                        }
+                        $pending = @(Get-PendingWarnedTestSessions $sessions $sent)
+                        if ($pending.Count -gt 0) {
+                            if (-not $lockFresh) {
+                                # Перед новой серией команд заново подтверждаем свой запрет и сразу перечитываем список.
+                                Assert-TestWriteLock
+                                $lockFresh = $true
+                                continue
+                            }
+                            $sentBefore = $sent.Count
+                            Stop-WarnedTestSessions $Link $pending $sent -LockVerified
+                            $lockFresh = $false
+                            # Минуту на подтверждение считаем после первой серии команд.
+                            if ($sentBefore -eq 0 -and $sent.Count -gt 0) { $clock.Restart() }
+                        }
                     }
                 }
                 else {
@@ -9142,10 +9168,16 @@ function Wait-TestSessionExit {
                         throw $message
                     }
                     if ($toTerminate.Count -gt 0 -and $clock.Elapsed.TotalSeconds -lt $TimeoutSec) {
+                        if (-not $lockFresh) {
+                            # Перед новой серией автозавершения заново подтверждаем свой запрет и сразу перечитываем список.
+                            Assert-TestWriteLock
+                            $lockFresh = $true
+                            continue
+                        }
                         $target = Get-TestSessionAddress $Link
                         foreach ($item in $toTerminate) {
                             Test-UiStop
-                            # Запрет входа уже подтверждён на входе ожидания и перепроверяется после выхода сеансов.
+                            # Запрет входа подтверждён перед этой серией команд.
                             Assert-TestLockTime
                             $sent[$item.Key] = $true
                             try {
@@ -9156,6 +9188,7 @@ function Wait-TestSessionExit {
                             Write-RunLog ('Завершение сеансов: ' + $line)
                             Add-PrepLine $line
                         }
+                        $lockFresh = $false
                     }
                 }
                 $ids = $sessions.Id -join ', '
@@ -9360,7 +9393,7 @@ function Start-TestWriteWindow {
     }
     else {
         Assert-TestWriteLock
-        foreach ($line in @(Stop-TestBaseSessions -Link $link -Approved $window.Approved -AutoTerminate:$window.AutoTerminate)) { Add-PrepLine $line }
+        foreach ($line in @(Stop-TestBaseSessions -Link $link -Approved $window.Approved -AutoTerminate:$window.AutoTerminate -LockVerified)) { Add-PrepLine $line }
         Wait-TestSessionExit -Link $link
     }
 }
@@ -9390,7 +9423,7 @@ function Stop-TestBaseSessions {
     # Конфигураторы не трогаются: в них могут быть несохранённые правки. С -Designers наоборот: завершаются
     # только конфигураторы (ответ «закрыть отсюда» перед началом прогона).
     # Возвращает строки для человека.
-    param($Link = $null, [switch]$Designers, [object[]]$Approved = @(), [switch]$AutoTerminate)
+    param($Link = $null, [switch]$Designers, [object[]]$Approved = @(), [switch]$AutoTerminate, [switch]$LockVerified)
     $lines = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrEmpty($script:FileBase)) {
         $lines.Add('база файловая: завершать сеансы через агент сервера нечем')
@@ -9403,6 +9436,7 @@ function Stop-TestBaseSessions {
     # Новую консоль не отключаем. Перед первой командой заново сверяем весь список.
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $waiting = $false
+    $lockFresh = [bool]$LockVerified
     try {
         while ($true) {
             $current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))
@@ -9429,7 +9463,14 @@ function Stop-TestBaseSessions {
                 }
                 throw $message
             }
-            if (-not $pending) { break }
+            if (-not $pending) {
+                if ($lockFresh) { break }
+                # После ожидания консоли или без внешнего подтверждения заново сверяем запрет перед серией команд.
+                Assert-TestWriteLock
+                $lockFresh = $true
+                continue
+            }
+            $lockFresh = $false
             Test-UiStop
             Assert-TestLockTime
             if ($clock.Elapsed.TotalSeconds -ge 60) { throw 'Новая служебная консоль осталась в базе через 60 с. Автозавершение отменено.' }
