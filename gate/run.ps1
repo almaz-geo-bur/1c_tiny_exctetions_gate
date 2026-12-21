@@ -9474,6 +9474,12 @@ function Stop-TestBaseSessions {
                 $reconfirmedLock = $true
                 continue
             }
+            if ($reconfirmedLock) {
+                # Повторная сверка запрета выше могла сама породить COMConsole.
+                # Не ждём её здесь, чтобы не затягивать паузу после проверки запрета:
+                # сверенные разрешённые сеансы завершаем сразу, а неразрешённую COMConsole пропускаем.
+                break
+            }
             $lockFresh = $false
             Test-UiStop
             Assert-TestLockTime
@@ -9491,6 +9497,13 @@ function Stop-TestBaseSessions {
         if ($isDesigner -and -not $Designers) {
             $lines.Add(("{0} - конфигуратор, не трогаю: закрой его сам" -f $description))
             continue
+        }
+        if ($Approved.Count -and [string]$session.AppID -eq 'COMConsole') {
+            $sId = [string]$session.SessionID
+            $sUser = ''
+            try { $sUser = [string]$session.userName } catch { $sUser = '' }
+            $isApprovedConsole = ($sId -and $sUser -and @($Approved | Where-Object { $_.Id -eq $sId -and $_.User -ceq $sUser }).Count -gt 0)
+            if (-not $isApprovedConsole) { continue }
         }
         Test-UiStop
         # Запрет входа уже подтверждён перед вызовом; проверку срока и отмену не перехватываем как ошибку одного сеанса.
