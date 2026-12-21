@@ -9061,7 +9061,9 @@ function Stop-WarnedTestSessions {
         $key = Get-TestSessionKey $entry.Id $entry.Started $entry.App $entry.User
         if ($Sent.ContainsKey($key)) { continue }
         Test-UiStop
-        Assert-TestWriteLock
+        # Запрет входа уже подтверждён на входе ожидания и перепроверяется после выхода сеансов.
+        # Повторное подключение к рабочему процессу здесь создаёт COMConsole и задерживает TerminateSession.
+        Assert-TestLockTime
         $Sent[$key] = $true
         try {
             $Link.Agent.TerminateSession($target.Cluster, $entry.Handle)
@@ -9113,9 +9115,10 @@ function Wait-TestSessionExit {
                 $readErrors = 0
                 if ($AfterWarning) {
                     if ($clock.Elapsed.TotalSeconds -lt $TimeoutSec) {
+                        $sentBefore = $sent.Count
                         Stop-WarnedTestSessions $Link $sessions $sent
                         # Минуту на подтверждение считаем после первой серии команд.
-                        if (-not $waited -and $sent.Count) { $clock.Restart() }
+                        if ($sentBefore -eq 0 -and $sent.Count -gt 0) { $clock.Restart() }
                     }
                 }
                 else {
@@ -9142,7 +9145,8 @@ function Wait-TestSessionExit {
                         $target = Get-TestSessionAddress $Link
                         foreach ($item in $toTerminate) {
                             Test-UiStop
-                            Assert-TestWriteLock
+                            # Запрет входа уже подтверждён на входе ожидания и перепроверяется после выхода сеансов.
+                            Assert-TestLockTime
                             $sent[$item.Key] = $true
                             try {
                                 $Link.Agent.TerminateSession($target.Cluster, $item.Entry.Handle)
@@ -9443,9 +9447,10 @@ function Stop-TestBaseSessions {
             $lines.Add(("{0} - конфигуратор, не трогаю: закрой его сам" -f $description))
             continue
         }
+        Test-UiStop
+        # Запрет входа уже подтверждён перед вызовом; проверку срока и отмену не перехватываем как ошибку одного сеанса.
+        if ($Approved.Count) { Assert-TestLockTime }
         try {
-            Test-UiStop
-            if ($Approved.Count) { Assert-TestWriteLock }
             if ($null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('Sent')) {
                 $sUser = ''
                 try { $sUser = [string]$session.userName } catch { $sUser = '' }
