@@ -1175,6 +1175,24 @@ function Original-Save-ProcessWindows {
         }
     },
     @{
+        Name = 'gate-backup-other-extension'
+        Text = 'сообщение о другом расширении не позволяет загрузку без резервной копии'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $file = Add-InboxFile $sb $cfeName
+            $fake = @{
+                designer = @(@{ match = @('/DumpCfg', 'Адаптация'); exit = 1; log = 'Расширение конфигурации Другие не найдено' })
+                selfcheck = @(@{ ext = @('Доработки|1|active|hashB') })
+            }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f $file) -Fake $fake
+            Check-Verdict $r 'RED' 1
+            Check-Step $r 'Сохранить текущее Адаптация' 'FAIL'
+            Check ((Get-Calls $r @('/LoadCfg')).Count -eq 0) 'Загрузка без копии'
+            Check ((Get-Calls $r @('/DeleteCfg')).Count -eq 0) 'Удаление без подтверждения отсутствия'
+        }
+    },
+    @{
         Name = 'gate-new-extension-delete'
         Text = 'расширения в базе не было: при откате оно удаляется, и только по имени'
         Run = {
@@ -1183,7 +1201,7 @@ function Original-Save-ProcessWindows {
             $file = Add-InboxFile $sb $cfeName
             $fake = @{
                 designer = @(
-                    @{ match = @('/DumpCfg', 'Адаптация'); exit = 1; log = 'Расширение не найдено' },
+                    @{ match = @('/DumpCfg', 'Адаптация'); exit = 1; log = 'Расширение конфигурации Адаптация не найдено' },
                     @{ match = @('/UpdateDBCfg', 'Адаптация'); exit = 1; log = 'Ошибка обновления: тест'; times = 1 })
                 selfcheck = @(@{ ext = @('Доработки|1|active|hashB') })
             }
@@ -10963,7 +10981,7 @@ function Invoke-Delivery {
         Text = 'повреждённый каталог после записи обработки даёт RED и восстанавливает прежнюю версию'
         Run = {
             param($Name)
-            foreach ($fault in 'parse','nofile') {
+            foreach ($fault in 'parse','nofile','changed') {
                 $sb = New-Sandbox "$Name-$fault" -Config $unitConfig
                 $source = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
                 $module = Join-Path $source 'CommonModules\ОМ_Пример\Ext\Module.bsl'
@@ -10977,6 +10995,9 @@ function Invoke-Delivery {
                 $hook = 'if ((Split-Path -Leaf $Dir) -eq "temp") { throw "Повреждён свежий каталог" }'
                 if ($fault -eq 'nofile') {
                     $hook = 'if ((Split-Path -Leaf $Dir) -eq "temp") { [IO.File]::Delete((Join-Path $Dir "CommonModules\ОМ_Пример\Ext\Module.bsl")) }'
+                }
+                if ($fault -eq 'changed') {
+                    $hook = 'if ((Split-Path -Leaf $Dir) -eq "temp") { $path = Join-Path $Dir "CommonModules\ОМ_Пример\Ext\Module.bsl"; [IO.File]::WriteAllText($path, [IO.File]::ReadAllText($path).Replace("ExternalDataProcessor.Печать", "ExternalDataProcessor.Другая"), $Utf8Bom) }'
                 }
                 [IO.File]::WriteAllText($ut, $body.Insert($where, [Environment]::NewLine + $hook), $utf8Bom)
                 $file = Add-InboxFile $sb 'Печать.epf'

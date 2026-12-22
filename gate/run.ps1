@@ -5247,8 +5247,8 @@ function Get-UtProcessingTargets {
             try {
                 $dumpDir = Get-UtTempDir $extension
                 $dir = Join-Path $unitTestsDir $extension
-                if ((Test-Path -LiteralPath ($dumpDir + '.incomplete')) -or
-                    -not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
+                if (Test-Path -LiteralPath ($dumpDir + '.incomplete')) { $script:UtTargetsNeedRefresh = $true }
+                if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
                     $script:UtTargetsNeedRefresh = $true
                     continue
                 }
@@ -11072,8 +11072,7 @@ elseif ($kitItems.Count -gt 0) {
 
         # Новым расширение считается, только когда сошлись оба признака: его нет в списке расширений
         # из самопроверки и конфигуратор сообщил, что расширение не найдено.
-        $missingExtension = ($result.Lines -match 'расширени[ея].*не найден|не найден[оа]? расширение')
-        if ($listed -eq 'no' -and $result.ExitCode -ne 0 -and -not $result.TimedOut -and $missingExtension -and -not (Test-DesignerBusy $result.Lines)) {
+        if ($listed -eq 'no' -and (Test-GateExtensionMissing $result $item.Name) -and -not (Test-DesignerBusy $result.Lines)) {
             $item.WasInBase = 'no'
             Add-StepResult -Name $stepName -Status 'OK' -Detail 'расширения в базе ещё нет, оно новое: сохранять нечего' -Log $result.Log -Seconds $result.Seconds
             continue
@@ -11457,7 +11456,12 @@ try {
     if ($runUnitTestsThisRun -and $proceed -and -not $script:StopRun) {
         Invoke-UtPrepare
         if ($processingOnly -and -not $script:StopRun) {
+            $plannedTests = $processingUnitTests
             $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Prepared
+            $missingTests = @($plannedTests | Where-Object { $_ -notin $processingUnitTests })
+            if ($missingTests.Count) {
+                Add-StepResult -Name 'Подбор тестов обработок' -Status 'FAIL' -Detail ("В свежей выгрузке пропали ожидаемые проверки обработок: {0}" -f ($missingTests -join ', '))
+            }
             $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0)
         }
     }
