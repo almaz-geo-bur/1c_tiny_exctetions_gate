@@ -4725,14 +4725,20 @@ function Get-UtCatalogs {
     $all = New-Object System.Collections.Generic.List[object]
     foreach ($extension in $unitTestExtensions) {
         if ($script:UtDumpFailed.ContainsKey($extension)) { continue }
-        $dir = Get-UtTempDir $extension
-        if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) { continue }
         try {
+            $dir = Get-UtTempDir $extension
+            if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml') -ErrorAction Stop)) { continue }
             $catalog = Get-UtCatalog -Dir $dir -Extension $extension
+            if (-not $catalog.Ok) { throw $catalog.Error }
             Write-UtCatalog -Catalog $catalog -Dir $RunDir -Prefix ('unittests-' + $extension)
             $all.Add($catalog)
         }
-        catch { Write-RunLog ("Каталог тестов {0} не собрался: {1}" -f $extension, $_.Exception.Message) }
+        catch {
+            # Подбор тестов и карта покрытия читают те же каталоги. Ошибку учитываем один раз.
+            $detail = "Каталог тестов {0} не собрался: {1}" -f $extension, $_.Exception.Message
+            $script:UtDumpFailed[$extension] = @{ Ok = $false; Text = $detail; CatalogError = $true }
+            Add-StepResult -Name ('Тесты: каталог {0}' -f $extension) -Status 'FAIL' -Detail $detail
+        }
     }
     return , $all.ToArray()
 }
@@ -5260,6 +5266,10 @@ function Invoke-UtStep {
     if ($catalogs.Count -eq 0) {
         # Выгрузки тестовых расширений нет: выгрузка не удалась либо расширений действительно нет в базе.
         if ($script:UtDumpFailed.Count -gt 0) {
+            if (@($script:UtDumpFailed.Values | Where-Object { $_ -is [hashtable] -and $_.ContainsKey('CatalogError') }).Count -gt 0) {
+                Add-StepResult -Name $StepName -Status 'SKIP' -Detail 'Нет доступных каталогов тестов после ошибки сборки.'
+                return
+            }
             $failedNames = (@($script:UtDumpFailed.Keys | Sort-Object)) -join ', '
             Add-StepResult -Name $StepName -Status 'WARN' -Detail ("выгрузка тестовых расширений {0} из {1} не удалась (см. шаг «Тесты: выгрузить ...»): тесты не прогнаны" -f $failedNames, $baseKey) -UnitTests (New-UtTelemetry -Code catalog_missing)
         }

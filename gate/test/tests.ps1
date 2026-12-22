@@ -10798,6 +10798,84 @@ exit 0
         }
     },
     @{
+        Name = 'gate-review-catalog-error'
+        Text = 'частично недоступный каталог после успешной выгрузки исключает GREEN и успех служебного запуска'
+        Run = {
+            param($Name)
+            foreach ($mode in 'Run','Full') {
+                $cfgMixed = $unitConfig.Clone()
+                $cfgMixed['UnitTestExtensions'] = @('Вторые','Тесты')
+                $sb = New-Sandbox "$Name-$mode" -Config $cfgMixed
+                $src = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+                Copy-Item -LiteralPath $src -Destination (Join-Path $sb 'tests\Вторые') -Recurse
+                # Оба каталога существуют, ошибка случается именно при построении либо сохранении.
+                $file = Join-Path $sb 'run.ps1'
+                $code = [IO.File]::ReadAllText($file)
+                $hook = if ($mode -eq 'Run') { '$catalog = Get-UtCatalog -Dir $dir -Extension $extension' } else { 'Write-UtCatalog -Catalog $catalog -Dir $RunDir' }
+                $code = $code.Replace($hook, 'if ($extension -eq "Вторые") { [IO.File]::WriteAllText((Join-Path $Root "catalog.marker"), "hit"); throw "ошибка каталога" }; ' + $hook)
+                [IO.File]::WriteAllText($file, $code, $utf8Bom)
+                $arguments = if ($mode -eq 'Run') { '-Tests Run' } else { '-FullUnitTests -OnNotGreen Keep' }
+                $r = Invoke-Script -Sandbox $sb -Arguments $arguments -Fake @{ absent = @('Тесты','Вторые'); unittests = @($unitAllOk) }
+                Check (Test-Path -LiteralPath (Join-Path $sb 'catalog.marker')) "Не было ошибки чтения или записи, режим $mode"
+                Check ((Get-Calls $r @('RunUnitTests=')).Count -eq 1) "Не выполнены доступные тесты, режим $mode"
+                if ($mode -eq 'Run') { Check ($r.ExitCode -eq 1) 'Служебный запуск подтвердил неполный набор' }
+                else {
+                    Check-Verdict $r 'RED' 1
+                    $failure = @($r.Verdict.steps | Where-Object { $_.name -like '*Вторые*' -and $_.status -eq 'FAIL' -and $_.detail -like '*ошибка каталога*' })
+                    Check ($failure.Count -eq 1) 'Причина ошибки каталога отсутствует либо записана дважды'
+                }
+            }
+        }
+    },
+    @{
+        Name = 'gate-review-menu-marker'
+        Text = 'при выключенном журнале завершение операции из меню освобождает следующий процесс'
+        Run = {
+            param($Name)
+            foreach ($mode in 'Delivery','ErpUpdateTemp','ErpUpdateProd') {
+                $cfgMenu = $deployConfig.Clone()
+                $cfgMenu['PublishOperations'] = $false
+                $cfgMenu['RunProgressToGit'] = $false
+                $sb = New-Sandbox "$Name-$mode" -Config $cfgMenu
+                # Подставные операции вместо обновления и приёмки. Меню живо до завершения второго процесса.
+                $stub = @'
+function Test-MenuMarker {
+    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "deploy\active-run.$PID.pid"))) { throw 'нет отметки операции' }
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'menu.marker'), 'active')
+    return 0
+}
+function Invoke-Delivery { param([switch]$Unattended, $OnlyId) Test-MenuMarker }
+function Invoke-ErpUpdateTemp { param($KitName, [switch]$Unattended) Test-MenuMarker }
+function Invoke-ErpUpdateProd { param($KitName, [switch]$Unattended) Test-MenuMarker }
+'@
+                foreach ($scriptFile in 'delivery.ps1','erp-update.ps1') { [IO.File]::WriteAllText((Join-Path $sb $scriptFile), $stub, $utf8Bom) }
+                $menu = @'
+param($Mode, $UiChannel)
+$params = @{ UiChannel = $UiChannel }
+$params[$Mode] = $true
+if ($Mode -eq 'Delivery') { $params['DeliveryUnattended'] = $true } else { $params['ErpUpdateUnattended'] = $true }
+& (Join-Path $PSScriptRoot 'deploy.ps1') @params
+if ($LASTEXITCODE -ne 0) { exit 3 }
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'probe.ps1')
+exit $LASTEXITCODE
+'@
+                $probe = @'
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
+$other = Find-GateLocalActiveOperation -RunsRoot (Join-Path $PSScriptRoot 'runs') -DeployRoot (Join-Path $PSScriptRoot 'deploy') -ExcludePids @($PID)
+if ($null -ne $other) { exit 4 }
+exit 0
+'@
+                [IO.File]::WriteAllText((Join-Path $sb 'menu.ps1'), $menu, $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $sb 'probe.ps1'), $probe, $utf8Bom)
+                $r = Invoke-Script -Sandbox $sb -Script 'menu.ps1' -Arguments "-Mode $mode" -Fake @{} -Com (New-ComState)
+                Check (Test-Path -LiteralPath (Join-Path $sb 'menu.marker')) "Операция $mode не дошла до проверки отметки"
+                Check ($r.ExitCode -eq 0) "Второй процесс после $mode вернул $($r.ExitCode)"
+                Check (@(Get-ChildItem (Join-Path $sb 'deploy') -Filter 'active-run.*.pid').Count -eq 0) "Осталась отметка $mode"
+            }
+        }
+    },
+    @{
         Name = 'gate-exclusive-operation-context'
         Text = 'операцию Git нельзя запустить с контекстом, переданным вне журнала операций'
         Run = {

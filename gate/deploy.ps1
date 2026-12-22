@@ -9290,32 +9290,39 @@ function Set-GitLoaded {
     }
 }
 
-if ($Delivery) {
-    # Приёмка поставок (раздел 5.26): свой файл, подключается точкой - пользуется функциями git этого скрипта.
-    if (-not $DeliveryUnattended -and -not (Test-UiCanAsk)) { throw 'приёмку поставок с вопросами - из консоли или ci.exe; без человека - deploy.ps1 -Delivery -DeliveryUnattended' }
-    . (Join-Path $Root 'github.ps1')
-    . (Join-Path $Root 'delivery.ps1')
-    $deliveryCode = Invoke-Delivery -Unattended:$DeliveryUnattended -OnlyId $DeliveryId
-    Set-DeployReportResult $(if ($deliveryCode -ne 0) { 'failed' } else { 'completed' })
-    exit $deliveryCode
-}
-
-if ($ErpUpdateTemp -and $ErpUpdateProd) { throw '-ErpUpdateTemp и -ErpUpdateProd вместе не задаются' }
-if ($ErpUpdateTemp -or $ErpUpdateProd) {
-    if (-not $ErpUpdateUnattended -and -not (Test-UiCanAsk)) { throw 'обновление типовой конфигурации запускается из консоли или ci.exe (без человека - с ключом -ErpUpdateUnattended)' }
-    . (Join-Path $Root 'github.ps1')
-    . (Join-Path $Root 'erp-update.ps1')
-    try { $deployGuard = [IO.File]::Open((Join-Path $deployRoot 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
-    catch { throw 'Каталог обновлений занят или недоступен. Обновление ERP не начато.' }
-    $erpGuard = $null
+# При выключенном журнале нет внешнего вызова с OperationContext.
+# Процесс меню живёт дольше операции, поэтому снимаем свою отметку при любом выходе.
+if ($Delivery -or $ErpUpdateTemp -or $ErpUpdateProd) {
     try {
-        $erpGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
-        if (Test-Path -LiteralPath (Join-Path $deployRoot 'prepared.json')) { throw 'Сначала завершите или отмените подготовленное обновление.' }
-        $erpCode = if ($ErpUpdateTemp) { Invoke-ErpUpdateTemp -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended } else { Invoke-ErpUpdateProd -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended }
+        if ($Delivery) {
+            # Приёмка поставок (раздел 5.26): свой файл, подключается точкой - пользуется функциями git этого скрипта.
+            if (-not $DeliveryUnattended -and -not (Test-UiCanAsk)) { throw 'приёмку поставок с вопросами - из консоли или ci.exe; без человека - deploy.ps1 -Delivery -DeliveryUnattended' }
+            . (Join-Path $Root 'github.ps1')
+            . (Join-Path $Root 'delivery.ps1')
+            $deliveryCode = Invoke-Delivery -Unattended:$DeliveryUnattended -OnlyId $DeliveryId
+            Set-DeployReportResult $(if ($deliveryCode -ne 0) { 'failed' } else { 'completed' })
+            exit $deliveryCode
+        }
+
+        if ($ErpUpdateTemp -and $ErpUpdateProd) { throw '-ErpUpdateTemp и -ErpUpdateProd вместе не задаются' }
+        if ($ErpUpdateTemp -or $ErpUpdateProd) {
+            if (-not $ErpUpdateUnattended -and -not (Test-UiCanAsk)) { throw 'обновление типовой конфигурации запускается из консоли или ci.exe (без человека - с ключом -ErpUpdateUnattended)' }
+            . (Join-Path $Root 'github.ps1')
+            . (Join-Path $Root 'erp-update.ps1')
+            try { $deployGuard = [IO.File]::Open((Join-Path $deployRoot 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+            catch { throw 'Каталог обновлений занят или недоступен. Обновление ERP не начато.' }
+            $erpGuard = $null
+            try {
+                $erpGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
+                if (Test-Path -LiteralPath (Join-Path $deployRoot 'prepared.json')) { throw 'Сначала завершите или отмените подготовленное обновление.' }
+                $erpCode = if ($ErpUpdateTemp) { Invoke-ErpUpdateTemp -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended } else { Invoke-ErpUpdateProd -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended }
+            }
+            finally { if ($null -ne $erpGuard) { $erpGuard.Dispose() }; $deployGuard.Dispose() }
+            Set-DeployReportResult $(if ($erpCode -ne 0) { 'failed' } else { 'completed' })
+            exit $erpCode
+        }
     }
-    finally { if ($null -ne $erpGuard) { $erpGuard.Dispose() }; $deployGuard.Dispose() }
-    Set-DeployReportResult $(if ($erpCode -ne 0) { 'failed' } else { 'completed' })
-    exit $erpCode
+    finally { Clear-ActiveDeployMarker }
 }
 
 if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
