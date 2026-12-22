@@ -9104,12 +9104,13 @@ function Wait-TestSessionExit {
     $lockFresh = $true
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $autoTerminate = (-not $AfterWarning -and $null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('AutoTerminate') -and [bool]$script:TestWindow.AutoTerminate)
+    $warnBatch = ($AfterWarning -and ($sessionPolicy -eq 'Warn' -or ($null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('Approved') -and @($script:TestWindow.Approved | Where-Object { $_.App -eq 'BackgroundJob' }).Count -gt 0)))
     $sent = @{}
     if ($null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('Sent')) { $sent = $script:TestWindow.Sent }
     $waited = $false
     $confirmedAfterWait = $false
     try {
-        if ($autoTerminate -or ($AfterWarning -and $sessionPolicy -eq 'Warn')) {
+        if ($autoTerminate -or $warnBatch) {
             $batch = Get-TestBaseInfoBase $Link
         }
         Assert-TestWriteLock -Batch $batch
@@ -9120,6 +9121,7 @@ function Wait-TestSessionExit {
             $errors = @($sessions | Where-Object { $_.IsError })
             if ($errors.Count) {
                 $readErrors++
+                $confirmedAfterWait = $false
                 $reason = 'Не удалось прочитать сеансы {0}. {1}' -f $script:Base, ($errors.Text -join ' ')
                 if ($readErrors -ge 3 -or $clock.Elapsed.TotalSeconds -ge $TimeoutSec) { throw $reason }
                 Add-PrepLine ($reason + ' Повторяю проверку.') 'Yellow'
@@ -9127,14 +9129,24 @@ function Wait-TestSessionExit {
             }
             else {
                 if (-not $sessions.Count) {
-                    if (-not $waited -or $confirmedAfterWait -or $lockFresh) { break }
+                    if (-not $waited -or $confirmedAfterWait) { break }
                     # Только одно повторное чтение свойств. Если оно породит ещё одну
                     # консоль, далее ждём её выхода исключительно через агент.
-                    Assert-TestWriteLock
+                    Assert-TestWriteLock -Batch $batch
+                    if ($null -ne $batch) { Close-TestWorkerConnection $Link; $batch = $null }
                     $confirmedAfterWait = $true
+                    $lockFresh = $false
                     continue
                 }
                 $readErrors = 0
+                $hasRealSession = $false
+                foreach ($entry in $sessions) {
+                    if ($entry.App -ne 'COMConsole') { $hasRealSession = $true; break }
+                    if ($null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('Approved') -and @($script:TestWindow.Approved | Where-Object {
+                        $_.App -eq 'COMConsole' -and $_.Id -eq $entry.Id -and $_.User -ceq $entry.User -and $_.Started -eq $entry.Started
+                    }).Count -gt 0) { $hasRealSession = $true; break }
+                }
+                if ($hasRealSession) { $confirmedAfterWait = $false }
                 if ($AfterWarning) {
                     if ($clock.Elapsed.TotalSeconds -lt $TimeoutSec) {
                         if ($sessionPolicy -ne 'Warn' -and @($sessions | Where-Object { $_.IsDesigner }).Count) {
@@ -9142,13 +9154,15 @@ function Wait-TestSessionExit {
                         }
                         $pending = @(Get-PendingWarnedTestSessions $sessions $sent)
                         if ($pending.Count -gt 0) {
-                            if (-not $lockFresh) {
-                                # Перед новой серией команд заново подтверждаем свой запрет и сразу перечитываем список.
-                                if ($sessionPolicy -eq 'Warn') {
+                            $needBatch = ($warnBatch -or @($pending | Where-Object { $_.App -eq 'BackgroundJob' }).Count -gt 0)
+                            if (-not $lockFresh -or ($needBatch -and $null -eq $batch)) {
+                                # Перед новой серией команд или для фонового задания заново подтверждаем свой запрет и сразу перечитываем список.
+                                if ($needBatch -and $null -eq $batch) {
                                     $batch = Get-TestBaseInfoBase $Link
                                 }
                                 Assert-TestWriteLock -Batch $batch
                                 $lockFresh = $true
+                                $waited = $true
                                 continue
                             }
                             $sentBefore = $sent.Count
