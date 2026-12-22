@@ -561,6 +561,23 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.openNextDialog()
 				m.refreshLog()
 			}
+		case "answered":
+			if len(m.queue) > 0 {
+				kept := m.queue[:0]
+				for _, q := range m.queue {
+					if q.ID != ev.ID {
+						kept = append(kept, q)
+					}
+				}
+				m.queue = kept
+			}
+			if m.dialog != nil && m.dialog.local == "" && m.dialog.ev.ID == ev.ID {
+				m.appendLine("  › ответ получен в другом окне")
+				m.dialog = nil
+				m.activity.since = time.Now()
+				m.openNextDialog()
+				m.refreshLog()
+			}
 		case "one", "many", "confirm", "text", "view":
 			if m.stopSent {
 				return m, nil

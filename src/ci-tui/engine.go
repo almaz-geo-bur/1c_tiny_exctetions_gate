@@ -89,18 +89,20 @@ type exitMsg struct {
 }
 
 type engine struct {
-	baseDir     string
-	sessionID   string
-	pid         int
-	createdNano int64
-	cmd         *exec.Cmd
-	streamPath  string
-	channel     string
-	started     time.Time
-	script      string
-	attached    bool
-	mu          sync.Mutex
-	operationID string
+	baseDir          string
+	sessionID        string
+	pid              int
+	createdNano      int64
+	childPID         int
+	childCreatedNano int64
+	cmd              *exec.Cmd
+	streamPath       string
+	channel          string
+	started          time.Time
+	script           string
+	attached         bool
+	mu               sync.Mutex
+	operationID      string
 }
 
 func (e *engine) setOperationID(id string) {
@@ -110,19 +112,27 @@ func (e *engine) setOperationID(id string) {
 	e.mu.Lock()
 	changed := e.operationID != id
 	e.operationID = id
-	base, sid, pid, created, script, ch, sp, started := e.baseDir, e.sessionID, e.pid, e.createdNano, e.script, e.channel, e.streamPath, e.started
+	base, sid, pid, created, childPID, childCreated, script, ch, sp, started := e.baseDir, e.sessionID, e.pid, e.createdNano, e.childPID, e.childCreatedNano, e.script, e.channel, e.streamPath, e.started
 	e.mu.Unlock()
-	if changed && base != "" && sid != "" && ch != "" {
-		_ = saveSessionMeta(base, &sessionMeta{
-			SessionID:   sid,
-			PID:         pid,
-			CreatedNano: created,
-			Script:      script,
-			Channel:     ch,
-			StreamPath:  sp,
-			OperationID: id,
-			StartedAt:   started,
-		})
+	if changed && base != "" && sid != "" && ch != "" && isManagedChannelDir(base, ch, sid) {
+		if unlock, err := acquireSessionLock(base, 2*time.Second); err == nil {
+			defer unlock()
+			// Не перезаписываем active-session.json, если уже началась другая операция.
+			if cur, cerr := loadActiveSession(base); cerr == nil && cur != nil && cur.SessionID == sid {
+				_ = saveSessionMeta(base, &sessionMeta{
+					SessionID:        sid,
+					PID:              pid,
+					CreatedNano:      created,
+					ChildPID:         childPID,
+					ChildCreatedNano: childCreated,
+					Script:           script,
+					Channel:          ch,
+					StreamPath:       sp,
+					OperationID:      id,
+					StartedAt:        started,
+				})
+			}
+		}
 	}
 }
 
@@ -176,96 +186,168 @@ func attachEngine(baseDir string) (*engine, error) {
 		return nil, errors.New("активная фоновая операция не найдена")
 	}
 	return &engine{
-		baseDir:     baseDir,
-		sessionID:   meta.SessionID,
-		pid:         meta.PID,
-		createdNano: meta.CreatedNano,
-		streamPath:  meta.StreamPath,
-		channel:     meta.Channel,
-		started:     meta.StartedAt,
-		script:      meta.Script,
-		attached:    true,
-		operationID: meta.OperationID,
+		baseDir:          baseDir,
+		sessionID:        meta.SessionID,
+		pid:              meta.PID,
+		createdNano:      meta.CreatedNano,
+		childPID:         meta.ChildPID,
+		childCreatedNano: meta.ChildCreatedNano,
+		streamPath:       meta.StreamPath,
+		channel:          meta.Channel,
+		started:          meta.StartedAt,
+		script:           meta.Script,
+		attached:         true,
+		operationID:      meta.OperationID,
 	}, nil
 }
 
 func startEngine(baseDir, script string, extra []string) (*engine, error) {
-	// Если уже идёт фоновая операция, подключаемся к ней вместо запуска второго конкурирующего процесса.
-	if meta, err := loadActiveSession(baseDir); err == nil && meta != nil {
-		return &engine{
-			baseDir:     baseDir,
-			sessionID:   meta.SessionID,
-			pid:         meta.PID,
-			createdNano: meta.CreatedNano,
-			streamPath:  meta.StreamPath,
-			channel:     meta.Channel,
-			started:     meta.StartedAt,
-			script:      meta.Script,
-			attached:    true,
-			operationID: meta.OperationID,
-		}, nil
-	}
-	// Папка канала - в папке гейта (ui\), а не в %TEMP%: сессионную временную папку RDP Windows чистит при
-	// отключении, и вопрос, оставшийся без ответа на ночь, уже не получал ответа. Не вышло - %TEMP%, как раньше.
 	if os.Getenv("CI_ENGINE") == "" {
 		scriptPath := filepath.Join(baseDir, script)
 		if _, err := os.Stat(scriptPath); err != nil {
 			return nil, fmt.Errorf("не удалось открыть %s. Проверьте путь и восстановите скрипт из установленного комплекта. Затем нажмите Enter. Причина: %w", scriptPath, err)
 		}
 	}
+	unlock, err := acquireSessionLock(baseDir, 5*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("не удалось заблокировать запуск %s: %w", script, err)
+	}
+	defer unlock()
+
+	// Если уже идёт фоновая операция, подключаемся к ней вместо запуска второго конкурирующего процесса.
+	meta, err := loadActiveSession(baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("не удалось проверить активную фоновую операцию: %w", err)
+	}
+	if meta != nil {
+		return &engine{
+			baseDir:          baseDir,
+			sessionID:        meta.SessionID,
+			pid:              meta.PID,
+			createdNano:      meta.CreatedNano,
+			childPID:         meta.ChildPID,
+			childCreatedNano: meta.ChildCreatedNano,
+			streamPath:       meta.StreamPath,
+			channel:          meta.Channel,
+			started:          meta.StartedAt,
+			script:           meta.Script,
+			attached:         true,
+			operationID:      meta.OperationID,
+		}, nil
+	}
+	pruneCompletedChannels(baseDir, "", channelRetention)
+
+	// Папка канала - в папке гейта (ui\), а не в %TEMP%: сессионную временную папку RDP Windows чистит при
+	// отключении, и вопрос, оставшийся без ответа на ночь, уже не получал ответа. Не вышло - %TEMP%, как раньше.
 	uiDir := filepath.Join(baseDir, "ui")
 	_ = os.MkdirAll(uiDir, 0o755)
-	channel, err := os.MkdirTemp(uiDir, "ci-ui-")
+	channel, err := os.MkdirTemp(uiDir, channelDirPrefix)
 	if err != nil {
-		channel, err = os.MkdirTemp("", "ci-ui-")
+		channel, err = os.MkdirTemp("", channelDirPrefix)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("не удалось создать папку для связи с %s. Проверьте свободное место и право записи в %s или временную папку Windows. Затем нажмите Enter. Причина: %w", script, uiDir, err)
 	}
 	streamPath := filepath.Join(channel, streamLogFile)
-	streamFile, err := os.OpenFile(streamPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	sessionID := filepath.Base(channel)
+	spec := supervisorSpec{
+		BaseDir:    baseDir,
+		SessionID:  sessionID,
+		Script:     script,
+		Extra:      extra,
+		Channel:    channel,
+		StreamPath: streamPath,
+	}
+	specPath := filepath.Join(channel, supervisorSpecFile)
+	if err := writeJSONAtomic(specPath, spec); err != nil {
+		_ = os.RemoveAll(channel)
+		return nil, fmt.Errorf("не удалось подготовить параметры запуска %s. Проверьте право записи в %s. Затем нажмите Enter. Причина: %w", script, channel, err)
+	}
+	exe, err := os.Executable()
 	if err != nil {
 		_ = os.RemoveAll(channel)
-		return nil, fmt.Errorf("не удалось создать журнал сеанса %s. Проверьте право записи в %s. Затем нажмите Enter. Причина: %w", streamPath, channel, err)
+		return nil, fmt.Errorf("не удалось определить путь к ci.exe для запуска %s: %w", script, err)
 	}
-	cmd := engineCommand(baseDir, script, extra, channel)
-	cmd.Dir = baseDir
-	cmd.Stdin = nil
-	cmd.Stdout = streamFile
-	cmd.Stderr = streamFile
-	hideChildWindow(cmd)
-	if err := cmd.Start(); err != nil {
-		_ = streamFile.Close()
+	supCmd := exec.Command(exe)
+	supCmd.Dir = baseDir
+	supCmd.Stdin = nil
+	supCmd.Stdout = nil
+	supCmd.Stderr = nil
+	supCmd.Env = append(envWithoutKeys(os.Environ(), "CI_BG_SUPERVISOR", "CI_BG_SPEC"),
+		"CI_BG_SUPERVISOR=1",
+		"CI_BG_SPEC="+specPath,
+	)
+	hideChildWindow(supCmd)
+	if err := supCmd.Start(); err != nil {
 		_ = os.RemoveAll(channel)
-		return nil, fmt.Errorf("не запустился %s. Проверьте, что программа %s доступна и разрешена к запуску из %s. Затем нажмите Enter. Причина: %w", script, cmd.Path, baseDir, err)
+		return nil, fmt.Errorf("не запустился супервизор для %s. Проверьте доступность %s. Затем нажмите Enter. Причина: %w", script, exe, err)
 	}
-	// Дескриптор унаследован дочерним процессом; родителю он больше не нужен.
-	_ = streamFile.Close()
-	pid := cmd.Process.Pid
-	created := processCreationTime(pid)
+	supPID := supCmd.Process.Pid
+	supCreated := processCreationTime(supPID)
 	started := time.Now()
-	sessionID := filepath.Base(channel)
-	meta := &sessionMeta{
-		SessionID:   sessionID,
-		PID:         pid,
-		CreatedNano: created,
-		Script:      script,
-		Extra:       extra,
-		Channel:     channel,
-		StreamPath:  streamPath,
-		StartedAt:   started,
+	// Освобождаем объект процесса, чтобы супервизор не оставался привязан к монитору.
+	_ = supCmd.Process.Release()
+
+	startedPath := filepath.Join(channel, supervisorStartedFile)
+	errPath := filepath.Join(channel, supervisorErrFile)
+	var childStarted supervisorStarted
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if data, rerr := os.ReadFile(errPath); rerr == nil {
+			var se supervisorStartErr
+			_ = json.Unmarshal(data, &se)
+			_ = killProcessTree(supPID)
+			_ = os.RemoveAll(channel)
+			cmdPath := se.CmdPath
+			if cmdPath == "" {
+				cmdPath = script
+			}
+			return nil, fmt.Errorf("не запустился %s. Проверьте, что программа %s доступна и разрешена к запуску из %s. Затем нажмите Enter. Причина: %s", script, cmdPath, baseDir, se.Error)
+		}
+		if data, rerr := os.ReadFile(startedPath); rerr == nil {
+			if jerr := json.Unmarshal(data, &childStarted); jerr == nil && childStarted.ChildPID > 0 {
+				break
+			}
+		}
+		if !processAlive(supPID, supCreated) || time.Now().After(deadline) {
+			_ = killProcessTree(supPID)
+			_ = os.RemoveAll(channel)
+			return nil, fmt.Errorf("не удалось дождаться запуска %s. Проверьте доступность программы и права запуска в %s. Затем нажмите Enter.", script, baseDir)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	_ = saveSessionMeta(baseDir, meta)
+
+	newMeta := &sessionMeta{
+		SessionID:        sessionID,
+		PID:              supPID,
+		CreatedNano:      supCreated,
+		ChildPID:         childStarted.ChildPID,
+		ChildCreatedNano: childStarted.ChildCreatedNano,
+		Script:           script,
+		Extra:            extra,
+		Channel:          channel,
+		StreamPath:       streamPath,
+		StartedAt:        started,
+	}
+	if err := saveSessionMeta(baseDir, newMeta); err != nil {
+		if childStarted.ChildPID > 0 {
+			_ = killProcessTree(childStarted.ChildPID)
+		}
+		_ = killProcessTree(supPID)
+		_ = os.RemoveAll(channel)
+		return nil, fmt.Errorf("не удалось зарегистрировать сеанс %s: %w", script, err)
+	}
 	return &engine{
-		baseDir:     baseDir,
-		sessionID:   sessionID,
-		pid:         pid,
-		createdNano: created,
-		cmd:         cmd,
-		streamPath:  streamPath,
-		channel:     channel,
-		started:     started,
-		script:      script,
+		baseDir:          baseDir,
+		sessionID:        sessionID,
+		pid:              supPID,
+		createdNano:      supCreated,
+		childPID:         childStarted.ChildPID,
+		childCreatedNano: childStarted.ChildCreatedNano,
+		streamPath:       streamPath,
+		channel:          channel,
+		started:          started,
+		script:           script,
 	}, nil
 }
 
@@ -288,8 +370,15 @@ func (e *engine) wait(p *tea.Program) tea.Msg {
 		return exitMsg{code: code, err: waitErr}
 	}
 	e.tailStream(p, nil)
-	if code, ok := readExitCode(e.channel); ok {
-		return exitMsg{code: code, err: nil}
+	for tries := 0; tries < 5; tries++ {
+		if payload, ok := readExitPayload(e.channel); ok {
+			var exitErr error
+			if payload.ExitCode != 0 && payload.Err != "" {
+				exitErr = errors.New(payload.Err)
+			}
+			return exitMsg{code: payload.ExitCode, err: exitErr}
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	return exitMsg{code: -1, err: errors.New("фоновый процесс завершился без exit.json")}
 }
@@ -308,6 +397,9 @@ func (e *engine) emitLine(p *tea.Program, raw string, skipQuestions map[int]bool
 					return
 				}
 			}
+			if skipQuestions != nil && ev.Kind == "answered" {
+				return
+			}
 			p.Send(eventMsg{ev: ev})
 			return
 		}
@@ -315,8 +407,8 @@ func (e *engine) emitLine(p *tea.Program, raw string, skipQuestions map[int]bool
 	p.Send(lineMsg{text: line})
 }
 
-func collectCanceledIDs(data []byte) map[int]bool {
-	canceled := make(map[int]bool)
+func collectResolvedQuestionIDs(data []byte) map[int]bool {
+	resolved := make(map[int]bool)
 	for _, raw := range bytes.Split(data, []byte("\n")) {
 		line := strings.TrimRight(string(raw), "\r")
 		line = strings.TrimPrefix(line, "\ufeff")
@@ -324,11 +416,11 @@ func collectCanceledIDs(data []byte) map[int]bool {
 			continue
 		}
 		var ev uiEvent
-		if err := json.Unmarshal([]byte(line[len(uiPrefix):]), &ev); err == nil && ev.Kind == "cancel" && ev.ID > 0 {
-			canceled[ev.ID] = true
+		if err := json.Unmarshal([]byte(line[len(uiPrefix):]), &ev); err == nil && (ev.Kind == "cancel" || ev.Kind == "answered") && ev.ID > 0 {
+			resolved[ev.ID] = true
 		}
 	}
-	return canceled
+	return resolved
 }
 
 func (e *engine) tailStream(p *tea.Program, waitDone <-chan struct{}) {
@@ -354,10 +446,10 @@ func (e *engine) tailStream(p *tea.Program, waitDone <-chan struct{}) {
 	if e.attached {
 		// Сначала проигрываем уже записанную историю, пропуская отвеченные и снятые вопросы.
 		initial, _ := io.ReadAll(f)
-		canceled := collectCanceledIDs(initial)
+		resolved := collectResolvedQuestionIDs(initial)
 		lines := bytes.Split(initial, []byte("\n"))
 		for i := 0; i < len(lines)-1; i++ {
-			e.emitLine(p, string(lines[i]), canceled)
+			e.emitLine(p, string(lines[i]), resolved)
 		}
 		if len(lines) > 0 && len(lines[len(lines)-1]) > 0 {
 			partial = append(partial, lines[len(lines)-1]...)
@@ -455,20 +547,40 @@ func (e *engine) kill() error {
 	if e == nil {
 		return fmt.Errorf("процесс ещё не запущен")
 	}
+	var firstErr error
+	if e.childPID > 0 && processAlive(e.childPID, e.childCreatedNano) {
+		if err := killProcessTree(e.childPID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if e.pid > 0 {
-		return killProcessTree(e.pid)
+		if err := killProcessTree(e.pid); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return firstErr
 	}
 	if e.cmd == nil || e.cmd.Process == nil {
+		if firstErr != nil {
+			return firstErr
+		}
 		return fmt.Errorf("процесс ещё не запущен")
 	}
 	return killProcessTree(e.cmd.Process.Pid)
 }
 
+// cleanup снимает отметку завершённой сессии, но не удаляет общий каталог канала:
+// его могут дочитывать другие подключённые мониторы. Старые каналы убирает pruneCompletedChannels.
 func (e *engine) cleanup() {
-	if e.baseDir != "" && e.sessionID != "" {
-		clearActiveSession(e.baseDir, e.sessionID)
+	if e == nil || e.baseDir == "" || e.sessionID == "" {
+		return
 	}
-	if e.channel != "" {
-		_ = os.RemoveAll(e.channel)
+	if e.pid > 0 && processAlive(e.pid, e.createdNano) {
+		return
+	}
+	if unlock, err := acquireSessionLock(e.baseDir, 2*time.Second); err == nil {
+		clearActiveSession(e.baseDir, e.sessionID)
+		unlock()
+	} else {
+		clearActiveSession(e.baseDir, e.sessionID)
 	}
 }

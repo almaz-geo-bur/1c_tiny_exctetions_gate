@@ -137,4 +137,67 @@ Add-Type -AssemblyName System.Windows.Forms
             }
         }
     }
+    @{
+        Name = 'bg-ui-operation-and-answered-protocol'
+        Text = 'Initialize-Ui публикует уже заданную операцию, Set-UiOperation обновляет ID, Request-UiAnswer шлёт answered без секрета и сохраняет счётчик вопросов между вложенными скриптами.'
+        Run = {
+            param($Name)
+            $dir = Join-Path $workRoot $Name
+            $channel = Join-Path $dir 'ch'
+            New-Item -ItemType Directory -Path $channel -Force | Out-Null
+            $uiPath = Join-Path $ciRoot 'ui.ps1'
+            $op1Dir = Join-Path $dir '20261223-100001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+            $op2Dir = Join-Path $dir '20261223-100002-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+            $secretMarker = 'top-secret-answer-value'
+
+            # 1. Операция задана до Initialize-Ui (как в deploy.ps1) и смена через Set-UiOperation.
+            # 2. Секретный вопрос id=1: a-1.json удаляется, в вывод уходит answered без текста секрета.
+            $script1 = Join-Path $dir 'step1.ps1'
+            $code1 = @'
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+function Write-OperationEvent { param($Op, $Kind, $Data) }
+$script:GateOperation = [pscustomobject]@{ Dir = '__OP1__' }
+. '__UI__'
+Initialize-Ui -Channel '__CH__'
+Set-UiOperation ([pscustomobject]@{ Dir = '__OP2__' })
+$ansPath = Join-Path '__CH__' 'a-1.json'
+$null = Start-Job -ScriptBlock { param($p, $s) Start-Sleep -Milliseconds 350; [IO.File]::WriteAllText($p, ('{"text":"' + $s + '"}'), (New-Object System.Text.UTF8Encoding($false))) } -ArgumentList $ansPath, '__SECRET__'
+$ans = Request-UiAnswer -Question @{ kind = 'text'; header = 'Секрет'; secret = $true }
+Get-Job | Wait-Job -Timeout 5 | Remove-Job -Force -ErrorAction SilentlyContinue
+if ([IO.File]::Exists($ansPath)) { throw 'a-1.json не удалён после чтения' }
+if ([string]$ans.text -cne '__SECRET__') { throw 'не прочитан ответ' }
+'@.Replace('__OP1__', $op1Dir.Replace("'", "''")).Replace('__OP2__', $op2Dir.Replace("'", "''")).Replace('__UI__', $uiPath.Replace("'", "''")).Replace('__CH__', $channel.Replace("'", "''")).Replace('__SECRET__', $secretMarker)
+            [IO.File]::WriteAllText($script1, $code1, $utf8Bom)
+            $out1 = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script1)
+            Check ($LASTEXITCODE -eq 0) ("step1 завершился с кодом {0}: {1}" -f $LASTEXITCODE, ($out1 -join ' | '))
+            $joined1 = $out1 -join "`n"
+            Check ($joined1.Contains('"kind":"operation"') -and $joined1.Contains('20261223-100001-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')) 'Initialize-Ui не опубликовал заданную заранее операцию'
+            Check ($joined1.Contains('20261223-100002-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')) 'Set-UiOperation не опубликовал новую операцию'
+            $opIdText = [IO.File]::ReadAllText((Join-Path $channel 'operation.id'), [Text.Encoding]::UTF8).Trim()
+            Check ($opIdText -ceq '20261223-100002-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') ("operation.id содержит неверное значение: {0}" -f $opIdText)
+            Check ($joined1.Contains('"kind":"answered"') -and $joined1.Contains('"id":1')) 'Request-UiAnswer не отправил событие answered для id=1'
+            Check (-not $joined1.Contains($secretMarker)) 'секретный текст ответа утёк в вывод'
+
+            # 3. Вложенный скрипт заново подключает ui.ps1 на том же канале: счётчик вопросов не сбрасывается в 1.
+            $script2 = Join-Path $dir 'step2.ps1'
+            $code2 = @'
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+function Write-OperationEvent { param($Op, $Kind, $Data) }
+. '__UI__'
+Initialize-Ui -Channel '__CH__'
+$ansPath = Join-Path '__CH__' 'a-2.json'
+$null = Start-Job -ScriptBlock { param($p) Start-Sleep -Milliseconds 350; [IO.File]::WriteAllText($p, '{"yes":true}', (New-Object System.Text.UTF8Encoding($false))) } -ArgumentList $ansPath
+$ans = Request-UiAnswer -Question @{ kind = 'confirm'; header = 'Вложенный вопрос?'; yes = 'Да'; no = 'Нет' }
+Get-Job | Wait-Job -Timeout 5 | Remove-Job -Force -ErrorAction SilentlyContinue
+if (-not [bool]$ans.yes) { throw 'не прочитан ответ вложенного вопроса' }
+'@.Replace('__UI__', $uiPath.Replace("'", "''")).Replace('__CH__', $channel.Replace("'", "''"))
+            [IO.File]::WriteAllText($script2, $code2, $utf8Bom)
+            $out2 = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script2)
+            Check ($LASTEXITCODE -eq 0) ("step2 завершился с кодом {0}: {1}" -f $LASTEXITCODE, ($out2 -join ' | '))
+            $joined2 = $out2 -join "`n"
+            Check ($joined2.Contains('"id":2') -and $joined2.Contains('"kind":"answered"')) ("вопрос во вложенном скрипте должен получить id=2: {0}" -f $joined2)
+        }
+    }
 )

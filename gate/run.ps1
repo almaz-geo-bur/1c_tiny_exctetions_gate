@@ -318,9 +318,6 @@ trap {
     if (Get-Command Close-GateBackgroundDesktop -CommandType Function -ErrorAction SilentlyContinue) {
         try { Close-GateBackgroundDesktop } catch { }
     }
-    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) {
-        try { Complete-UiChannelExit -ExitCode 1 } catch { }
-    }
     exit 1
 }
 
@@ -336,7 +333,7 @@ function Start-RunTelemetry {
     param([string]$Name)
     $script:RunTelemetry = Start-GateOperation $cfg $configPath $Name $ParentOperationId
     $script:GateOperation = $script:RunTelemetry
-    $script:UiOperation = $script:RunTelemetry
+    Set-UiOperation $script:RunTelemetry
     Write-OperationEvent $script:RunTelemetry 'step' @{stage='prepare';title='Подготовка прогона'}
 }
 
@@ -361,12 +358,9 @@ function Complete-RunTelemetry {
         else { $fields.pendingArtifacts = @($readme) }
     }
     Write-OperationEvent $script:RunTelemetry 'finish' $fields
-    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) {
-        Complete-UiChannelExit -ExitCode $Code
-    }
     $script:RunTelemetry = $null
     $script:GateOperation = $null
-    $script:UiOperation = $null
+    Set-UiOperation $null
 }
 # Версия гейта - из заголовка этого файла (её ставит сборщик); показывается в меню у «Обновить гейт».
 $script:GateVersion = 'неизвестна'
@@ -4178,7 +4172,7 @@ function Read-MenuResumeRequest {
         $script:ResumeReport = $null
         Complete-RunTelemetry 'failed' 1
         $script:GateOperation = $sourceOperation
-        $script:UiOperation = $sourceOperation
+        Set-UiOperation $sourceOperation
         Write-Host ('  ' + $reason) -ForegroundColor Yellow
         Wait-UiAcknowledge
         return $null
@@ -4189,7 +4183,7 @@ function Read-MenuResumeRequest {
         $script:ResumeReport = $null
         Complete-RunTelemetry 'cancelled' 0
         $script:GateOperation = $sourceOperation
-        $script:UiOperation = $sourceOperation
+        Set-UiOperation $sourceOperation
     }
     return $request
 }
@@ -6087,7 +6081,7 @@ if ($showMainMenu) {
         if ($choice -in @('accept','stats','tests','runs')) {
             $menuOperation = Start-GateOperation $cfg $configPath $choice
             $script:GateOperation = $menuOperation
-            $script:UiOperation = $menuOperation
+            Set-UiOperation $menuOperation
         }
         try {
         # ** Хлебников С.Ю. 20261124 конец
@@ -6269,10 +6263,10 @@ if ($showMainMenu) {
             }
             if ($script:RunTelemetry) {
                 $script:GateOperation = $script:RunTelemetry
-                $script:UiOperation = $script:RunTelemetry
+                Set-UiOperation $script:RunTelemetry
             } else {
                 $script:GateOperation = $previousOperation
-                $script:UiOperation = $previousOperation
+                Set-UiOperation $previousOperation
             }
         }
         # ** Хлебников С.Ю. 20261124 конец
@@ -12603,7 +12597,6 @@ $runOutcome = 'completed'
 if ($exitCode -eq 2) { $runOutcome = 'warning' }
 elseif ($exitCode -ne 0) { $runOutcome = 'failed' }
 Complete-RunTelemetry $runOutcome $exitCode
-Complete-UiChannelExit -ExitCode $exitCode
 Clear-ActiveRunMarker
 exit $exitCode
 

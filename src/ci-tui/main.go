@@ -97,6 +97,9 @@ func defaultFontSize() int {
 }
 
 func main() {
+	if os.Getenv("CI_BG_SUPERVISOR") == "1" {
+		os.Exit(runBackgroundSupervisor())
+	}
 	dirFlag := flag.String("dir", "", "папка гейта (по умолчанию - папка ci.exe)")
 	deploy := flag.Bool("deploy", false, "сразу обновление рабочей базы (deploy.ps1)")
 	status := flag.Bool("status", false, "deploy.ps1 -StatusOnly: итог гейта и сравнение temp и рабочей")

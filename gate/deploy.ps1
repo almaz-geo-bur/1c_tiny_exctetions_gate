@@ -234,9 +234,6 @@ trap {
     if (Get-Command Close-GateBackgroundDesktop -CommandType Function -ErrorAction SilentlyContinue) {
         try { Close-GateBackgroundDesktop } catch { }
     }
-    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) {
-        try { Complete-UiChannelExit -ExitCode 1 } catch { }
-    }
     Clear-ActiveDeployMarker
     exit 1
 }
@@ -9307,7 +9304,6 @@ if ($Delivery) {
     . (Join-Path $Root 'delivery.ps1')
     $deliveryCode = Invoke-Delivery -Unattended:$DeliveryUnattended -OnlyId $DeliveryId
     Set-DeployReportResult $(if ($deliveryCode -ne 0) { 'failed' } else { 'completed' })
-    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode $deliveryCode }
     exit $deliveryCode
 }
 
@@ -9326,7 +9322,6 @@ if ($ErpUpdateTemp -or $ErpUpdateProd) {
     }
     finally { if ($null -ne $erpGuard) { $erpGuard.Dispose() }; $deployGuard.Dispose() }
     Set-DeployReportResult $(if ($erpCode -ne 0) { 'failed' } else { 'completed' })
-    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode $erpCode }
     exit $erpCode
 }
 
@@ -9384,7 +9379,6 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         } catch { Add-GateOperationLine -Context $script:DeployReport -Text ('Статус слияния PR не прочитан: ' + $_.Exception.Message) }
     }
     Set-DeployReportResult $importOutcome -Text ('{0}. Коммит {1}, прогон {2}, код {3}.' -f $importNote, $script:GitImportLast.commit, $script:GitImportLast.run, $gitCode)
-    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode $gitCode }
     Clear-ActiveDeployMarker
     exit $gitCode
 }
@@ -13672,10 +13666,8 @@ $releaseOutcome = switch ($outcome) {
 }
 Set-DeployReportResult $releaseOutcome
 if ($outcome -eq 'updated') {
-    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode 0 }
     exit 0
 }
-if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode 1 }
 exit 1
 
 }

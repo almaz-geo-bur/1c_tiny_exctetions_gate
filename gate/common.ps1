@@ -1023,6 +1023,9 @@ public static class GateBackgroundHost {
     private static extern uint ResumeThread(IntPtr hThread);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -1132,11 +1135,25 @@ public static class GateBackgroundHost {
         if (!CreateProcessW(appName, cmd, IntPtr.Zero, IntPtr.Zero, inherit, flags, IntPtr.Zero, cwd, ref si, out pi)) {
             throw new Win32Exception(Marshal.GetLastWin32Error());
         }
+        Process proc = null;
+        bool resumed = false;
         try {
-            Process proc = Process.GetProcessById(unchecked((int)pi.dwProcessId));
+            proc = Process.GetProcessById(unchecked((int)pi.dwProcessId));
             IntPtr _ = proc.Handle;
-            ResumeThread(pi.hThread);
+            if (ResumeThread(pi.hThread) == uint.MaxValue) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            resumed = true;
             return proc;
+        }
+        catch {
+            if (!resumed && pi.hProcess != IntPtr.Zero) {
+                try { TerminateProcess(pi.hProcess, 1); } catch { }
+            }
+            if (proc != null) {
+                try { proc.Dispose(); } catch { }
+            }
+            throw;
         }
         finally {
             if (pi.hThread != IntPtr.Zero) { CloseHandle(pi.hThread); }

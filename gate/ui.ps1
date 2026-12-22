@@ -53,37 +53,55 @@ $script:UiTelemetryLogOwner = $null
 $script:UiTelemetryLogCategory = ''
 $script:UiProgressSent = $null
 $script:UiLastModalBlocker = ''
+$script:UiPublishedOperationId = ''
 $script:UiKeys = @('1', '2', '3', '4', '5', '6', '7', '8', '9') + @([char[]]'abcdefghijklmnopqrstuvwxyz' | ForEach-Object { [string]$_ })
 
 function Set-UiOperation {
     param($Operation)
     $script:UiOperation = $Operation
-    if ($script:UiChannelDir -and $null -ne $Operation -and $Operation.PSObject.Properties['Dir'] -and $Operation.Dir) {
+    if ($null -eq $Operation) {
+        $script:UiPublishedOperationId = ''
+        return
+    }
+    if ($script:UiChannelDir -and $Operation.PSObject.Properties['Dir'] -and $Operation.Dir) {
         $opId = [IO.Path]::GetFileName([string]$Operation.Dir)
-        if ($opId) {
+        if ($opId -and $opId -cne $script:UiPublishedOperationId) {
             try {
                 if (-not [IO.Directory]::Exists($script:UiChannelDir)) { $null = [IO.Directory]::CreateDirectory($script:UiChannelDir) }
                 $idPath = Join-Path $script:UiChannelDir 'operation.id'
-                $tmpPath = $idPath + '.tmp'
+                $tmpPath = ('{0}.{1}.{2}.tmp' -f $idPath, $PID, [Guid]::NewGuid().ToString('N'))
                 [IO.File]::WriteAllText($tmpPath, $opId, (New-Object System.Text.UTF8Encoding($false)))
                 Move-Item -LiteralPath $tmpPath -Destination $idPath -Force
             } catch { }
             try { Send-UiEvent @{ kind = 'operation'; text = $opId } } catch { }
+            $script:UiPublishedOperationId = $opId
         }
     }
 }
 
-function Complete-UiChannelExit {
-    param([int]$ExitCode = 0)
-    if (-not $script:UiChannelDir) { return }
+function Get-NextUiQuestionId {
+    if (-not $script:UiChannelDir) {
+        $script:UiQuestionId++
+        return $script:UiQuestionId
+    }
+    $persisted = 0
+    $qidPath = Join-Path $script:UiChannelDir 'qid.txt'
+    if ([IO.File]::Exists($qidPath)) {
+        $parsed = 0
+        try {
+            $raw = [IO.File]::ReadAllText($qidPath, (New-Object System.Text.UTF8Encoding($false))).Trim().TrimStart([char]0xFEFF)
+            if ([int]::TryParse($raw, [ref]$parsed) -and $parsed -gt 0) { $persisted = $parsed }
+        } catch { }
+    }
+    $next = [Math]::Max($script:UiQuestionId, $persisted) + 1
+    $script:UiQuestionId = $next
     try {
         if (-not [IO.Directory]::Exists($script:UiChannelDir)) { $null = [IO.Directory]::CreateDirectory($script:UiChannelDir) }
-        $exitPath = Join-Path $script:UiChannelDir 'exit.json'
-        $tmpPath = $exitPath + '.tmp'
-        $payload = ConvertTo-Json -InputObject @{ exitCode = [int]$ExitCode; finishedAt = [DateTimeOffset]::UtcNow.ToString('o') } -Compress
-        [IO.File]::WriteAllText($tmpPath, $payload, (New-Object System.Text.UTF8Encoding($false)))
-        Move-Item -LiteralPath $tmpPath -Destination $exitPath -Force
+        $tmpPath = ('{0}.{1}.{2}.tmp' -f $qidPath, $PID, [Guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($tmpPath, [string]$next, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmpPath -Destination $qidPath -Force
     } catch { }
+    return $next
 }
 
 function Initialize-Ui {
@@ -97,6 +115,9 @@ function Initialize-Ui {
         }
         $script:UiAnimate = $false
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        if ($null -ne $script:UiOperation) {
+            Set-UiOperation $script:UiOperation
+        }
     }
 }
 
@@ -526,8 +547,7 @@ function Request-UiAnswer {
     # ответ - объект с полем polled.
     param([hashtable]$Question, [scriptblock]$Poll = $null, [scriptblock]$OnIdle = $null)
     Test-UiStop
-    $script:UiQuestionId++
-    $id = $script:UiQuestionId
+    $id = Get-NextUiQuestionId
     $Question['id'] = $id
     $Question['poll'] = ($null -ne $Poll)
     $answerFile = Join-Path $script:UiChannelDir ("a-{0}.json" -f $id)
@@ -546,6 +566,8 @@ function Request-UiAnswer {
                 if ($env:CI_FAST_POLL -ne '1') { Start-Sleep -Milliseconds 50 }
                 $text = [System.IO.File]::ReadAllText($answerFile, [System.Text.Encoding]::UTF8)
                 Remove-Item -LiteralPath $answerFile -Force -ErrorAction SilentlyContinue
+                # Маркер завершения вопроса без содержимого ответа (секреты не попадают в журнал).
+                try { Send-UiEvent @{ kind = 'answered'; id = $id } } catch { }
                 $answer = $text | ConvertFrom-Json -ErrorAction Stop
                 if ([bool](Get-UiField $answer 'cancel' $false)) { $askLog.Outcome = 'cancelled' }
                 elseif ($kind -eq 'view') { $askLog.Outcome = 'closed' }
