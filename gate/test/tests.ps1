@@ -10336,9 +10336,10 @@ exit 0
             param($Name)
             $sb = New-Sandbox $Name
             $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'run.ps1'), [ref]$null, [ref]$null)
+            . (Join-Path $ciRoot 'common.ps1')
             $code = $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
                 $n.Name -in @('Test-KitModuleCall','ConvertTo-CheckRecords','Compare-SelfCheck','Format-SelfCheckText',
-                    'Add-CheckStep','Compare-WithBaseline','Get-RecordKind','Get-CheckRecordTelemetryKey','Test-DesignerBusy')}, $false)
+                    'Add-CheckStep','Compare-WithBaseline','Get-RecordKind','Get-CheckRecordTelemetryKey')}, $false)
             foreach ($fn in $code) { . ([scriptblock]::Create($fn.Extent.Text)) }
             $ref = Join-Path $sb 'ref.txt'
             $warning = '[ВНИМАНИЕ] ОтменаПроведенияДокументов/Документ|Заказ :: заказ № ТЕ000020 от <дата>, есть этапы'
@@ -10758,6 +10759,20 @@ exit 0
             $raceCom = Join-Path $sbRace 'fake\com.json'
             [IO.File]::WriteAllText($raceScenario, (ConvertTo-Json -InputObject @{ dumps = (New-GitDumps) } -Depth 10), $utf8)
             [IO.File]::WriteAllText($raceCom, (ConvertTo-Json -InputObject $comRace -Depth 10), $utf8)
+            # Первая копия уже удерживает run.lock, пока вторая проверяет отказ.
+            $raceFile = Join-Path $sbRace 'run.ps1'
+            $raceHook = '$otherActive = Find-GateLocalActiveOperation'
+            $raceBody = [IO.File]::ReadAllText($raceFile)
+            $sync = @'
+[IO.File]::WriteAllText((Join-Path $Root 'race.ready'), 'ready')
+$until = (Get-Date).AddSeconds(60)
+while (-not (Test-Path -LiteralPath (Join-Path $Root 'race.done'))) {
+    if ((Get-Date) -ge $until) { throw 'нет ответа второго процесса' }
+    Start-Sleep -Milliseconds 50
+}
+'@
+            Check ($raceBody.Contains($raceHook)) 'Нет места синхронизации'
+            [IO.File]::WriteAllText($raceFile, $raceBody.Replace($raceHook, $sync + [Environment]::NewLine + $raceHook), $utf8Bom)
             $raceProcs = @()
             foreach ($spec in @(
                 @{ File = 'run.ps1'; Args = '-OnNotGreen Keep' },
@@ -10784,7 +10799,16 @@ exit 0
                     Name = $spec.File; Proc = $pr
                     Out = $pr.StandardOutput.ReadToEndAsync(); Err = $pr.StandardError.ReadToEndAsync()
                 }
+                if ($spec.File -eq 'run.ps1') {
+                    $until = (Get-Date).AddSeconds(45)
+                    while (-not (Test-Path -LiteralPath (Join-Path $sbRace 'race.ready'))) {
+                        if ($pr.HasExited -or (Get-Date) -ge $until) { throw 'первый процесс не захватил блокировку' }
+                        Start-Sleep -Milliseconds 50
+                    }
+                }
             }
+            try { Check ($raceProcs[1].Proc.WaitForExit(45000)) 'второй процесс не завершился' }
+            finally { [IO.File]::WriteAllText((Join-Path $sbRace 'race.done'), 'done') }
             $raceResults = @()
             foreach ($rp in $raceProcs) {
                 if (-not $rp.Proc.WaitForExit(120000)) { try { $rp.Proc.Kill() } catch { }; throw ($rp.Name + ' завис при одновременном запуске') }
@@ -10882,6 +10906,35 @@ function Invoke-Delivery {
         }
     },
     @{
+        Name = 'gate-retry-cache-after-timeout'
+        Text = 'повтор после таймаута с одной обработкой не использует старый каталог без свежей выгрузки'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $unitConfig
+            # Исходников в tests нет. В старом каталоге отсутствует @Проверяет для обработки.
+            $source = Add-UnitTestSource -Dir (Join-Path $sb 'seed')
+            $parent = Join-Path $sb 'state\unittests\Тесты'
+            $null = [IO.Directory]::CreateDirectory($parent)
+            $cache = Join-Path $parent 'temp'
+            Copy-Item -LiteralPath $source -Destination $cache -Recurse
+            [IO.File]::WriteAllText((Join-Path $cache 'ConfigDumpInfo.xml'), '<ConfigDumpInfo/>')
+            $file = Join-Path $sb 'run.ps1'
+            $code = [IO.File]::ReadAllText($file)
+            [IO.File]::WriteAllText($file, $code.Replace('$timeoutLoadSec = 60 *', '$timeoutLoadSec = 1 #'), $utf8Bom)
+            $timeout = @{ match = @('/DumpConfigToFiles','-Extension Тесты'); exit = 1; sleep = 6; times = 1 }
+            $first = Invoke-Script -Sandbox $sb -Arguments '-Tests Run' -Fake @{ designer = @($timeout) }
+            Check ($first.ExitCode -eq 1 -and (Test-Path -LiteralPath (Join-Path $cache 'Configuration.xml'))) 'Таймаут без сохранения кэша'
+            Reset-FakeState $sb
+            [IO.File]::WriteAllText($file, $code, $utf8Bom)
+            $epf = Add-InboxFile $sb 'Печать.epf' 'stub'
+            $problem = @{ match = @('/DumpConfigToFiles','-Extension Тесты'); exit = 17; log = 'Ошибка доступа'; times = 2 }
+            $second = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $epf) -Fake @{ designer = @($problem) }
+            Check ((Get-Calls $second @('/DumpConfigToFiles','-Extension Тесты')).Count -gt 0) 'Не было повторной выгрузки'
+            Check ($null -ne $second.Verdict -and $second.Verdict.verdict -ne 'GREEN') 'Повтор подтвердил старый каталог после таймаута'
+            Check ((Get-Calls $second @('RunUnitTests=')).Count -eq 0) 'Были запущены старые тесты'
+        }
+    },
+    @{
         Name = 'gate-final-deploy-cancel'
         Text = 'выход до выбора имени базы возвращает управление меню без занятых файлов и отметок'
         Run = {
@@ -10921,7 +10974,7 @@ exit 0
             . (Join-Path $ciRoot 'common.ps1')
             foreach ($file in 'deploy.ps1','run.ps1') {
                 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot $file), [ref]$null, [ref]$null)
-                $wanted = @('Test-DesignerBusy','Update-DumpDir','Invoke-ExtensionDumps')
+                $wanted = @('Update-DumpDir','Invoke-ExtensionDumps')
                 foreach ($node in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted}, $true)) {
                     . ([scriptblock]::Create($node.Extent.Text))
                 }
@@ -11402,7 +11455,7 @@ try {
             Check (Test-Path -LiteralPath $cacheXml) 'после первого прогона нет кэша выгрузки тестов'
 
             Reset-FakeState $sb
-            $busy = 'Ошибка блокировки информационной базы для конфигурирования. Возможно, информационная база уже открыта Конфигуратором. С этой информационной базой уже работает конфигуратор: компьютер: pc1, сеанс: 1'
+            $busy = 'Информационная база уже  открыта конфигуратором'
             # Запускаем без -UiChannel и с перенаправленным stdin, чтобы Test-UiCanAsk был $false (как в автоматическом прогоне).
             # Подменяем только создание снимка в песочнице, не запуская deploy.ps1.
             $sandboxRun = Join-Path $sb 'run.ps1'
@@ -11501,7 +11554,7 @@ try {
             # Проверка таймаута через AST-загрузку функций: кэш не удаляется, Get-UtCatalogs и Get-UtCheckIgnorePattern пропускают расширение из UtDumpFailed.
             $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'run.ps1'), [ref]$null, [ref]$null)
             . (Join-Path $ciRoot 'common.ps1')
-            $wanted = @('Invoke-UtDump', 'Invoke-UtPrepare', 'Get-UtCatalogs', 'Invoke-UtStep', 'Get-UtCheckIgnorePattern', 'Test-DesignerBusy')
+            $wanted = @('Invoke-UtDump', 'Invoke-UtPrepare', 'Get-UtCatalogs', 'Invoke-UtStep', 'Get-UtCheckIgnorePattern')
             $defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false))
             foreach ($fn in $defs) { . ([scriptblock]::Create($fn.Extent.Text)) }
             $unitStateDir = Join-Path $sb 'ast-state'

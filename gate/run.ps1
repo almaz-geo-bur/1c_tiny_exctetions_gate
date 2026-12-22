@@ -605,16 +605,6 @@ function Get-RecordKind {
     return [pscustomobject]@{ Kind = 'прочее'; Red = $true }
 }
 
-function Test-DesignerBusy {
-    # Пакетный конфигуратор не подключился: конфигурация этой базы открыта в другом конфигураторе.
-    param([string[]]$Lines)
-    foreach ($line in $Lines) {
-        if ($null -eq $line) { continue }
-        if ($line.Contains('уже работает конфигуратор') -or $line.Contains('уже открыта Конфигуратором') -or $line.Contains('Ошибка блокировки информационной базы для конфигурирования')) { return $true }
-    }
-    return $false
-}
-
 function Compare-WithBaseline {
     param([string[]]$Current, [string]$BaselineFile)
     $hasBaseline = Test-Path -LiteralPath $BaselineFile
@@ -4515,6 +4505,10 @@ function Invoke-UtDump {
     # ** Хлебников С.Ю. 20261202 Выгрузить тестовое расширение тестовой базы в файлы: повторно - через -update
     # (при ошибке - заново целиком в отдельный журнал; при занятом конфигураторе или таймауте кэш не трогаем). Missing - расширения в базе нет.
     param([string]$Extension, [string]$Dir, [string]$LogName)
+    # Сбой и прерывание процесса не должны делать старую выгрузку пригодной для выбора тестов.
+    $invalid = $Dir + '.incomplete'
+    $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $invalid))
+    [IO.File]::WriteAllText($invalid, 'pending')
     $hasDump = Test-Path -LiteralPath (Join-Path $Dir 'ConfigDumpInfo.xml')
     if (-not $hasDump) {
         if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
@@ -4541,6 +4535,9 @@ function Invoke-UtDump {
     }
     if (-not $ok -and ($missing -or (-not $busy -and -not $result.TimedOut))) {
         Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($ok -or ($missing -and -not (Test-Path -LiteralPath $Dir))) {
+        Remove-Item -LiteralPath $invalid -Force -ErrorAction Stop
     }
     return [pscustomobject]@{ Ok = $ok; Missing = $missing; Busy = $busy; Text = $text; Result = $result }
 }
@@ -4738,6 +4735,7 @@ function Get-UtCatalogs {
         if ($script:UtDumpFailed.ContainsKey($extension)) { continue }
         try {
             $dir = Get-UtTempDir $extension
+            if (Test-Path -LiteralPath ($dir + '.incomplete')) { throw 'Предыдущая выгрузка тестов не завершилась' }
             if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml') -ErrorAction Stop)) { continue }
             $catalog = Get-UtCatalog -Dir $dir -Extension $extension
             if (-not $catalog.Ok) { throw $catalog.Error }
@@ -5225,7 +5223,8 @@ function Get-UtLogDiagnostic {
 # ** Хлебников С.Ю. 20261207 Для комплекта только из внешних обработок ищем тесты YAxUnit с подходящим @Проверяет.
 function Get-UtProcessingTargets {
     # Без @() при вызове (см. Get-UtCatalogs): возвращает одномерный string[] через унарную запятую.
-    param([object[]]$Processings = @())
+    param([object[]]$Processings = @(), [switch]$Prepared)
+    $script:UtTargetsNeedRefresh = $false
     if (-not $unitTestsDir -or @($unitTestExtensions).Count -eq 0 -or @($Processings).Count -eq 0) { return , [string[]]@() }
     $targets = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($proc in $Processings) {
@@ -5236,15 +5235,28 @@ function Get-UtProcessingTargets {
     if ($targets.Count -eq 0) { return , [string[]]@() }
     $found = New-Object System.Collections.Generic.List[string]
     foreach ($extension in $unitTestExtensions) {
-        $dir = Join-Path $unitTestsDir $extension
-        if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
-            $dir = Get-UtTempDir $extension
+        $dumpDir = Get-UtTempDir $extension
+        if ($Prepared) {
+            # Только фактически выгруженные тесты, в том числе когда в конфигураторе выбрали свою версию.
+            if ($script:UtDumpFailed.ContainsKey($extension)) { continue }
+            $dir = $dumpDir
+            if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) { continue }
         }
-        if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) { continue }
+        else {
+            $dir = Join-Path $unitTestsDir $extension
+            if ((Test-Path -LiteralPath ($dumpDir + '.incomplete')) -or
+                -not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
+                $script:UtTargetsNeedRefresh = $true
+                continue
+            }
+        }
         try {
             $catalog = Get-UtCatalog -Dir $dir -Extension $extension
+            if (-not $catalog.Ok) { throw $catalog.Error }
         }
         catch {
+            if ($Prepared) { throw }
+            $script:UtTargetsNeedRefresh = $true
             Write-RunLog ("Подбор тестов для обработок ({0}): {1}" -f $extension, $_.Exception.Message)
             continue
         }
@@ -5508,7 +5520,9 @@ function Get-UtCheckIgnorePattern {
     $names = New-Object System.Collections.Generic.List[string]
     foreach ($extension in $unitTestExtensions) {
         if ($script:UtDumpFailed.ContainsKey($extension)) { continue }
-        $modules = Join-Path (Get-UtTempDir $extension) 'CommonModules'
+        $dir = Get-UtTempDir $extension
+        if (Test-Path -LiteralPath ($dir + '.incomplete')) { continue }
+        $modules = Join-Path $dir 'CommonModules'
         if (-not (Test-Path -LiteralPath $modules)) { continue }
         foreach ($file in @(Get-ChildItem -LiteralPath $modules -Filter '*.xml' -File)) { $names.Add([regex]::Escape($file.BaseName)) }
     }
@@ -10702,8 +10716,9 @@ Set-StatRun $runId
 $processingOnly = ($kitItems.Count -eq 0 -and $kitProcessings.Count -gt 0 -and -not ($FullCheckConfig -or $FullUnitTests))
 $processingOnlyText = 'комплект только из внешних обработок: конфигурация и расширения не менялись, обработку проверила запись в справочник'
 $processingUnitTests = [string[]]@()
+$script:UtTargetsNeedRefresh = $false
 if ($processingOnly -and $runUnitTests) { $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings }
-$runUnitTestsThisRun = ($runUnitTests -and (-not $processingOnly -or $processingUnitTests.Count -gt 0))
+$runUnitTestsThisRun = ($runUnitTests -and (-not $processingOnly -or $processingUnitTests.Count -gt 0 -or $script:UtTargetsNeedRefresh))
 
 # ** Хлебников С.Ю. 20261202 Проверка конфигурации (все расширения или очередь CheckOnly) идёт параллельно с остальными
 # шагами после загрузки: самопроверка и модульные тесты от неё не зависят. Итог берётся перед вердиктом.
@@ -11424,10 +11439,14 @@ if (-not $loadReused) {
 $script:StepPhase = 'testsload'
 if ($processingOnly -and $runUnitTests -and $proceed -and -not $script:StopRun) {
     $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings
-    $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0)
+    $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0 -or $script:UtTargetsNeedRefresh)
 }
 if ($runUnitTestsThisRun -and $proceed -and -not $script:StopRun) {
     Invoke-UtPrepare
+    if ($processingOnly -and -not $script:StopRun) {
+        $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Prepared
+        $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0)
+    }
 }
 # Замечания тестовых расширений и движка тестов - не в счёт, и когда тесты не гоняются: в базе они всё равно стоят.
 $script:UtCheckIgnore = Get-UtCheckIgnorePattern

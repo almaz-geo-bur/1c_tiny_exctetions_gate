@@ -327,6 +327,14 @@ public static class GateNativeProcess {
     }
 }
 
+function Test-DesignerBusy {
+    # Пакетный конфигуратор не подключился: конфигурация базы открыта в другом конфигураторе.
+    param([string[]]$Lines)
+    # ** Хлебников С.Ю. 20261123 Распознавать блокировку независимо от регистра, переносов и формулировки журнала 1С.
+    return (($Lines -join ' ') -match '(?i)уже\s+работает\s+конфигуратор|уже\s+открыта\s+конфигуратором|ошибка\s+блокировки\s+информационной\s+базы\s+для\s+конфигурирования')
+    # ** Хлебников С.Ю. 20261123 конец
+}
+
 function Test-GateExtensionMissing {
     param($Result, [string]$Extension)
     if ($Result.ExitCode -eq 0 -or $Result.TimedOut -or -not $Extension) { return $false }
