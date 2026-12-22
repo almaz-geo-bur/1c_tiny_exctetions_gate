@@ -1199,14 +1199,15 @@ if ($NsiCleanup) {
 # ** Хлебников С.Ю. 20261217 конец
 # Выбираем режим и блокировки по одному списку, в том числе при повторном входе из журнала операций.
 $operationModes = @('Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','ErpUpdateTemp','ErpUpdateProd','SnapshotTemp')
-if ($GitImport -or $GitExport -or $Delivery) {
+$runGuardModes = @('GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp')
+foreach ($guardedMode in $runGuardModes) {
+    if (-not $PSBoundParameters[$guardedMode]) { continue }
     if ($OperationContext -and $MyInvocation.ScriptName -ne $PSCommandPath) {
-        throw 'Контекст операции Git передаётся только при повторном входе из журнала операций.'
+        throw "Контекст операции $guardedMode передаётся только при повторном входе из журнала операций."
     }
-    $selectedGitMode = if ($GitImport) { 'GitImport' } elseif ($GitExport) { 'GitExport' } else { 'Delivery' }
     foreach ($flag in $operationModes) {
-        if ($flag -ne $selectedGitMode -and $PSBoundParameters[$flag]) {
-            throw "Нельзя совмещать режимы -$selectedGitMode и -$flag."
+        if ($flag -ne $guardedMode -and $PSBoundParameters[$flag]) {
+            throw "Нельзя совмещать режимы -$guardedMode и -$flag."
         }
     }
 }
@@ -1250,7 +1251,7 @@ if (-not $OperationContext -and -not $NsiCleanup) {
     }
     if ($kind -in @('Deploy', 'Prepare', 'ApplyPrepared', 'Resume', 'Rollback', 'GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp', 'ErpUpdateProd')) {
         $lockDeployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
-        if ($kind -in @('GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp')) {
+        if ($kind -in $runGuardModes) {
             $lockRunsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
             $null = [IO.Directory]::CreateDirectory($lockDeployRoot)
             try {

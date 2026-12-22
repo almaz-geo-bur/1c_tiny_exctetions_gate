@@ -11243,7 +11243,14 @@ function Invoke-ErpUpdateTemp {
             $null = [IO.Directory]::CreateDirectory((Join-Path $sb 'deploy'))
             $params = @{ Sandbox = $sb; Script = 'deploy.ps1'; Arguments = '-ErpUpdateTemp -ErpUpdateUnattended'; Fake = @{}; Com = (New-ComState) }
             $guard = [IO.File]::Open((Join-Path $sb 'deploy\run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
-            try { $blocked = Invoke-Script @params }
+            try {
+                $blocked = Invoke-Script @params
+                $mixed = $params.Clone()
+                $mixed['Arguments'] += ' -StatusOnly'
+                $status = Invoke-Script @mixed
+                Check ($status.ExitCode -ne 0 -and ($status.Output -join ' ') -match 'Нельзя совмещать') 'Обновление с ключом -StatusOnly обошло проверку режимов'
+                Check (@($status.Calls).Count -eq 0) 'Обращение к 1С при совмещении режимов'
+            }
             finally { $guard.Dispose() }
             Check ($blocked.ExitCode -ne 0 -and ($blocked.Output -join ' ') -match 'run\.lock') 'Нет отказа при занятой блокировке'
             Check (-not (Test-Path -LiteralPath (Join-Path $sb 'temp.started'))) 'Запустилось обновление во время прогона'
