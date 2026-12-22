@@ -10906,6 +10906,62 @@ function Invoke-Delivery {
         }
     },
     @{
+        Name = 'gate-catalog-processing-rollback'
+        Text = 'повреждённый каталог после записи обработки даёт RED и восстанавливает прежнюю версию'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $unitConfig
+            $source = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+            $module = Join-Path $source 'CommonModules\ОМ_Пример\Ext\Module.bsl'
+            $text = [IO.File]::ReadAllText($module).Replace('CommonModule.Пример.Сложить', 'ExternalDataProcessor.Печать')
+            [IO.File]::WriteAllText($module, $text, $utf8Bom)
+            $ut = Join-Path $sb 'unittests.ps1'
+            $body = [IO.File]::ReadAllText($ut)
+            $where = $body.IndexOf('function Get-UtCatalog {')
+            $where = $body.IndexOf('param(', $where)
+            $where = $body.IndexOf([Environment]::NewLine, $where)
+            $hook = 'if ((Split-Path -Leaf $Dir) -eq "temp") { throw "Повреждён свежий каталог" }'
+            [IO.File]::WriteAllText($ut, $body.Insert($where, [Environment]::NewLine + $hook), $utf8Bom)
+            $file = Add-InboxFile $sb 'Печать.epf'
+            $fake = @{ absent = @('Тесты'); regepf = @(
+                @{ status = 'done'; isnew = '0'; old = 'ПРЕЖНЯЯ'; oldversion = '1.0'; objversion = '1.1' },
+                @{ status = 'done'; isnew = '0' }) }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f $file) -Fake $fake
+            Check-Verdict $r 'RED' 1
+            Check ((Get-Calls $r @('/Cregepf')).Count -eq 2) 'Не вызван откат обработки'
+            Check ($null -ne $r.Verdict -and $r.Verdict.kitDecision -eq 'rolledBack') 'Нет подтверждения отката'
+            if ($r.RunDir) {
+                $restored = Join-Path $r.RunDir 'epf\Печать\rollback\new.b64'
+                Check ((Test-Path -LiteralPath $restored) -and $utf8.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($restored).Trim())) -eq 'ПРЕЖНЯЯ') 'Не восстановлена прежняя версия'
+            }
+        }
+    },
+    @{
+        Name = 'gate-catalog-menu-source'
+        Text = 'меню не использует незавершённую выгрузку и показывает доступные исходники'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            . (Join-Path $ciRoot 'unittests.ps1')
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'run.ps1'), [ref]$null, [ref]$null)
+            foreach ($fn in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Get-UtMenuCatalog','Get-UtTempDir')},$true)) {
+                . ([scriptblock]::Create($fn.Extent.Text))
+            }
+            $baseKey = 'erp_temp_test'
+            $unitStateDir = Join-Path $sb 'state'
+            $unitTestsDir = Join-Path $sb 'tests'
+            $source = Add-UnitTestSource -Dir $unitTestsDir
+            $cache = Get-UtTempDir 'Тесты'
+            $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $cache))
+            Copy-Item -LiteralPath $source -Destination $cache -Recurse
+            Check ((Get-UtMenuCatalog 'Тесты').Catalog.Dir -eq $cache) 'Завершённая выгрузка не выбрана'
+            [IO.File]::WriteAllText(($cache + '.incomplete'), 'pending')
+            Check ((Get-UtMenuCatalog 'Тесты').Catalog.Dir -eq $source) 'Меню читает старый каталог'
+            $unitTestsDir = Join-Path $sb 'empty'
+            Check ($null -eq (Get-UtMenuCatalog 'Тесты')) 'Меню подставило старую копию без исходников'
+        }
+    },
+    @{
         Name = 'gate-retry-cache-after-timeout'
         Text = 'повтор после таймаута с одной обработкой не использует старый каталог без свежей выгрузки'
         Run = {

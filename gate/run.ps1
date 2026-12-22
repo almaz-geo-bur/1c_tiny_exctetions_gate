@@ -5234,32 +5234,31 @@ function Get-UtProcessingTargets {
     }
     if ($targets.Count -eq 0) { return , [string[]]@() }
     $found = New-Object System.Collections.Generic.List[string]
-    foreach ($extension in $unitTestExtensions) {
-        $dumpDir = Get-UtTempDir $extension
-        if ($Prepared) {
-            # Только фактически выгруженные тесты, в том числе когда в конфигураторе выбрали свою версию.
-            if ($script:UtDumpFailed.ContainsKey($extension)) { continue }
-            $dir = $dumpDir
-            if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) { continue }
-        }
-        else {
-            $dir = Join-Path $unitTestsDir $extension
-            if ((Test-Path -LiteralPath ($dumpDir + '.incomplete')) -or
-                -not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
+    if ($Prepared) {
+        # Обработки уже записаны. В случае ошибки каталогов нужен штатный вердикт с возможностью отката.
+        $catalogs = Get-UtCatalogs
+    }
+    else {
+        $catalogs = foreach ($extension in $unitTestExtensions) {
+            try {
+                $dumpDir = Get-UtTempDir $extension
+                $dir = Join-Path $unitTestsDir $extension
+                if ((Test-Path -LiteralPath ($dumpDir + '.incomplete')) -or
+                    -not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
+                    $script:UtTargetsNeedRefresh = $true
+                    continue
+                }
+                $preview = Get-UtCatalog -Dir $dir -Extension $extension
+                if (-not $preview.Ok) { throw $preview.Error }
+                $preview
+            }
+            catch {
                 $script:UtTargetsNeedRefresh = $true
-                continue
+                Write-RunLog ("Подбор тестов для обработок ({0}): {1}" -f $extension, $_.Exception.Message)
             }
         }
-        try {
-            $catalog = Get-UtCatalog -Dir $dir -Extension $extension
-            if (-not $catalog.Ok) { throw $catalog.Error }
-        }
-        catch {
-            if ($Prepared) { throw }
-            $script:UtTargetsNeedRefresh = $true
-            Write-RunLog ("Подбор тестов для обработок ({0}): {1}" -f $extension, $_.Exception.Message)
-            continue
-        }
+    }
+    foreach ($catalog in $catalogs) {
         foreach ($test in @($catalog.Tests)) {
             if (-not $test.Registered -or $test.Disabled -or -not $test.Checks) { continue }
             foreach ($token in ([string]$test.Checks -split '[,;\r\n]+')) {
@@ -5575,6 +5574,7 @@ function Get-UtMenuCatalog {
     $tempDir = Get-UtTempDir $Extension
     $source = Join-Path $unitTestsDir $Extension
     foreach ($candidate in @(@($tempDir, ('выгрузка {0}' -f $baseKey)), @($source, ('файлы {0}' -f $source)))) {
+        if ($candidate[0] -eq $tempDir -and (Test-Path -LiteralPath ($tempDir + '.incomplete'))) { continue }
         if (Test-Path -LiteralPath (Join-Path $candidate[0] 'Configuration.xml')) {
             $catalog = Get-UtCatalog -Dir $candidate[0] -Extension $Extension
             return [pscustomobject]@{ Catalog = $catalog; From = $candidate[1] }
@@ -5628,7 +5628,10 @@ function Show-UtCard {
             'run' { Invoke-UtChild -Mode 'Run' -Filter $Test.Key; return }
             'open' {
                 $file = Join-Path $source ($Test.File.Replace('/', '\'))
-                if (-not (Test-Path -LiteralPath $file)) { $file = Join-Path (Get-UtTempDir $Extension) ($Test.File.Replace('/', '\')) }
+                if (-not (Test-Path -LiteralPath $file)) {
+                    $tempDir = Get-UtTempDir $Extension
+                    if (-not (Test-Path -LiteralPath ($tempDir + '.incomplete'))) { $file = Join-Path $tempDir ($Test.File.Replace('/', '\')) }
+                }
                 if (Test-Path -LiteralPath $file) { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f $file) }
                 else { Write-Host ("  Файла нет: {0}" -f $file) -ForegroundColor Yellow; Wait-UiAcknowledge -Label 'Вернуться к тесту' }
             }

@@ -341,7 +341,7 @@ function Test-GateExtensionMissing {
     # Сообщения о ненайденном файле или другом расширении не разрешают загрузку.
     $namePattern = '["«'']?' + [regex]::Escape($Extension) + '["»'']?'
     $extPattern = 'расширение(?:\s+конфигурации)?(?:\s+с\s+именем)?\s+' + $namePattern
-    $missingPattern = '^\s*(?:' + $extPattern + '\s+не найдено|не найдено\s+' + $extPattern + ')[.!]?\s*$'
+    $missingPattern = '^\s*(?:' + $extPattern + '\s+не найдено?|не найдено?\s+' + $extPattern + ')[.!]?\s*$'
     return [bool]($Result.Lines -match $missingPattern)
 }
 
