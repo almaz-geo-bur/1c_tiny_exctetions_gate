@@ -9288,11 +9288,20 @@ function Wait-TestSessionExit {
             else {
                 $readErrors = 0
                 if (-not $sessions.Count) {
+                    if ($null -ne $batch) {
+                        if ($waited -and -not $confirmedAfterWait) {
+                            Assert-TestWriteLock -Batch $batch
+                            $confirmedAfterWait = $true
+                        }
+                        Close-TestWorkerConnection $Link
+                        $batch = $null
+                        $lockFresh = $false
+                        continue
+                    }
                     if (-not $waited -or $confirmedAfterWait) { break }
                     # Только одно повторное чтение свойств. Если оно породит ещё одну
                     # консоль, далее ждём её выхода исключительно через агент.
-                    Assert-TestWriteLock -Batch $batch
-                    if ($null -ne $batch) { Close-TestWorkerConnection $Link; $batch = $null }
+                    Assert-TestWriteLock
                     $confirmedAfterWait = $true
                     $lockFresh = $false
                     continue
@@ -9357,6 +9366,7 @@ function Wait-TestSessionExit {
                             $batch = Get-TestBaseInfoBase $Link
                             Assert-TestWriteLock -Batch $batch
                             $lockFresh = $true
+                            $waited = $true
                             continue
                         }
                         $target = $batch
