@@ -10783,6 +10783,58 @@ exit 0
         }
     },
     @{
+        Name = 'gate-exclusive-test-modes'
+        Text = 'операции с тестами и группа самопроверки запускаются раздельно'
+        Run = {
+            param($Name)
+            foreach ($mode in 'Load','Run','Take') {
+                $sb = New-Sandbox ($Name + '-' + $mode) -Config $unitConfig
+                $null = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+                $r = Invoke-Script -Sandbox $sb -Arguments ("-Tests $mode -SelfCheckGroup Sample") -Fake @{ absent = @('Тесты'); unittests = @($unitAllOk) }
+                Check ($r.ExitCode -ne 0 -and ($r.Output -join ' ') -match 'Нельзя совмещать') "Принято сочетание -Tests $mode и -SelfCheckGroup"
+                Check (@($r.Calls).Count -eq 0) "Вызов 1С при несовместимых параметрах -Tests $mode"
+                Check (-not (Test-Path -LiteralPath (Join-Path $sb 'tests-runs'))) "Создан прогон -Tests $mode"
+            }
+        }
+    },
+    @{
+        Name = 'gate-exclusive-operation-context'
+        Text = 'операцию Git нельзя запустить с контекстом, переданным вне журнала операций'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-GitImport -GitUnattended -OperationContext Other' -Fake @{} -Com (New-ComState)
+            Check ($r.ExitCode -ne 0 -and ($r.Output -join ' ') -match 'Контекст операции Git') 'Отсутствует проверка источника контекста'
+            Check (@($r.Calls).Count -eq 0) 'Обращение к 1С с неподтверждённым контекстом'
+        }
+    },
+    @{
+        Name = 'gate-exclusive-git-modes'
+        Text = 'режим статуса нельзя совмещать с импортом или экспортом Git'
+        Run = {
+            param($Name)
+            foreach ($mode in 'GitImport','GitExport') {
+                foreach ($file in 'run.lock','transfer.lock') {
+                    $case = "$Name-$mode-$file"
+                    $dir = Join-Path $workRoot ($case + '-share')
+                    $null = [IO.Directory]::CreateDirectory($dir)
+                    $sb = New-GitSandbox $case -Extra @{ GateExchangeDir = $dir; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+                    $lockRoot = if ($file -eq 'run.lock') { Join-Path $sb 'deploy' } else { $dir }
+                    $null = [IO.Directory]::CreateDirectory($lockRoot)
+                    $guard = [IO.File]::Open((Join-Path $lockRoot $file),'OpenOrCreate','ReadWrite','None')
+                    try {
+                        $arguments = "-StatusOnly -$mode"
+                        if ($mode -eq 'GitImport') { $arguments += ' -GitUnattended' }
+                        $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments $arguments -Fake @{ dumps = (New-GitDumps) } -Com (New-ComState)
+                        Check ($r.ExitCode -ne 0 -and ($r.Output -join ' ') -match 'Нельзя совмещать') "Приняты несовместимые режимы $case"
+                        Check (@($r.Calls).Count -eq 0) "Вызов 1С при несовместимых режимах $case"
+                        Check (-not (Test-Path -LiteralPath (Join-Path $sb 'git\ext\state.json'))) "Записано состояние Git при несовместимых режимах $case"
+                    } finally { $guard.Dispose() }
+                }
+            }
+        }
+    },
+    @{
         Name = 'gate-lock-round2-guards'
         Text = 'блокировки для -Tests Run/Load/Take, transfer.lock для GitExport с двумя каталогами гейта, наследование дескрипторов при аварийном завершении родителя GitImport и отказ без переданного дескриптора'
         Run = {

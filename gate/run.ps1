@@ -5752,6 +5752,7 @@ function Show-UtMenu {
 
 # Итоги прежних прогонов, которые не ушли в GitHub (прогон оборвался, не было связи), - до всего остального.
 if ($showMainMenu -and (Test-OperationEnabled $cfg)) { Start-OperationSender $cfg $configPath }
+if ($Tests -and $SelfCheckGroup) { throw 'Нельзя совмещать -Tests и -SelfCheckGroup.' }
 if (-not ($Tests -or $SelfCheckGroup)) { Invoke-RunPublish -Pending } # ** Хлебников С.Ю. 20261120 служебные запуски не публикуются
 
 function Invoke-MenuUpdate {

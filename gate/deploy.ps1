@@ -1209,6 +1209,19 @@ if ($NsiCleanup) {
     }
 }
 # ** Хлебников С.Ю. 20261217 конец
+# Выбираем режим и блокировки по одному списку, в том числе при повторном входе из журнала операций.
+$operationModes = @('Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','ErpUpdateTemp','ErpUpdateProd','SnapshotTemp')
+if ($GitImport -or $GitExport) {
+    if ($OperationContext -and $MyInvocation.ScriptName -ne $PSCommandPath) {
+        throw 'Контекст операции Git передаётся только при повторном входе из журнала операций.'
+    }
+    $selectedGitMode = if ($GitImport) { 'GitImport' } else { 'GitExport' }
+    foreach ($flag in $operationModes) {
+        if ($flag -ne $selectedGitMode -and $PSBoundParameters[$flag]) {
+            throw "Нельзя совмещать режимы -$selectedGitMode и -$flag."
+        }
+    }
+}
 if ($GitWarnSessions -or $PSBoundParameters.ContainsKey('ExpectedTestServer') -or $PSBoundParameters.ContainsKey('ExpectedTestBase')) {
     $allowed = @('GitImport','GitUnattended','GitCommit','GitWarnSessions','ExpectedTestServer','ExpectedTestBase',
         'FullUnitTests','FullCheckConfig','UnitTestWorkers','Config','UiChannel','ParentOperationId','OperationContext')
@@ -1242,7 +1255,7 @@ $script:GateOperation = $OperationContext
 if ($script:GateOperation) { $childConfig['ParentOperationId'] = [IO.Path]::GetFileName($script:GateOperation.Dir) }
 if (-not $OperationContext -and -not $NsiCleanup) {
     $kind = 'Deploy'
-    foreach ($flag in 'Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','ErpUpdateTemp','ErpUpdateProd','SnapshotTemp') {
+    foreach ($flag in $operationModes) {
         if ($PSBoundParameters[$flag]) { $kind = $flag; break }
     }
     if ($kind -in @('Deploy', 'Prepare', 'ApplyPrepared', 'Resume', 'Rollback', 'GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp', 'ErpUpdateProd')) {
