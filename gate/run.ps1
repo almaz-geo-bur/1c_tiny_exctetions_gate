@@ -4789,14 +4789,14 @@ function Invoke-UtSession {
     # Сеанс YAxUnit: тонкий клиент с /C"RunUnitTests=<файл настроек>". Итог - файл кода возврата (exitcode.txt)
     # и отчёт jUnit. Начало работы движка - появился его лог. State: done, exited, nostart, timeout; junit - кода
     # возврата нет, а отчёт целый (движок упал после него): итог берётся по отчёту.
-    param([string]$OutDir, [string[]]$Tests = @(), [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
+    param([string]$OutDir, [string[]]$Extensions, [string[]]$Tests = @(), [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $junit = Join-Path $OutDir 'junit.xml'
     $exitFile = Join-Path $OutDir 'exitcode.txt'
     $logFile = Join-Path $OutDir 'yaxunit.log'
     # Итоги прошлого сеанса в той же папке (продолжение прогона) приняли бы за итог этого.
     foreach ($stale in @($junit, $exitFile)) { if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force } }
-    $filter = [ordered]@{ extensions = @($unitTestExtensions) }
+    $filter = [ordered]@{ extensions = @($Extensions) }
     if (@($Tests).Count -gt 0) { $filter['tests'] = @($Tests) }
     $settings = [ordered]@{
         filter = $filter; reportFormat = 'jUnit'; reportPath = $junit; closeAfterTests = $true; showReport = $false
@@ -4960,7 +4960,7 @@ function Save-UtBaselineTimings {
 function Invoke-UtParallelSessions {
     # ** Хлебников С.Ю. 20261211 Параллельный запуск YAxUnit в W тонких клиентов (подпапки w1..wW) с единым
     # таймаутом, повтором упавшего исполнителя и слиянием jUnit в общий unittests\junit.xml.
-    param([string]$OutDir, [object[]]$Shards, [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
+    param([string]$OutDir, [string[]]$Extensions, [object[]]$Shards, [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $mergedJunit = Join-Path $OutDir 'junit.xml'
     $mergedLog = Join-Path $OutDir 'yaxunit.log'
@@ -4980,7 +4980,7 @@ function Invoke-UtParallelSessions {
         foreach ($stale in @($Worker.Junit, $Worker.ExitFile, $Worker.Log)) {
             if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
         }
-        $filter = [ordered]@{ extensions = @($unitTestExtensions); tests = @($Worker.Tests) }
+        $filter = [ordered]@{ extensions = @($Extensions); tests = @($Worker.Tests) }
         $settings = [ordered]@{
             filter = $filter; reportFormat = 'jUnit'; reportPath = $Worker.Junit; closeAfterTests = $true; showReport = $false
             exitCode = $Worker.ExitFile; logging = [ordered]@{ file = $Worker.Log; level = 'info' }
@@ -5268,6 +5268,9 @@ function Invoke-UtStep {
         }
         return
     }
+    # Без фильтра по именам тестов YAxUnit выполняет все тесты указанных расширений.
+    # Недоступный каталог нельзя подменять полным списком расширений из настроек.
+    $catalogExtensions = @($catalogs | ForEach-Object { $_.Extension })
     $known = New-Object System.Collections.Generic.List[object]
     $problems = 0
     foreach ($catalog in $catalogs) {
@@ -5313,10 +5316,10 @@ function Invoke-UtStep {
         $utShards = Split-UtShards -TestKeys $shardInput -Workers $unitTestWorkerCount -ModuleWeights $moduleWeights -AffinityPatterns $unitTestWorkerAffinity
     }
     if ($utShards.Count -gt 1) {
-        $session = Invoke-UtParallelSessions -OutDir $outDir -Shards $utShards -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
+        $session = Invoke-UtParallelSessions -OutDir $outDir -Extensions $catalogExtensions -Shards $utShards -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
     }
     else {
-        $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
+        $session = Invoke-UtSession -OutDir $outDir -Extensions $catalogExtensions -Tests $whitelist -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
         if ($session.State -eq 'exited' -and -not $script:StopRun) {
             $firstSec = $session.Seconds
             $firstExit = $session.ExitCode
@@ -5328,7 +5331,7 @@ function Invoke-UtStep {
             }
             Write-RunLog ("  YAxUnit: попытка 1 закрылась без итога (код {0}, {1} с; {2}) - повторяю один раз" -f $firstExit, $firstSec, $firstDiag)
             Wait-UiDelay -Seconds 2
-            $retry = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title ($StepName + ' (повтор)') -StatTitle $statTitle -TestCount $statTestCount
+            $retry = Invoke-UtSession -OutDir $outDir -Extensions $catalogExtensions -Tests $whitelist -Title ($StepName + ' (повтор)') -StatTitle $statTitle -TestCount $statTestCount
             $firstLogRel = ''
             if (Test-Path -LiteralPath $try1Log -PathType Leaf) { $firstLogRel = 'unittests\yaxunit.try1.log' }
             $session = [pscustomobject]@{
@@ -10606,6 +10609,7 @@ if ($Tests) {
             else { Invoke-UtStep -StepName $runStepName -Filter $TestFilter }
         }
         $serviceFailed = @($script:Steps | Where-Object { $_.status -eq 'FAIL' }).Count
+        if ($script:UtDumpFailed.Count -gt 0) { $serviceFailed++ }
         if ($script:Steps.Count -eq 0) { Write-Host 'Загружать нечего: файлы тестов не менялись или их нет (подробности - run.log).' }
     }
     Write-Host ("Папка запуска: {0}" -f $RunDir)
@@ -11930,11 +11934,14 @@ if ($null -ne $script:CoveragePending) {
 # Проверка конфигурации, которая шла параллельно (одна или очередь CheckOnly): дождаться и оценить, как обычно.
 Start-PendingBackgroundCheck
 if ($null -ne $script:BackgroundCheck -or $script:BackgroundCheckQueue.Count -gt 0) { Complete-BackgroundCheck }
-Save-FullCheckCounter -WasFullAll ($checkOnly.Count -eq 0)
+if (-not $script:StopRun) { Save-FullCheckCounter -WasFullAll ($checkOnly.Count -eq 0) }
 
 #region Вердикт
 
-Complete-CheckedStateSnapshot
+if ($script:StopRun -and $null -eq $script:CheckedStateTask) {
+    # После остановки не открываем новое соединение ради снимка.
+    $script:CheckedState = $null
+} else { Complete-CheckedStateSnapshot }
 $dependencies = Get-UiField $script:VerifiedActionPackage 'dependencies' $null
 if ($null -ne $dependencies -and (Get-Setting $cfg 'ProdBase' '')) {
     try {

@@ -11030,6 +11030,64 @@ try {
         }
     },
     @{
+        Name = 'gate-unittests-dump-service-errors'
+        Text = 'служебный запуск не подтверждает успех при ошибке или таймауте выгрузки'
+        Run = {
+            param($Name)
+            foreach ($mode in 'Run','Load') {
+                foreach ($fault in 'failure','timeout') {
+                    $sb = New-Sandbox "$Name-$mode-$fault" -Config $unitConfig
+                    $null = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+                    $rule = @{ match = @('/DumpConfigToFiles','-Extension Тесты'); exit = 17; log = 'Ошибка диска'; times = 2 }
+                    if ($fault -eq 'timeout') {
+                        $rule.sleep = 6
+                        $file = Join-Path $sb 'run.ps1'
+                        $code = [IO.File]::ReadAllText($file)
+                        $code = $code.Replace('$timeoutLoadSec = 60 *', '$timeoutLoadSec = 1 #')
+                        [IO.File]::WriteAllText($file, $code, $utf8Bom)
+                    }
+                    $r = Invoke-Script -Sandbox $sb -Arguments "-Tests $mode" -Fake @{ designer = @($rule) }
+                    Check ($r.ExitCode -eq 1) "Неверный код после $mode при $fault"
+                    Check ((Get-Calls $r @('RunUnitTests=')).Count -eq 0) "Запуск пустого набора после $mode при $fault"
+                    if ($fault -eq 'timeout') {
+                        $log = Get-ChildItem -LiteralPath (Join-Path $sb 'tests-runs') -Recurse -Filter 'run.log' -File | Select-Object -First 1
+                        $journal = [IO.File]::ReadAllText($log.FullName, $utf8)
+                        Check ($journal -match 'таймаут=True' -and [regex]::Matches($journal, '/DumpConfigToFiles').Count -eq 1) 'Таймаут не воспроизведён или выгрузка повторилась'
+                    }
+                }
+            }
+        }
+    },
+    @{
+        Name = 'gate-unittests-dump-partial'
+        Text = 'в настройках каждого исполнителя только расширения с успешно прочитанным каталогом'
+        Run = {
+            param($Name)
+            . (Join-Path $ciRoot 'unittests.ps1')
+            foreach ($workers in 1,2) {
+                $cfgMixed = $unitConfig.Clone()
+                $cfgMixed['UnitTestExtensions'] = @('Пропуск','Тесты')
+                $cfgMixed['UnitTestWorkers'] = $workers
+                $sb = New-Sandbox "$Name-$workers" -Config $cfgMixed
+                $source = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+                $null = New-UtModule -Dir $source -Name 'ОМ_Второй' -Subsystem 'Тесты_Общие' -Method 'Расчет' -Presentation 'Расчёт' -Checks 'CommonModule.Второй.Расчет' -How 'вызов' -Why 'надо' -Author 'Тестов А.Б. 20261211'
+                $cases = @{ matchFilter = $true; cases = @($unitAllOk.cases) + @(@{ module = 'ОМ_Второй'; method = 'Расчет'; name = 'Расчёт'; status = 'ok' }) }
+                $r = Invoke-Script -Sandbox $sb -Arguments '-Tests Run' -Fake @{
+                    absent = @('Тесты')
+                    designer = @(@{ match = @('/DumpConfigToFiles','-Extension Пропуск'); exit = 17; log = 'Ошибка диска'; times = 2 })
+                    unittests = @($cases)
+                }
+                $settings = @(Get-ChildItem -LiteralPath (Join-Path $sb 'tests-runs') -Recurse -Filter 'yaxunit.json' -File)
+                Check ($settings.Count -eq $workers) "Ожидалось настроек исполнителей $workers, получено $($settings.Count)"
+                foreach ($file in $settings) {
+                    $config = [IO.File]::ReadAllText($file.FullName, $utf8) | ConvertFrom-Json
+                    Check (($config.filter.extensions -join ',') -ceq 'Тесты') "В фильтре исполнителя есть пропущенное расширение, исполнителей $workers"
+                }
+                Check ($r.ExitCode -eq 1) "Запуск с неполным набором вернул успех, исполнителей $workers"
+            }
+        }
+    },
+    @{
         Name = 'gate-unittests-dump-busy-stop'
         Text = 'при занятом конфигураторе на выгрузке тестов нет второго полного дампа, кэш сохраняется, шаг получает FAIL и дальнейшие шаги пропускаются без каскадных WARN'
         Run = {
@@ -11044,6 +11102,14 @@ try {
             Reset-FakeState $sb
             $busy = 'Ошибка блокировки информационной базы для конфигурирования. Возможно, информационная база уже открыта Конфигуратором. С этой информационной базой уже работает конфигуратор: компьютер: pc1, сеанс: 1'
             # Запускаем без -UiChannel и с перенаправленным stdin, чтобы Test-UiCanAsk был $false (как в автоматическом прогоне).
+            # Подменяем только создание снимка в песочнице, не запуская deploy.ps1.
+            $sandboxRun = Join-Path $sb 'run.ps1'
+            $code = [IO.File]::ReadAllText($sandboxRun)
+            $code = $code.Replace('function Start-CheckedStateSnapshot {', 'function Start-CheckedStateSnapshot { [IO.File]::WriteAllText((Join-Path $Root "snapshot.marker"), "started"); return;')
+            $code = $code.Replace('function Complete-CheckedStateSnapshot {', 'function Complete-CheckedStateSnapshot { $cfg["ProdBase"]="dummy";')
+            $code = $code.Replace('function Save-FullCheckCounter {', 'function Save-FullCheckCounterOriginal {')
+            $code = $code.Replace('function Save-FullCheckCounterOriginal {', 'function Save-FullCheckCounter { param([bool]$WasFullAll) [IO.File]::WriteAllText((Join-Path $Root "counter.marker"), "saved") }' + [Environment]::NewLine + 'function Save-FullCheckCounterOriginal {')
+            [IO.File]::WriteAllText($sandboxRun, $code, $utf8Bom)
             $scenario2 = Join-Path $sb 'fake\scenario.json'
             $calls2 = Join-Path $sb 'fake\calls.log'
             [IO.File]::WriteAllText($scenario2, (ConvertTo-Json -InputObject @{
@@ -11088,6 +11154,8 @@ try {
                 Output   = @($outTask2.Result -split "`r?`n")
             }
             $proc2.Dispose()
+            Check (-not (Test-Path -LiteralPath (Join-Path $sb 'snapshot.marker'))) 'После остановки запущен снимок'
+            Check (-not (Test-Path -LiteralPath (Join-Path $sb 'counter.marker'))) 'После остановки обновлён счётчик'
             Check-Verdict $r2 'RED' 1
             Check ((Get-Calls $r2 @('/DumpConfigToFiles', '-Extension Тесты')).Count -eq 1) 'при занятом конфигураторе выполнился повторный полный дамп тестов'
             Check (Test-Path -LiteralPath $cacheXml) 'при занятом конфигураторе удалён кэш выгрузки тестов'
