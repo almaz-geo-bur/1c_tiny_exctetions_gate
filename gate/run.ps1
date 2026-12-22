@@ -9128,6 +9128,7 @@ function Wait-TestSessionExit {
                 $detail = 'Повторяю чтение списка сеансов'
             }
             else {
+                $readErrors = 0
                 if (-not $sessions.Count) {
                     if (-not $waited -or $confirmedAfterWait) { break }
                     # Только одно повторное чтение свойств. Если оно породит ещё одну
@@ -9138,7 +9139,6 @@ function Wait-TestSessionExit {
                     $lockFresh = $false
                     continue
                 }
-                $readErrors = 0
                 $hasRealSession = $false
                 foreach ($entry in $sessions) {
                     if ($entry.App -ne 'COMConsole') { $hasRealSession = $true; break }
@@ -9477,78 +9477,99 @@ function Stop-TestBaseSessions {
     # Новую консоль не отключаем. Перед первой командой заново сверяем весь список.
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $waiting = $false
+    $ownBatch = $null
     try {
-        while ($true) {
-            $current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))
-            if (-not $Approved.Count) { break }
-            $pending = $false
-            foreach ($session in $current) {
-                $id = [string]$session.SessionID
-                $user = ''
-                try { $user = [string]$session.userName } catch { $user = '' }
-                $app = [string]$session.AppID
-                if ($id -and $user -and $app -ne 'Designer' -and
-                    @($Approved | Where-Object { $_.Id -eq $id -and $_.User -ceq $user }).Count) { continue }
-                if ($app -eq 'COMConsole') {
-                    $pending = $true
-                    continue
-                }
-                $candidate = [pscustomobject]@{ User = $user; IsError = $false; IsDesigner = ($app -eq 'Designer') }
-                if ($AutoTerminate -and $id -and (Test-AutoTerminateTempSessions -Sessions @($candidate) -Patterns $autoTerminateTempUsers)) {
-                    continue
-                }
-                $message = 'Состав сеансов изменился. Автозавершение отменено. {0}.' -f (Format-ClusterSession $session)
-                if ($null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('SessionChanged')) {
-                    $script:TestWindow.SessionChanged = $message
-                }
-                throw $message
-            }
-            # Консоль проверки останется открытой на время серии. Не завершаем её,
-            # ждём выхода после освобождения соединения перед загрузкой.
-            if (-not $pending -or $null -ne $Batch) { break }
-            Test-UiStop
-            Assert-TestLockTime
-            if ($clock.Elapsed.TotalSeconds -ge 60) { throw 'Новая служебная консоль осталась в базе через 60 с. Автозавершение отменено.' }
-            $waiting = $true
-            Write-UiProgress -Title 'Жду выхода служебной консоли перед завершением сеансов' -Elapsed $clock.Elapsed.TotalSeconds
-            Start-Sleep -Milliseconds 500
-        }
-    }
-    finally { if ($waiting) { Complete-UiProgress } }
-    foreach ($session in $current) {
-        $description = Format-ClusterSession $session
-        $isDesigner = ([string]$session.AppID -eq 'Designer')
-        if ($Designers -and -not $isDesigner) { continue }
-        if ($isDesigner -and -not $Designers) {
-            $lines.Add(("{0} - конфигуратор, не трогаю: закрой его сам" -f $description))
-            continue
-        }
-        if ($Approved.Count -and [string]$session.AppID -eq 'COMConsole') {
-            $sId = [string]$session.SessionID
-            $sUser = ''
-            try { $sUser = [string]$session.userName } catch { $sUser = '' }
-            $isApprovedConsole = ($sId -and $sUser -and @($Approved | Where-Object { $_.Id -eq $sId -and $_.User -ceq $sUser }).Count -gt 0)
-            if (-not $isApprovedConsole) { continue }
-        }
-        Test-UiStop
-        # Ошибка проверки не должна попасть в обработчик отказа отдельного сеанса.
-        if ($Approved.Count) { Assert-TestWriteLock -Batch $Batch }
         try {
-            if ($null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('Sent')) {
+            while ($true) {
+                $current = @($Link.Agent.GetInfoBaseSessions($target.Cluster, $target.ShortBase))
+                if (-not $Approved.Count) { break }
+                $pending = $false
+                $candidates = 0
+                $hasBg = $false
+                foreach ($session in $current) {
+                    $id = [string]$session.SessionID
+                    $user = ''
+                    try { $user = [string]$session.userName } catch { $user = '' }
+                    $app = [string]$session.AppID
+                    if ($id -and $user -and $app -ne 'Designer' -and
+                        @($Approved | Where-Object { $_.Id -eq $id -and $_.User -ceq $user }).Count) {
+                        $candidates++
+                        if ($app -eq 'BackgroundJob') { $hasBg = $true }
+                        continue
+                    }
+                    if ($app -eq 'COMConsole') {
+                        $pending = $true
+                        continue
+                    }
+                    $candidate = [pscustomobject]@{ User = $user; IsError = $false; IsDesigner = ($app -eq 'Designer') }
+                    if ($AutoTerminate -and $id -and (Test-AutoTerminateTempSessions -Sessions @($candidate) -Patterns $autoTerminateTempUsers)) {
+                        $candidates++
+                        if ($app -eq 'BackgroundJob') { $hasBg = $true }
+                        continue
+                    }
+                    $message = 'Состав сеансов изменился. Автозавершение отменено. {0}.' -f (Format-ClusterSession $session)
+                    if ($null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('SessionChanged')) {
+                        $script:TestWindow.SessionChanged = $message
+                    }
+                    throw $message
+                }
+                if ($AutoTerminate -and $null -eq $Batch -and ($hasBg -or $candidates -gt 1)) {
+                    Test-UiStop
+                    Assert-TestLockTime
+                    $ownBatch = Get-TestBaseInfoBase $Link
+                    $Batch = $ownBatch
+                    $target = $Batch
+                    Assert-TestWriteLock -Batch $Batch
+                    continue
+                }
+                # Консоль проверки останется открытой на время серии. Не завершаем её,
+                # ждём выхода после освобождения соединения перед загрузкой.
+                if (-not $pending -or $null -ne $Batch) { break }
+                Test-UiStop
+                Assert-TestLockTime
+                if ($clock.Elapsed.TotalSeconds -ge 60) { throw 'Новая служебная консоль осталась в базе через 60 с. Автозавершение отменено.' }
+                $waiting = $true
+                Write-UiProgress -Title 'Жду выхода служебной консоли перед завершением сеансов' -Elapsed $clock.Elapsed.TotalSeconds
+                Start-Sleep -Milliseconds 500
+            }
+        }
+        finally { if ($waiting) { Complete-UiProgress } }
+        foreach ($session in $current) {
+            $description = Format-ClusterSession $session
+            $isDesigner = ([string]$session.AppID -eq 'Designer')
+            if ($Designers -and -not $isDesigner) { continue }
+            if ($isDesigner -and -not $Designers) {
+                $lines.Add(("{0} - конфигуратор, не трогаю: закрой его сам" -f $description))
+                continue
+            }
+            if ($Approved.Count -and [string]$session.AppID -eq 'COMConsole') {
+                $sId = [string]$session.SessionID
                 $sUser = ''
                 try { $sUser = [string]$session.userName } catch { $sUser = '' }
-                $sStarted = ''
-                try { $sStarted = [string]$session.StartedAt } catch { $sStarted = '' }
-                $script:TestWindow.Sent[(Get-TestSessionKey ([string]$session.SessionID) $sStarted ([string]$session.AppID) $sUser)] = $true
+                $isApprovedConsole = ($sId -and $sUser -and @($Approved | Where-Object { $_.Id -eq $sId -and $_.User -ceq $sUser }).Count -gt 0)
+                if (-not $isApprovedConsole) { continue }
             }
-            $Link.Agent.TerminateSession($target.Cluster, $session)
-            $killed++
-            $lines.Add(("{0} - команда завершения принята" -f $description))
-        }
-        catch {
-            $lines.Add(("{0} - не завершился: {1}" -f $description, $_.Exception.Message))
+            Test-UiStop
+            # Ошибка проверки не должна попасть в обработчик отказа отдельного сеанса.
+            if ($Approved.Count) { Assert-TestWriteLock -Batch $Batch }
+            try {
+                if ($null -ne $script:TestWindow -and $script:TestWindow.ContainsKey('Sent')) {
+                    $sUser = ''
+                    try { $sUser = [string]$session.userName } catch { $sUser = '' }
+                    $sStarted = ''
+                    try { $sStarted = [string]$session.StartedAt } catch { $sStarted = '' }
+                    $script:TestWindow.Sent[(Get-TestSessionKey ([string]$session.SessionID) $sStarted ([string]$session.AppID) $sUser)] = $true
+                }
+                $Link.Agent.TerminateSession($target.Cluster, $session)
+                $killed++
+                $lines.Add(("{0} - команда завершения принята" -f $description))
+            }
+            catch {
+                $lines.Add(("{0} - не завершился: {1}" -f $description, $_.Exception.Message))
+            }
         }
     }
+    finally { if ($null -ne $ownBatch) { Close-TestWorkerConnection $Link } }
     if ($killed -eq 0 -and $lines.Count -eq 0) {
         if ($Designers) { $lines.Add(("конфигураторов базы {0} не нашёл" -f $script:Base)) }
         else { $lines.Add(("сеансов базы {0} не нашёл" -f $script:Base)) }
