@@ -7279,9 +7279,10 @@ function Get-GitCardComparison {
         $proof = Get-GitCardProof $Setup $State $HeadFiles $row -ActionDone $liveActionDone
         if (-not $proof) { continue }
         if ($proof -eq 'registered') { $proven[$row.ref] = $proof; continue }
-        if ($before.Contains($row.ref) -or $head.Contains($row.ref)) { continue }
+        if ($head.Contains($row.ref)) { continue }
         $prefix = 'processings/' + $row.folder + '/'
         if ((Get-GitFolderPrint $BaseFiles $prefix) -or (Get-GitFolderPrint $HeadFiles $prefix)) { continue }
+        if ($before.Contains($row.ref) -and $before[$row.ref].folder -ceq $row.folder) { continue }
         $proven[$row.ref] = $proof
         foreach ($file in @($Snapshot.Files.Keys)) {
             if ($file.StartsWith($prefix, [StringComparison]::Ordinal)) { $Snapshot.Files.Remove($file) }
@@ -7445,6 +7446,7 @@ function Select-GitCardChanges {
             $cardNotes.Add(("{0}: новая карточка" -f $(if ($folderName) { $folderName } else { $ref })))
             continue
         }
+        if (-not $source -and $null -eq $head -and $Cards.Proven[$ref] -eq 'retired') { continue }
         if ($source) {
             if ((ConvertTo-Json -InputObject $old -Depth 6 -Compress) -cne (ConvertTo-Json -InputObject $row -Depth 6 -Compress)) {
                 $result[$ref] = $row
