@@ -1250,7 +1250,7 @@ if (-not $OperationContext -and -not $NsiCleanup) {
     }
     if ($kind -in @('Deploy', 'Prepare', 'ApplyPrepared', 'Resume', 'Rollback', 'GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp', 'ErpUpdateProd')) {
         $lockDeployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
-        if ($kind -in @('GitImport', 'GitExport', 'Delivery')) {
+        if ($kind -in @('GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp')) {
             $lockRunsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
             $null = [IO.Directory]::CreateDirectory($lockDeployRoot)
             try {
@@ -1263,9 +1263,9 @@ if (-not $OperationContext -and -not $NsiCleanup) {
             if ($null -ne $otherActive) {
                 throw ("Уже идёт другая операция гейта ({0}). Дождитесь её завершения и повторите запуск." -f $otherActive.Detail)
             }
-            $lockExchangeDir = Get-GateExchangeDir $cfg
-            if ($lockExchangeDir) {
-                $script:DeployTransferGuard = Enter-GateTransfer $lockExchangeDir
+            # ErpUpdateTemp берёт общую блокировку вместе с deploy.lock перед обновлением.
+            if ($kind -ne 'ErpUpdateTemp') {
+                $script:DeployTransferGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
             }
         }
         try {

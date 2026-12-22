@@ -4741,6 +4741,8 @@ function Get-UtCatalogs {
             if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml') -ErrorAction Stop)) { continue }
             $catalog = Get-UtCatalog -Dir $dir -Extension $extension
             if (-not $catalog.Ok) { throw $catalog.Error }
+            $absent = @($catalog.Problems | Where-Object { $_.Kind -eq 'nofile' } | ForEach-Object { $_.Module })
+            if ($absent.Count) { throw ("Нет файлов модулей тестов: {0}" -f ($absent -join ', ')) }
             Write-UtCatalog -Catalog $catalog -Dir $RunDir -Prefix ('unittests-' + $extension)
             $all.Add($catalog)
         }
@@ -5252,6 +5254,10 @@ function Get-UtProcessingTargets {
                 }
                 $preview = Get-UtCatalog -Dir $dir -Extension $extension
                 if (-not $preview.Ok) { throw $preview.Error }
+                if (@($preview.Problems | Where-Object { $_.Kind -eq 'nofile' }).Count) {
+                    $script:UtTargetsNeedRefresh = $true
+                    continue
+                }
                 $preview
             }
             catch {
@@ -6336,7 +6342,7 @@ if (-not $SelfCheckGroup) {
     $parentMarker = Get-GateParentDeployMarker -DeployRoot $deployRoot -InProcess:$inProcessDeploy
     $excludePids = @($PID)
     if ($null -ne $parentMarker) { $excludePids += $parentMarker.Pid }
-    $parentHoldsRunLock = ($null -ne $parentMarker -and $parentMarker.Mode -in @('GitImport', 'Delivery'))
+    $parentHoldsRunLock = ($null -ne $parentMarker -and $parentMarker.Mode -in @('GitImport', 'Delivery', 'ErpUpdateTemp'))
     if ($parentHoldsRunLock) {
         if ($inProcessDeploy) {
             if (-not (Test-GateFileLockHeld (Join-Path $deployRoot 'run.lock'))) {
@@ -11446,20 +11452,22 @@ if ($processingOnly -and $runUnitTests -and $proceed -and -not $script:StopRun) 
     $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings
     $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0 -or $script:UtTargetsNeedRefresh)
 }
-if ($runUnitTestsThisRun -and $proceed -and -not $script:StopRun) {
-    # Комплект уже записан. При ошибке файлов тестов сохраняем штатный вердикт и откат.
-    try { Invoke-UtPrepare }
-    catch [System.IO.IOException], [System.UnauthorizedAccessException] {
-        $script:StopRun = $true
-        Add-StepResult -Name 'Подготовка тестов' -Status 'FAIL' -Detail ("Ошибка доступа к файлам тестов. Каталоги не используются. {0}" -f $_.Exception.Message)
+# Комплект уже записан. При ошибке файлов тестов сохраняем штатный вердикт и откат.
+try {
+    if ($runUnitTestsThisRun -and $proceed -and -not $script:StopRun) {
+        Invoke-UtPrepare
+        if ($processingOnly -and -not $script:StopRun) {
+            $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Prepared
+            $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0)
+        }
     }
-    if ($processingOnly -and -not $script:StopRun) {
-        $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Prepared
-        $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0)
-    }
+    # Замечания тестовых расширений и движка не учитываем, даже когда тесты отключены.
+    if (-not $script:StopRun) { $script:UtCheckIgnore = Get-UtCheckIgnorePattern }
 }
-# Замечания тестовых расширений и движка тестов - не в счёт, и когда тесты не гоняются: в базе они всё равно стоят.
-$script:UtCheckIgnore = Get-UtCheckIgnorePattern
+catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+    $script:StopRun = $true
+    Add-StepResult -Name 'Подготовка тестов' -Status 'FAIL' -Detail ("Ошибка доступа к файлам тестов. Каталоги не используются. {0}" -f $_.Exception.Message)
+}
 
 # 4. Проверки конфигуратором.
 $script:StepPhase = 'checks'

@@ -10910,23 +10910,33 @@ function Invoke-Delivery {
         Text = 'невозможно записать отметку выгрузки после установки обработки. Гейт откатывает комплект'
         Run = {
             param($Name)
-            $sb = New-Sandbox $Name -Config $unitConfig
-            # Нет исходников для подбора. После установки обработки гейт попробует выгрузить тесты.
-            $marker = Join-Path $sb 'state\unittests\Тесты\temp.incomplete'
-            $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $marker))
-            $file = Add-InboxFile $sb 'Печать.epf'
-            $fake = @{ regepf = @(
-                @{ status = 'done'; isnew = '0'; old = 'ДО'; oldversion = '1.0'; objversion = '1.1' },
-                @{ status = 'done'; isnew = '0' }) }
-            $lock = [IO.File]::Open($marker, 'Create', 'Write', 'None')
-            try { $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f $file) -Fake $fake }
-            finally { $lock.Dispose() }
-            Check-Verdict $r 'RED' 1
-            Check ((Get-Calls $r @('/Cregepf')).Count -eq 2) 'Откат не выполнен'
-            Check ($null -ne $r.Verdict -and $r.Verdict.kitDecision -eq 'rolledBack') 'Гейт не подтвердил откат'
-            if ($r.RunDir) {
-                $restored = Join-Path $r.RunDir 'epf\Печать\rollback\new.b64'
-                Check ((Test-Path -LiteralPath $restored) -and $utf8.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($restored).Trim())) -eq 'ДО') 'Не восстановлена прежняя обработка'
+            foreach ($fault in 'marker','denied') {
+                $sb = New-Sandbox "$Name-$fault" -Config $unitConfig
+                # Нет исходников для подбора. После установки обработки гейт попробует выгрузить тесты.
+                $marker = Join-Path $sb 'state\unittests\Тесты\temp.incomplete'
+                $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $marker))
+                $file = Add-InboxFile $sb 'Печать.epf'
+                $fake = @{ regepf = @(
+                    @{ status = 'done'; isnew = '0'; old = 'ДО'; oldversion = '1.0'; objversion = '1.1' },
+                    @{ status = 'done'; isnew = '0' }) }
+                $lock = $null
+                if ($fault -eq 'denied') {
+                    # Моделируем отказ доступа к каталогу при каждой попытке без изменения прав на диске.
+                    $path = Join-Path $sb 'run.ps1'
+                    $body = [IO.File]::ReadAllText($path)
+                    $pos = $body.IndexOf('return (Join-Path (Join-Path $unitStateDir $Extension)', $body.IndexOf('function Get-UtTempDir {'))
+                    [IO.File]::WriteAllText($path, $body.Insert($pos, 'throw [UnauthorizedAccessException]::new("Каталог недоступен"); '), $utf8Bom)
+                }
+                else { $lock = [IO.File]::Open($marker, 'Create', 'Write', 'None') }
+                try { $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f $file) -Fake $fake }
+                finally { if ($lock) { $lock.Dispose() } }
+                Check-Verdict $r 'RED' 1
+                Check ((Get-Calls $r @('/Cregepf')).Count -eq 2) 'Откат не выполнен'
+                Check ($null -ne $r.Verdict -and $r.Verdict.kitDecision -eq 'rolledBack') 'Гейт не подтвердил откат'
+                if ($r.RunDir) {
+                    $restored = Join-Path $r.RunDir 'epf\Печать\rollback\new.b64'
+                    Check ((Test-Path -LiteralPath $restored) -and $utf8.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($restored).Trim())) -eq 'ДО') 'Не восстановлена прежняя обработка'
+                }
             }
         }
     },
@@ -10953,29 +10963,34 @@ function Invoke-Delivery {
         Text = 'повреждённый каталог после записи обработки даёт RED и восстанавливает прежнюю версию'
         Run = {
             param($Name)
-            $sb = New-Sandbox $Name -Config $unitConfig
-            $source = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
-            $module = Join-Path $source 'CommonModules\ОМ_Пример\Ext\Module.bsl'
-            $text = [IO.File]::ReadAllText($module).Replace('CommonModule.Пример.Сложить', 'ExternalDataProcessor.Печать')
-            [IO.File]::WriteAllText($module, $text, $utf8Bom)
-            $ut = Join-Path $sb 'unittests.ps1'
-            $body = [IO.File]::ReadAllText($ut)
-            $where = $body.IndexOf('function Get-UtCatalog {')
-            $where = $body.IndexOf('param(', $where)
-            $where = $body.IndexOf([Environment]::NewLine, $where)
-            $hook = 'if ((Split-Path -Leaf $Dir) -eq "temp") { throw "Повреждён свежий каталог" }'
-            [IO.File]::WriteAllText($ut, $body.Insert($where, [Environment]::NewLine + $hook), $utf8Bom)
-            $file = Add-InboxFile $sb 'Печать.epf'
-            $fake = @{ absent = @('Тесты'); regepf = @(
-                @{ status = 'done'; isnew = '0'; old = 'ПРЕЖНЯЯ'; oldversion = '1.0'; objversion = '1.1' },
-                @{ status = 'done'; isnew = '0' }) }
-            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f $file) -Fake $fake
-            Check-Verdict $r 'RED' 1
-            Check ((Get-Calls $r @('/Cregepf')).Count -eq 2) 'Не вызван откат обработки'
-            Check ($null -ne $r.Verdict -and $r.Verdict.kitDecision -eq 'rolledBack') 'Нет подтверждения отката'
-            if ($r.RunDir) {
-                $restored = Join-Path $r.RunDir 'epf\Печать\rollback\new.b64'
-                Check ((Test-Path -LiteralPath $restored) -and $utf8.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($restored).Trim())) -eq 'ПРЕЖНЯЯ') 'Не восстановлена прежняя версия'
+            foreach ($fault in 'parse','nofile') {
+                $sb = New-Sandbox "$Name-$fault" -Config $unitConfig
+                $source = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+                $module = Join-Path $source 'CommonModules\ОМ_Пример\Ext\Module.bsl'
+                $text = [IO.File]::ReadAllText($module).Replace('CommonModule.Пример.Сложить', 'ExternalDataProcessor.Печать')
+                [IO.File]::WriteAllText($module, $text, $utf8Bom)
+                $ut = Join-Path $sb 'unittests.ps1'
+                $body = [IO.File]::ReadAllText($ut)
+                $where = $body.IndexOf('function Get-UtCatalog {')
+                $where = $body.IndexOf('param(', $where)
+                $where = $body.IndexOf([Environment]::NewLine, $where)
+                $hook = 'if ((Split-Path -Leaf $Dir) -eq "temp") { throw "Повреждён свежий каталог" }'
+                if ($fault -eq 'nofile') {
+                    $hook = 'if ((Split-Path -Leaf $Dir) -eq "temp") { [IO.File]::Delete((Join-Path $Dir "CommonModules\ОМ_Пример\Ext\Module.bsl")) }'
+                }
+                [IO.File]::WriteAllText($ut, $body.Insert($where, [Environment]::NewLine + $hook), $utf8Bom)
+                $file = Add-InboxFile $sb 'Печать.epf'
+                $fake = @{ absent = @('Тесты'); regepf = @(
+                    @{ status = 'done'; isnew = '0'; old = 'ПРЕЖНЯЯ'; oldversion = '1.0'; objversion = '1.1' },
+                    @{ status = 'done'; isnew = '0' }) }
+                $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f $file) -Fake $fake
+                Check-Verdict $r 'RED' 1
+                Check ((Get-Calls $r @('/Cregepf')).Count -eq 2) 'Не вызван откат обработки'
+                Check ($null -ne $r.Verdict -and $r.Verdict.kitDecision -eq 'rolledBack') 'Нет подтверждения отката'
+                if ($r.RunDir) {
+                    $restored = Join-Path $r.RunDir 'epf\Печать\rollback\new.b64'
+                    Check ((Test-Path -LiteralPath $restored) -and $utf8.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($restored).Trim())) -eq 'ПРЕЖНЯЯ') 'Не восстановлена прежняя версия'
+                }
             }
         }
     },
@@ -11207,6 +11222,34 @@ throw 'проверка аварийного выхода'
                 try { Check ($null -ne $own -and $own.Id -eq $PID -and -not $own.HasExited) 'Отметка собственного процесса не принята' }
                 finally { if ($null -ne $own) { $own.Dispose() } }
             } finally { $proc.Dispose() }
+        }
+    },
+    @{
+        Name = 'gate-erp-temp-run-guard'
+        Text = 'без общей папки обновление тестовой базы учитывает действующий прогон и допускает свою проверку'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $deployConfig
+            $stub = @'
+function Invoke-ErpUpdateTemp {
+    param($KitName, [switch]$Unattended)
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'temp.started'), 'started')
+    if (-not (Test-GateFileLockHeld (Join-Path $PSScriptRoot 'deploy\run.lock'))) { throw 'нет локальной блокировки' }
+    & (Join-Path $PSScriptRoot 'run.ps1') -OnNotGreen Keep -Config $configPath | Out-Host
+    return $LASTEXITCODE
+}
+'@
+            [IO.File]::WriteAllText((Join-Path $sb 'erp-update.ps1'), $stub, $utf8Bom)
+            $null = [IO.Directory]::CreateDirectory((Join-Path $sb 'deploy'))
+            $params = @{ Sandbox = $sb; Script = 'deploy.ps1'; Arguments = '-ErpUpdateTemp -ErpUpdateUnattended'; Fake = @{}; Com = (New-ComState) }
+            $guard = [IO.File]::Open((Join-Path $sb 'deploy\run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+            try { $blocked = Invoke-Script @params }
+            finally { $guard.Dispose() }
+            Check ($blocked.ExitCode -ne 0 -and ($blocked.Output -join ' ') -match 'run\.lock') 'Нет отказа при занятой блокировке'
+            Check (-not (Test-Path -LiteralPath (Join-Path $sb 'temp.started'))) 'Запустилось обновление во время прогона'
+            Check (@($blocked.Calls).Count -eq 0) 'Обращение к 1С при занятой блокировке'
+            $own = Invoke-Script @params
+            Check ($own.ExitCode -eq 0 -and @($own.Calls).Count -gt 0) ("Нет штатной проверки после обновления. " + (($own.Output | Select-Object -Last 3) -join ' '))
         }
     },
     @{
