@@ -5227,7 +5227,7 @@ function Get-UtLogDiagnostic {
 # ** Хлебников С.Ю. 20261207 Для комплекта только из внешних обработок ищем тесты YAxUnit с подходящим @Проверяет.
 function Get-UtProcessingTargets {
     # Без @() при вызове (см. Get-UtCatalogs): возвращает одномерный string[] через унарную запятую.
-    param([object[]]$Processings = @(), [switch]$Prepared)
+    param([object[]]$Processings = @(), [switch]$Prepared, [hashtable]$Bindings = @{})
     $script:UtTargetsNeedRefresh = $false
     if (-not $unitTestsDir -or @($unitTestExtensions).Count -eq 0 -or @($Processings).Count -eq 0) { return , [string[]]@() }
     $targets = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -5273,8 +5273,9 @@ function Get-UtProcessingTargets {
                 $trimmed = $token.Trim()
                 if ($trimmed -match '^(?:ExternalDataProcessor|ExternalReport|ВнешняяОбработка|ВнешнийОтчет)\.([^.\s]+)') {
                     if ($targets.Contains($Matches[1])) {
+                        # Для запуска достаточно ключа. Для сверки важны все аннотации каждой обработки.
+                        $Bindings[('{0} / {1} / {2}' -f $catalog.Extension, $Matches[1], $test.Key)] = $true
                         $found.Add([string]$test.Key)
-                        break
                     }
                 }
             }
@@ -11448,7 +11449,8 @@ if (-not $loadReused) {
 # Выполняется в каждом прогоне, и в продолжении тоже: готовой не берётся.
 $script:StepPhase = 'testsload'
 if ($processingOnly -and $runUnitTests -and $proceed -and -not $script:StopRun) {
-    $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings
+    $plannedBindings = @{}
+    $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Bindings $plannedBindings
     $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0 -or $script:UtTargetsNeedRefresh)
 }
 # Комплект уже записан. При ошибке файлов тестов сохраняем штатный вердикт и откат.
@@ -11456,9 +11458,9 @@ try {
     if ($runUnitTestsThisRun -and $proceed -and -not $script:StopRun) {
         Invoke-UtPrepare
         if ($processingOnly -and -not $script:StopRun) {
-            $plannedTests = $processingUnitTests
-            $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Prepared
-            $missingTests = @($plannedTests | Where-Object { $_ -notin $processingUnitTests })
+            $preparedBindings = @{}
+            $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Prepared -Bindings $preparedBindings
+            $missingTests = @($plannedBindings.Keys | Where-Object { -not $preparedBindings.ContainsKey($_) } | Sort-Object)
             if ($missingTests.Count) {
                 Add-StepResult -Name 'Подбор тестов обработок' -Status 'FAIL' -Detail ("В свежей выгрузке пропали ожидаемые проверки обработок: {0}" -f ($missingTests -join ', '))
             }

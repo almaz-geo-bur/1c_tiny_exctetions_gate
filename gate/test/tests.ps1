@@ -10981,7 +10981,7 @@ function Invoke-Delivery {
         Text = 'повреждённый каталог после записи обработки даёт RED и восстанавливает прежнюю версию'
         Run = {
             param($Name)
-            foreach ($fault in 'parse','nofile','changed','retry') {
+            foreach ($fault in 'parse','nofile','changed','retry','two') {
                 $sb = New-Sandbox "$Name-$fault" -Config $unitConfig
                 $source = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
                 $module = Join-Path $source 'CommonModules\ОМ_Пример\Ext\Module.bsl'
@@ -11001,7 +11001,7 @@ function Invoke-Delivery {
                     $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $marker))
                     [IO.File]::WriteAllText($marker, 'pending')
                 }
-                if ($fault -in @('changed','retry')) {
+                if ($fault -in @('changed','retry','two')) {
                     $hook = 'if ((Split-Path -Leaf $Dir) -eq "temp") { $path = Join-Path $Dir "CommonModules\ОМ_Пример\Ext\Module.bsl"; [IO.File]::WriteAllText($path, [IO.File]::ReadAllText($path).Replace("ExternalDataProcessor.Печать", "ExternalDataProcessor.Другая"), $Utf8Bom) }'
                 }
                 [IO.File]::WriteAllText($ut, $body.Insert($where, [Environment]::NewLine + $hook), $utf8Bom)
@@ -11009,13 +11009,22 @@ function Invoke-Delivery {
                 $fake = @{ absent = @('Тесты'); regepf = @(
                     @{ status = 'done'; isnew = '0'; old = 'ПРЕЖНЯЯ'; oldversion = '1.0'; objversion = '1.1' },
                     @{ status = 'done'; isnew = '0' }) }
+                $calls = 2
+                if ($fault -eq 'two') {
+                    # Ключ теста тот же. Перенос @Проверяет на другую обработку комплекта не заменяет проверку первой.
+                    $null = Add-InboxFile $sb 'Другая.epf'
+                    $file = Split-Path -Parent $file
+                    $fake.regepf = @($fake.regepf[0], $fake.regepf[0], $fake.regepf[1], $fake.regepf[1])
+                    $fake.unittests = @(@{ exit = 0; cases = @($unitAllOk.cases[0]) })
+                    $calls = 4
+                }
                 $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f $file) -Fake $fake
-                if ($fault -in @('changed','retry')) {
+                if ($fault -in @('changed','retry','two')) {
                     Check ((Get-Calls $r @('/DumpConfigToFiles','-Extension Тесты')).Count -gt 0) 'Нет свежей выгрузки'
                     Check-Step $r 'Подбор тестов обработок' 'FAIL'
                 }
                 Check-Verdict $r 'RED' 1
-                Check ((Get-Calls $r @('/Cregepf')).Count -eq 2) 'Не вызван откат обработки'
+                Check ((Get-Calls $r @('/Cregepf')).Count -eq $calls) 'Не вызван откат обработки'
                 Check ($null -ne $r.Verdict -and $r.Verdict.kitDecision -eq 'rolledBack') 'Нет подтверждения отката'
                 if ($r.RunDir) {
                     $restored = Join-Path $r.RunDir 'epf\Печать\rollback\new.b64'
