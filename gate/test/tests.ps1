@@ -10906,6 +10906,49 @@ function Invoke-Delivery {
         }
     },
     @{
+        Name = 'gate-ut-cache-locked-rollback'
+        Text = 'невозможно записать отметку выгрузки после установки обработки. Гейт откатывает комплект'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config $unitConfig
+            # Нет исходников для подбора. После установки обработки гейт попробует выгрузить тесты.
+            $marker = Join-Path $sb 'state\unittests\Тесты\temp.incomplete'
+            $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $marker))
+            $file = Add-InboxFile $sb 'Печать.epf'
+            $fake = @{ regepf = @(
+                @{ status = 'done'; isnew = '0'; old = 'ДО'; oldversion = '1.0'; objversion = '1.1' },
+                @{ status = 'done'; isnew = '0' }) }
+            $lock = [IO.File]::Open($marker, 'Create', 'Write', 'None')
+            try { $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Rollback' -f $file) -Fake $fake }
+            finally { $lock.Dispose() }
+            Check-Verdict $r 'RED' 1
+            Check ((Get-Calls $r @('/Cregepf')).Count -eq 2) 'Откат не выполнен'
+            Check ($null -ne $r.Verdict -and $r.Verdict.kitDecision -eq 'rolledBack') 'Гейт не подтвердил откат'
+            if ($r.RunDir) {
+                $restored = Join-Path $r.RunDir 'epf\Печать\rollback\new.b64'
+                Check ((Test-Path -LiteralPath $restored) -and $utf8.GetString([Convert]::FromBase64String([IO.File]::ReadAllText($restored).Trim())) -eq 'ДО') 'Не восстановлена прежняя обработка'
+            }
+        }
+    },
+    @{
+        Name = 'gate-ut-cache-coverage-disabled-tests'
+        Text = 'при отключённых модульных тестах карта покрытия не зависит от старой незавершённой выгрузки'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ UnitTestExtensions = @('Тесты'); RunUnitTests = $false; Coverage = $true }
+            $marker = Join-Path $sb 'state\unittests\Тесты\temp.incomplete'
+            $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $marker))
+            [IO.File]::WriteAllText($marker, 'pending')
+            $file = Add-InboxFile $sb $cfeName
+            $fake = @{ selfcheck = @(@{ tasks = $coverageTasks }, @{ tasks = $coverageTasks; fingerprint = 'после' }); dumps = @{ 'Адаптация' = $coverageDumpFirst } }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}"' -f $file) -Fake $fake
+            Check-Verdict $r 'GREEN' 0
+            Check-Step $r 'Карта покрытия' 'OK'
+            Check ((Get-Calls $r @('RunUnitTests=')).Count -eq 0) 'Запущены отключённые тесты'
+            Check (Test-Path -LiteralPath $marker) 'Отметка удалена без выгрузки'
+        }
+    },
+    @{
         Name = 'gate-catalog-processing-rollback'
         Text = 'повреждённый каталог после записи обработки даёт RED и восстанавливает прежнюю версию'
         Run = {

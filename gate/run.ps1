@@ -1983,7 +1983,9 @@ function Invoke-CoverageStep {
         # ** Хлебников С.Ю. 20261120 конец
         if ($null -eq $TestResults) { $testsNote = '; модульные тесты в этом прогоне не выполнялись - их @Проверяет не учтены' }
         try {
-            $catalogs = Get-UtCatalogs
+            # Без пройденных тестов их @Проверяет не участвуют в расчёте. Старую выгрузку не читаем.
+            $catalogs = @()
+            if ($passedTests.Count -gt 0) { $catalogs = Get-UtCatalogs }
             foreach ($catalog in $catalogs) {
                 foreach ($test in @($catalog.Tests | Where-Object { -not $_.Disabled -and $_.Registered -and $_.Checks -and $passedTests.Contains([string]$_.Key) -and -not $failedTests.Contains([string]$_.Key) -and -not $failedModules.Contains([string]$_.Module) })) {
                     foreach ($hint in (Get-CoverageHints -Texts @([string]$test.Checks) -Source ('тест ' + $test.Key))) { $testHints.Add($hint) }
@@ -4537,7 +4539,7 @@ function Invoke-UtDump {
         Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
     }
     if ($ok -or ($missing -and -not (Test-Path -LiteralPath $Dir))) {
-        Remove-Item -LiteralPath $invalid -Force -ErrorAction Stop
+        [IO.File]::Delete($invalid)
     }
     return [pscustomobject]@{ Ok = $ok; Missing = $missing; Busy = $busy; Text = $text; Result = $result }
 }
@@ -11445,7 +11447,12 @@ if ($processingOnly -and $runUnitTests -and $proceed -and -not $script:StopRun) 
     $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0 -or $script:UtTargetsNeedRefresh)
 }
 if ($runUnitTestsThisRun -and $proceed -and -not $script:StopRun) {
-    Invoke-UtPrepare
+    # Комплект уже записан. При ошибке файлов тестов сохраняем штатный вердикт и откат.
+    try { Invoke-UtPrepare }
+    catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+        $script:StopRun = $true
+        Add-StepResult -Name 'Подготовка тестов' -Status 'FAIL' -Detail ("Ошибка доступа к файлам тестов. Каталоги не используются. {0}" -f $_.Exception.Message)
+    }
     if ($processingOnly -and -not $script:StopRun) {
         $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Prepared
         $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0)
