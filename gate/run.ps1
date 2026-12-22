@@ -4504,6 +4504,10 @@ function Invoke-UtDump {
     # ** Хлебников С.Ю. 20261202 Выгрузить тестовое расширение тестовой базы в файлы: повторно - через -update
     # (при ошибке - заново целиком в отдельный журнал; при занятом конфигураторе или таймауте кэш не трогаем). Missing - расширения в базе нет.
     param([string]$Extension, [string]$Dir, [string]$LogName)
+    # Сообщения о ненайденном файле или другом расширении не разрешают загрузку.
+    $namePattern = '["«'']?' + [regex]::Escape($Extension) + '["»'']?'
+    $extPattern = 'расширение(?:\s+конфигурации)?(?:\s+с\s+именем)?\s+' + $namePattern
+    $missingPattern = '^\s*(?:' + $extPattern + '\s+не найдено|не найдено\s+' + $extPattern + ')[.!]?\s*$'
     $hasDump = Test-Path -LiteralPath (Join-Path $Dir 'ConfigDumpInfo.xml')
     if (-not $hasDump) {
         if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
@@ -4515,8 +4519,8 @@ function Invoke-UtDump {
         -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1}" -f $Extension, $baseKey)
     $text = (@($result.Lines | Where-Object { $_ }) -join ' ')
     $ok = ($result.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Dir 'Configuration.xml')))
-    $missing = (-not $ok -and -not $result.TimedOut -and $text -match 'не найден')
     $busy = (-not $ok -and -not $result.TimedOut -and (Test-DesignerBusy $result.Lines))
+    $missing = (-not $ok -and -not $busy -and -not $result.TimedOut -and [bool]($result.Lines -match $missingPattern))
     if (-not $ok -and $hasDump -and -not $missing -and -not $busy -and -not $result.TimedOut) {
         Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Path $Dir -Force | Out-Null
@@ -4525,8 +4529,8 @@ function Invoke-UtDump {
             -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1}" -f $Extension, $baseKey)
         $text = (@($result.Lines | Where-Object { $_ }) -join ' ')
         $ok = ($result.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Dir 'Configuration.xml')))
-        $missing = (-not $ok -and -not $result.TimedOut -and $text -match 'не найден')
         $busy = (-not $ok -and -not $result.TimedOut -and (Test-DesignerBusy $result.Lines))
+        $missing = (-not $ok -and -not $busy -and -not $result.TimedOut -and [bool]($result.Lines -match $missingPattern))
     }
     if (-not $ok -and ($missing -or (-not $busy -and -not $result.TimedOut))) {
         Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
@@ -6306,7 +6310,7 @@ if (-not $SelfCheckGroup) {
     $parentMarker = Get-GateParentDeployMarker -DeployRoot $deployRoot -InProcess:$inProcessDeploy
     $excludePids = @($PID)
     if ($null -ne $parentMarker) { $excludePids += $parentMarker.Pid }
-    $parentHoldsRunLock = ($null -ne $parentMarker -and $parentMarker.Mode -eq 'GitImport')
+    $parentHoldsRunLock = ($null -ne $parentMarker -and $parentMarker.Mode -in @('GitImport', 'Delivery'))
     if ($parentHoldsRunLock) {
         if ($inProcessDeploy) {
             if (-not (Test-GateFileLockHeld (Join-Path $deployRoot 'run.lock'))) {
@@ -6335,7 +6339,7 @@ if (-not $SelfCheckGroup) {
     }
     $exchangeDir = Get-GateExchangeDir $cfg
     if ($exchangeDir) {
-        $parentHoldsTransfer = ($null -ne $parentMarker -and $parentMarker.Mode -in @('GitImport', 'ErpUpdateTemp', 'Rollback', 'Deploy', 'Prepare', 'ApplyPrepared', 'Resume'))
+        $parentHoldsTransfer = ($null -ne $parentMarker -and $parentMarker.Mode -in @('GitImport', 'Delivery', 'ErpUpdateTemp', 'Rollback', 'Deploy', 'Prepare', 'ApplyPrepared', 'Resume'))
         if ($parentHoldsTransfer) {
             if ($inProcessDeploy) {
                 if (-not (Test-GateTransferHeld $exchangeDir)) {

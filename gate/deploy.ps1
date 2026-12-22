@@ -1211,11 +1211,11 @@ if ($NsiCleanup) {
 # ** Хлебников С.Ю. 20261217 конец
 # Выбираем режим и блокировки по одному списку, в том числе при повторном входе из журнала операций.
 $operationModes = @('Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','ErpUpdateTemp','ErpUpdateProd','SnapshotTemp')
-if ($GitImport -or $GitExport) {
+if ($GitImport -or $GitExport -or $Delivery) {
     if ($OperationContext -and $MyInvocation.ScriptName -ne $PSCommandPath) {
         throw 'Контекст операции Git передаётся только при повторном входе из журнала операций.'
     }
-    $selectedGitMode = if ($GitImport) { 'GitImport' } else { 'GitExport' }
+    $selectedGitMode = if ($GitImport) { 'GitImport' } elseif ($GitExport) { 'GitExport' } else { 'Delivery' }
     foreach ($flag in $operationModes) {
         if ($flag -ne $selectedGitMode -and $PSBoundParameters[$flag]) {
             throw "Нельзя совмещать режимы -$selectedGitMode и -$flag."
@@ -1260,7 +1260,7 @@ if (-not $OperationContext -and -not $NsiCleanup) {
     }
     if ($kind -in @('Deploy', 'Prepare', 'ApplyPrepared', 'Resume', 'Rollback', 'GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp', 'ErpUpdateProd')) {
         $lockDeployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
-        if ($kind -in @('GitImport', 'GitExport')) {
+        if ($kind -in @('GitImport', 'GitExport', 'Delivery')) {
             $lockRunsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
             $null = [IO.Directory]::CreateDirectory($lockDeployRoot)
             try {
@@ -8205,6 +8205,18 @@ function Test-GitPendingSourceChanges {
     return $false
 }
 
+function Start-DeployGateRun {
+    # Импорт и повторная проверка поставки порождают одинаково защищённый дочерний прогон.
+    param([string]$ArgumentLine)
+    $runGuard = $script:DeployRunGuard
+    $transferGuard = $script:DeployTransferGuard
+    if ($null -eq $runGuard -and $script:GateOperation -and $script:GateOperation.PSObject.Properties['LockGuards'] -and $script:GateOperation.LockGuards) {
+        $runGuard = $script:GateOperation.LockGuards.Run
+        $transferGuard = $script:GateOperation.LockGuards.Transfer
+    }
+    Start-GateProcessWithLocks -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentLine $ArgumentLine -RunLockStream $runGuard -TransferLockStream $transferGuard
+}
+
 function Invoke-GitImport {
     # «Загрузить из git»: правили ли temp после прошлой загрузки (выгрузка и сравнение с известным коммитом), не висят
     # ли правки temp в неслитом pull request, потом - обычный прогон гейта отдельным процессом с тем, что изменилось
@@ -8567,13 +8579,7 @@ function Invoke-GitImport {
     else { Write-Line ("Прогон гейта с действиями после обновления из git: {0}" -f $actionsDir) 'Cyan' }
     Test-UiStop
     Write-OperationEvent $script:GateOperation 'step' @{stage='run';title='Прогон гейта';step=5;total=5}
-    $runGuard = $script:DeployRunGuard
-    $transferGuard = $script:DeployTransferGuard
-    if ($null -eq $runGuard -and $script:GateOperation -and $script:GateOperation.PSObject.Properties['LockGuards'] -and $script:GateOperation.LockGuards) {
-        $runGuard = $script:GateOperation.LockGuards.Run
-        $transferGuard = $script:GateOperation.LockGuards.Transfer
-    }
-    $process = Start-GateProcessWithLocks -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentLine ($runArgs -join ' ') -RunLockStream $runGuard -TransferLockStream $transferGuard
+    $process = Start-DeployGateRun -ArgumentLine ($runArgs -join ' ')
     $childPid = $process.Id
     try {
         if ($process -is [System.Diagnostics.Process]) { $null = $process.Handle }

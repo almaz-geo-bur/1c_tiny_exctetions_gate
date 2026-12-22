@@ -85,6 +85,24 @@ function Copy-ReadOnlyBinary {
     }
 }
 
+function Get-TestRunProcess {
+    # Держим дескриптор исходного процесса до конца теста. Номер сам по себе недостаточен.
+    param([string[]]$Parts)
+    if ($Parts.Count -ne 4 -or $Parts[0] -cne 'run' -or $Parts[2] -notmatch '^[1-9][0-9]*$') { return }
+    $candidate = $null
+    try {
+        $candidate = [Diagnostics.Process]::GetProcessById([int]$Parts[2])
+        $null = $candidate.Handle
+        if (-not $candidate.HasExited -and $candidate.StartTime.ToString('o') -ceq $Parts[3]) {
+            $confirmed = $candidate
+            $candidate = $null
+            return $confirmed
+        }
+    }
+    catch { return }
+    finally { if ($null -ne $candidate) { $candidate.Dispose() } }
+}
+
 function New-Sandbox {
     # Папка теста: скрипты гейта, подставная 1С в bin, пустые обработки в tools, inbox, config.psd1.
     param([string]$Name, [hashtable]$Config = @{})
@@ -10828,6 +10846,106 @@ exit 0
         }
     },
     @{
+        Name = 'gate-complete-delivery-child'
+        Text = 'повторная проверка поставки запускает настоящий дочерний гейт с двумя унаследованными блокировками'
+        Run = {
+            param($Name)
+            $share = Join-Path $workRoot ($Name + '-share')
+            $null = [IO.Directory]::CreateDirectory($share)
+            $sb = New-GitSandbox $Name -Extra @{ GateExchangeDir = $share; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+            # Пропускаем только сборку самой поставки. Меню, передача блокировок и запуск run.ps1 штатные.
+            $shim = @'
+function Write-DeliveryEvent { }
+function Invoke-Delivery {
+    param([switch]$Unattended, $OnlyId)
+    $setup = @{ Repo = 'owner/ext'; Branch = 'main' }
+    $result = Invoke-DeliveryVerifyRun -D @{} -State @{} -Setup $setup -Commit ('a' * 40)
+    if ($result.outcome -ne 'verified') { throw $result.note }
+    return 0
+}
+'@
+            [IO.File]::AppendAllText((Join-Path $sb 'delivery.ps1'), [Environment]::NewLine + $shim, $utf8)
+            $runFile = Join-Path $sb 'run.ps1'
+            $body = [IO.File]::ReadAllText($runFile)
+            $hook = '$inheritedRunHandle = [Environment]::GetEnvironmentVariable'
+            $check = 'if (-not $env:CI_GATE_RUN_LOCK_HANDLE -or -not $env:CI_GATE_TRANSFER_LOCK_HANDLE) { throw "Нет переданных блокировок" }'
+            Check ($body.Contains($hook)) 'Не найдено место проверки передачи блокировок'
+            [IO.File]::WriteAllText($runFile, $body.Replace($hook, $check + [Environment]::NewLine + $hook), $utf8Bom)
+            $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-Delivery -DeliveryUnattended' -Fake @{} -Com (New-ComState)
+            Check ($r.ExitCode -eq 0) ('Проверка поставки не завершилась: ' + ($r.Output -join ' '))
+            $verdicts = @(Get-ChildItem (Join-Path $sb 'runs') -Filter verdict.json -Recurse -File)
+            Check ($verdicts.Count -eq 1) 'Не получен вердикт ровно одного дочернего прогона'
+            foreach ($lock in (Join-Path $sb 'deploy\run.lock'), (Join-Path $share 'transfer.lock')) {
+                $probe = [IO.File]::Open($lock, 'Open', 'ReadWrite', 'None')
+                $probe.Dispose()
+            }
+        }
+    },
+    @{
+        Name = 'gate-complete-delivery-lock'
+        Text = 'приёмка не обращается к базе и Git при занятой локальной либо общей блокировке'
+        Run = {
+            param($Name)
+            foreach ($file in 'run.lock','transfer.lock') {
+                $case = "$Name-$file"
+                $share = Join-Path $workRoot ($case + '-share')
+                $null = [IO.Directory]::CreateDirectory($share)
+                $sb = New-GitSandbox $case -Extra @{ GateExchangeDir = $share; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+                $dir = if ($file -eq 'run.lock') { Join-Path $sb 'deploy' } else { $share }
+                $null = [IO.Directory]::CreateDirectory($dir)
+                $guard = [IO.File]::Open((Join-Path $dir $file),'OpenOrCreate','ReadWrite','None')
+                try {
+                    $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Arguments '-Delivery -DeliveryUnattended' -Fake @{} -Com (New-ComState)
+                    $reason = if ($file -eq 'run.lock') { 'run\.lock' } else { 'занят общий каталог' }
+                    Check ($r.ExitCode -ne 0 -and ($r.Output -join ' ') -match $reason) "Приёмка не остановилась на $file"
+                    Check (@($r.Calls).Count -eq 0) "Обращение к 1С при занятом $file"
+                    Check (-not (Test-Path -LiteralPath (Join-Path $sb 'git\ext\state.json'))) "Запись состояния Git при занятом $file"
+                } finally { $guard.Dispose() }
+            }
+        }
+    },
+    @{
+        Name = 'gate-complete-missing-dump'
+        Text = 'только отсутствие запрошенного расширения позволяет загрузку, занятость сохраняет кэш'
+        Run = {
+            param($Name)
+            foreach ($case in 'file','busy','other','absent') {
+                $sb = New-Sandbox "$Name-$case" -Config $unitConfig
+                $null = Add-UnitTestSource -Dir (Join-Path $sb 'tests')
+                $message = switch ($case) {
+                    'file' { 'Файл не найден' }
+                    'busy' { "Расширение конфигурации Тесты не найдено`r`nОшибка блокировки информационной базы для конфигурирования" }
+                    'other' { 'Расширение конфигурации Другие не найдено' }
+                    'absent' { 'Расширение конфигурации Тесты не найдено' }
+                }
+                $rule = @{ match = @('/DumpConfigToFiles','-Extension Тесты'); exit = 1; log = $message; times = 1 }
+                $r = Invoke-Script -Sandbox $sb -Arguments '-Tests Run' -Fake @{ designer = @($rule); unittests = @($unitAllOk) }
+                if ($case -eq 'absent') {
+                    Check ($r.ExitCode -eq 0 -and (Get-Calls $r @('RunUnitTests=')).Count -eq 1) 'Отсутствующее расширение не загрузилось'
+                } else {
+                    Check ($r.ExitCode -eq 1) "Код после ошибки $case"
+                    Check ((Get-Calls $r @('/LoadConfigFromFiles')).Count -eq 0) "После ошибки $case началась загрузка"
+                    Check ((Get-Calls $r @('RunUnitTests=')).Count -eq 0) "После ошибки $case начались тесты"
+                }
+            }
+        }
+    },
+    @{
+        Name = 'gate-complete-pid-reuse'
+        Text = 'отметка другого времени запуска не даёт дескриптор для очистки'
+        Run = {
+            param($Name)
+            $proc = Get-Process -Id $PID
+            try {
+                $stale = Get-TestRunProcess @('run','id',"$PID",$proc.StartTime.AddMinutes(-1).ToString('o'))
+                Check ($null -eq $stale) 'Повторно использованный номер процесса принят'
+                $own = Get-TestRunProcess @('run','id',"$PID",$proc.StartTime.ToString('o'))
+                try { Check ($null -ne $own -and $own.Id -eq $PID -and -not $own.HasExited) 'Отметка собственного процесса не принята' }
+                finally { if ($null -ne $own) { $own.Dispose() } }
+            } finally { $proc.Dispose() }
+        }
+    },
+    @{
         Name = 'gate-review-menu-marker'
         Text = 'при выключенном журнале завершение операции из меню освобождает следующий процесс'
         Run = {
@@ -11013,7 +11131,7 @@ exit 0
             $parentProc.StandardInput.Close()
             $null = $parentProc.StandardOutput.ReadToEndAsync()
             $null = $parentProc.StandardError.ReadToEndAsync()
-            $childPid = 0
+            $childProc = $null
             try {
                 $deadline = (Get-Date).AddSeconds(60)
                 while ((Get-Date) -lt $deadline) {
@@ -11021,15 +11139,15 @@ exit 0
                     $markers = @(Get-ChildItem -LiteralPath (Join-Path $sbCrash 'runs') -Filter 'active-run.*.pid' -File -ErrorAction SilentlyContinue)
                     if ($markers.Count -eq 1) {
                         $parts = ([IO.File]::ReadAllText($markers[0].FullName, $utf8).TrimStart([char]0xFEFF).Trim()).Split('|')
-                        if ($parts.Count -ge 3) { $childPid = [int]$parts[2]; break }
+                        $childProc = Get-TestRunProcess $parts
+                        if ($null -ne $childProc) { break }
                     }
                     Start-Sleep -Milliseconds 150
                 }
-                Check ($childPid -gt 0) 'дочерний run.ps1 не записал активный маркер за 60 с'
+                if ($null -eq $childProc) { throw 'не подтверждён дочерний run.ps1 за 60 с' }
                 Start-Sleep -Milliseconds 1000
-                Stop-Process -Id $parentProc.Id -Force -ErrorAction SilentlyContinue
+                $parentProc.Kill()
                 $null = $parentProc.WaitForExit(10000)
-                $childProc = Get-Process -Id $childPid -ErrorAction SilentlyContinue
                 Check ($null -ne $childProc -and -not $childProc.HasExited) 'дочерний run.ps1 уже завершился до проверки удержания блокировки'
                 $runLockPath = Join-Path $sbCrash 'deploy\run.lock'
                 $transferLockPath = Join-Path $crashExDir 'transfer.lock'
@@ -11043,14 +11161,7 @@ exit 0
                 Check ($peerRun.ExitCode -ne 0) 'второй каталог гейта смог стартовать после убийства родителя, пока работает дочерний run.ps1'
                 Check (($peerRun.Output -join ' ') -match 'занят общий каталог') ("второй каталог гейта отказал с неожиданной причиной: " + ($peerRun.Output -join ' '))
                 Check (@($peerRun.Calls).Count -eq 0) 'второй каталог гейта обратился к 1С при живом дочернем run.ps1'
-                $waitChild = (Get-Date).AddSeconds(60)
-                while ((Get-Date) -lt $waitChild) {
-                    $cp = Get-Process -Id $childPid -ErrorAction SilentlyContinue
-                    if ($null -eq $cp -or $cp.HasExited) { break }
-                    Start-Sleep -Milliseconds 200
-                }
-                $cpEnd = Get-Process -Id $childPid -ErrorAction SilentlyContinue
-                Check ($null -eq $cpEnd -or $cpEnd.HasExited) 'дочерний run.ps1 не завершился после окончания сна'
+                Check ($childProc.WaitForExit(60000)) 'дочерний run.ps1 не завершился после окончания сна'
                 Start-Sleep -Milliseconds 200
                 $tmpFree = [IO.File]::Open($runLockPath, 'OpenOrCreate', 'ReadWrite', 'None'); $tmpFree.Dispose()
                 $tmpFree2 = [IO.File]::Open($transferLockPath, 'OpenOrCreate', 'ReadWrite', 'None'); $tmpFree2.Dispose()
@@ -11058,11 +11169,12 @@ exit 0
                 Check ($verdictsCrash.Count -eq 1) ("ожидался один verdict.json дочернего run.ps1 после убийства родителя, найдено: {0}" -f $verdictsCrash.Count)
             }
             finally {
-                if ($parentProc -and -not $parentProc.HasExited) { Stop-Process -Id $parentProc.Id -Force -ErrorAction SilentlyContinue }
+                if ($parentProc -and -not $parentProc.HasExited) { $parentProc.Kill() }
                 if ($parentProc) { $parentProc.Dispose() }
-                if ($childPid -gt 0) {
-                    $cpClean = Get-Process -Id $childPid -ErrorAction SilentlyContinue
-                    if ($null -ne $cpClean -and -not $cpClean.HasExited) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }
+                if ($null -ne $childProc) {
+                    try {
+                        if (-not $childProc.HasExited) { $childProc.Kill(); $null = $childProc.WaitForExit(10000) }
+                    } finally { $childProc.Dispose() }
                 }
             }
 
