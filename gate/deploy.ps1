@@ -172,12 +172,22 @@ $script:DeployBranchOutcome = 'completed'
 $script:DeploySessionsReport = 'этот запуск не ставил'
 $script:DeployJobsReport = 'этот запуск не ставил'
 $script:ActiveDeployMarker = ''
+$script:DeployRunGuard = $null
+$script:DeployTransferGuard = $null
 
 function Clear-ActiveDeployMarker {
     if ($script:ActiveDeployMarker -and (Test-Path -LiteralPath $script:ActiveDeployMarker)) {
         Remove-Item -LiteralPath $script:ActiveDeployMarker -Force -ErrorAction SilentlyContinue
     }
     $script:ActiveDeployMarker = ''
+    if ($null -ne $script:DeployTransferGuard) {
+        try { $script:DeployTransferGuard.Dispose() } catch { }
+        $script:DeployTransferGuard = $null
+    }
+    if ($null -ne $script:DeployRunGuard) {
+        try { $script:DeployRunGuard.Dispose() } catch { }
+        $script:DeployRunGuard = $null
+    }
 }
 
 trap {
@@ -363,18 +373,6 @@ function Read-V8Log {
         catch { $text = [System.Text.Encoding]::GetEncoding(1251).GetString($bytes) }
     }
     return @($text -split "`r?`n")
-}
-
-function Test-DesignerBusy {
-    # Пакетный конфигуратор не подключился: конфигурация базы открыта в другом конфигураторе.
-    param([string[]]$Lines)
-    foreach ($line in $Lines) {
-        if ($null -eq $line) { continue }
-        # ** Хлебников С.Ю. 20261123 Распознавать блокировку независимо от регистра, переносов и формулировки журнала 1С.
-        if ($line -match '(?i)уже\s+работает\s+конфигуратор|уже\s+открыта\s+конфигуратором|ошибка\s+блокировки\s+информационной\s+базы\s+для\s+конфигурирования') { return $true }
-        # ** Хлебников С.Ю. 20261123 конец
-    }
-    return $false
 }
 
 function Resolve-DesignerBusy {
@@ -1199,6 +1197,20 @@ if ($NsiCleanup) {
     }
 }
 # ** Хлебников С.Ю. 20261217 конец
+# Выбираем режим и блокировки по одному списку, в том числе при повторном входе из журнала операций.
+$operationModes = @('Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','ErpUpdateTemp','ErpUpdateProd','SnapshotTemp')
+$runGuardModes = @('GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp')
+foreach ($guardedMode in $runGuardModes) {
+    if (-not $PSBoundParameters[$guardedMode]) { continue }
+    if ($OperationContext -and $MyInvocation.ScriptName -ne $PSCommandPath) {
+        throw "Контекст операции $guardedMode передаётся только при повторном входе из журнала операций."
+    }
+    foreach ($flag in $operationModes) {
+        if ($flag -ne $guardedMode -and $PSBoundParameters[$flag]) {
+            throw "Нельзя совмещать режимы -$guardedMode и -$flag."
+        }
+    }
+}
 if ($GitWarnSessions -or $PSBoundParameters.ContainsKey('ExpectedTestServer') -or $PSBoundParameters.ContainsKey('ExpectedTestBase')) {
     $allowed = @('GitImport','GitUnattended','GitCommit','GitWarnSessions','ExpectedTestServer','ExpectedTestBase',
         'FullUnitTests','FullCheckConfig','UnitTestWorkers','Config','UiChannel','ParentOperationId','OperationContext')
@@ -1230,14 +1242,35 @@ if ($GitWarnSessions) {
 . (Join-Path $Root 'operations.ps1')
 $script:GateOperation = $OperationContext
 if ($script:GateOperation) { $childConfig['ParentOperationId'] = [IO.Path]::GetFileName($script:GateOperation.Dir) }
+# В том числе ранний выход до выбора базы и возврат в живой процесс меню.
+try {
 if (-not $OperationContext -and -not $NsiCleanup) {
     $kind = 'Deploy'
-    foreach ($flag in 'Prepare','ApplyPrepared','CancelPrepared','Resume','Rollback','StatusOnly','CompareExtensions','CompareProcessings','BaseState','ProdPreCheck','ComCheck','ManualLocks','CloseBase','OpenBase','PullExtensions','PullProcessings','GitExport','GitImport','GitProd','GitTypical','Delivery','ErpUpdateTemp','ErpUpdateProd','SnapshotTemp') {
+    foreach ($flag in $operationModes) {
         if ($PSBoundParameters[$flag]) { $kind = $flag; break }
     }
     if ($kind -in @('Deploy', 'Prepare', 'ApplyPrepared', 'Resume', 'Rollback', 'GitImport', 'GitExport', 'Delivery', 'ErpUpdateTemp', 'ErpUpdateProd')) {
+        $lockDeployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
+        if ($kind -in $runGuardModes) {
+            $lockRunsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
+            $null = [IO.Directory]::CreateDirectory($lockDeployRoot)
+            try {
+                $script:DeployRunGuard = [IO.File]::Open((Join-Path $lockDeployRoot 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+            }
+            catch {
+                throw 'Уже идёт другой прогон гейта или операция Git (run.lock занят). Дождитесь его завершения и повторите запуск.'
+            }
+            $otherActive = Find-GateLocalActiveOperation -RunsRoot $lockRunsRoot -DeployRoot $lockDeployRoot -ExcludePids @($PID)
+            if ($null -ne $otherActive) {
+                throw ("Уже идёт другая операция гейта ({0}). Дождитесь её завершения и повторите запуск." -f $otherActive.Detail)
+            }
+            # ErpUpdateTemp берёт общую блокировку вместе с deploy.lock перед обновлением.
+            if ($kind -ne 'ErpUpdateTemp') {
+                $script:DeployTransferGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
+            }
+        }
         try {
-            $markerDir = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
+            $markerDir = $lockDeployRoot
             $null = [IO.Directory]::CreateDirectory($markerDir)
             $script:ActiveDeployMarker = Join-Path $markerDir ('active-run.{0}.pid' -f $PID)
             $markerProc = Get-Process -Id $PID
@@ -1246,12 +1279,16 @@ if (-not $OperationContext -and -not $NsiCleanup) {
     }
     $operation = Start-GateOperation $cfg $configPath $kind $ParentOperationId
     if ($operation) {
+        if ($null -ne $script:DeployRunGuard -or $null -ne $script:DeployTransferGuard) {
+            $operation | Add-Member -NotePropertyName LockGuards -NotePropertyValue @{ Run = $script:DeployRunGuard; Transfer = $script:DeployTransferGuard } -Force
+        }
         $code = 1
         try {
             $LASTEXITCODE = 0
             & $PSCommandPath @PSBoundParameters -OperationContext $operation
             $code = $LASTEXITCODE
         } finally {
+            if ($operation.PSObject.Properties['LockGuards']) { $operation.LockGuards = $null }
             Clear-ActiveDeployMarker
             # ** Хлебников С.Ю. 20261124 Вложенный запуск мог записать результат до возврата управления в меню.
             $status = $operation.FinalStatus
@@ -1621,20 +1658,21 @@ function Update-DumpDir {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
     $result = Invoke-Designer -BaseName $BaseName -Command $command -LogName $logName -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1}" -f $Extension, $BaseName)
-    if ($result.ExitCode -ne 0 -and $hasDump -and -not $result.TimedOut) {
+    if ($result.ExitCode -ne 0 -and $hasDump -and -not $result.TimedOut -and -not (Test-DesignerBusy $result.Lines)) {
         Remove-Item -LiteralPath $dir -Recurse -Force
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         $result = Invoke-Designer -BaseName $BaseName -Command @('/DumpConfigToFiles', ('"{0}"' -f $dir), '-Extension', $Extension) `
             -LogName $logName -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1} целиком" -f $Extension, $BaseName)
     }
-    $absent = ($result.ExitCode -ne 0 -and $result.Text -match 'не найден')
+    $busy = Test-DesignerBusy $result.Lines
+    $absent = (-not $busy -and (Test-GateExtensionMissing $result $Extension))
     if ($absent -and (Test-Path -LiteralPath $dir)) { Remove-Item -LiteralPath $dir -Recurse -Force }
     return [pscustomobject]@{
         Ok     = ($result.ExitCode -eq 0)
         Absent = $absent
         Dir    = $dir
         Detail = $result.Text
-        Busy   = ($result.Text.Contains('уже работает конфигуратор') -or $result.Text.Contains('уже открыта Конфигуратором'))
+        Busy   = $busy
     }
 }
 
@@ -8159,6 +8197,18 @@ function Test-GitPendingSourceChanges {
     return $false
 }
 
+function Start-DeployGateRun {
+    # Импорт и повторная проверка поставки порождают одинаково защищённый дочерний прогон.
+    param([string]$ArgumentLine)
+    $runGuard = $script:DeployRunGuard
+    $transferGuard = $script:DeployTransferGuard
+    if ($null -eq $runGuard -and $script:GateOperation -and $script:GateOperation.PSObject.Properties['LockGuards'] -and $script:GateOperation.LockGuards) {
+        $runGuard = $script:GateOperation.LockGuards.Run
+        $transferGuard = $script:GateOperation.LockGuards.Transfer
+    }
+    Start-GateProcessWithLocks -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentLine $ArgumentLine -RunLockStream $runGuard -TransferLockStream $transferGuard
+}
+
 function Invoke-GitImport {
     # «Загрузить из git»: правили ли temp после прошлой загрузки (выгрузка и сравнение с известным коммитом), не висят
     # ли правки temp в неслитом pull request, потом - обычный прогон гейта отдельным процессом с тем, что изменилось
@@ -8521,10 +8571,16 @@ function Invoke-GitImport {
     else { Write-Line ("Прогон гейта с действиями после обновления из git: {0}" -f $actionsDir) 'Cyan' }
     Test-UiStop
     Write-OperationEvent $script:GateOperation 'step' @{stage='run';title='Прогон гейта';step=5;total=5}
-    $process = Start-Process -FilePath 'powershell.exe' -ArgumentList ($runArgs -join ' ') -NoNewWindow -PassThru
-    $null = $process.Handle
-    $process.WaitForExit()  # вложенный гейт сам снимает свои блокировки
-    $runCode = $process.ExitCode
+    $process = Start-DeployGateRun -ArgumentLine ($runArgs -join ' ')
+    $childPid = $process.Id
+    try {
+        if ($process -is [System.Diagnostics.Process]) { $null = $process.Handle }
+        $process.WaitForExit()  # вложенный гейт сам снимает свои блокировки
+        $runCode = $process.ExitCode
+    }
+    finally {
+        if ($process -is [System.IDisposable]) { $process.Dispose() }
+    }
     $fresh = @()
     if (Test-Path -LiteralPath $runsRoot) {
         $candidates = @(Get-ChildItem -LiteralPath $runsRoot -Directory | Where-Object {
@@ -8537,7 +8593,7 @@ function Invoke-GitImport {
                 if ($script:GateOperation -and [IO.File]::Exists($parent)) {
                     if ([IO.File]::ReadAllText($parent) -ceq [IO.Path]::GetFileName($script:GateOperation.Dir)) { $candidate }
                 }
-                elseif ([IO.File]::Exists($owner) -and ([IO.File]::ReadAllText($owner) -split '\|')[0] -eq [string]$process.Id) { $candidate }
+                elseif ([IO.File]::Exists($owner) -and ([IO.File]::ReadAllText($owner) -split '\|')[0] -eq [string]$childPid) { $candidate }
             } catch { }
         })
         if ($owned.Count -eq 1) {
@@ -9290,13 +9346,11 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         $script:DeployBranchOutcome = 'completed'
         Invoke-GitTypical
         Set-DeployReportResult $script:DeployBranchOutcome
+        Clear-ActiveDeployMarker
         exit 0
     }
     Write-UiSection ("ЗАГРУЗИТЬ ИЗ GIT В {0} ({1}, {2})" -f $script:TempBase, $gitSetup.Repo, $gitSetup.Branch)
-    $importGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
-    try {
-        $gitCode = Invoke-GitImport -Setup $gitSetup -State $gitState -Unattended:$GitUnattended -ExpectCommit $GitCommit
-    } finally { if ($null -ne $importGuard) { $importGuard.Dispose() } }
+    $gitCode = Invoke-GitImport -Setup $gitSetup -State $gitState -Unattended:$GitUnattended -ExpectCommit $GitCommit
     $importOutcome = [string]$script:GitImportLast.outcome
     $importNote = $script:GitImportLast.note
     if ($script:DeployBranchOutcome -eq 'cancelled') {
@@ -9316,6 +9370,7 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         } catch { Add-GateOperationLine -Context $script:DeployReport -Text ('Статус слияния PR не прочитан: ' + $_.Exception.Message) }
     }
     Set-DeployReportResult $importOutcome -Text ('{0}. Коммит {1}, прогон {2}, код {3}.' -f $importNote, $script:GitImportLast.commit, $script:GitImportLast.run, $gitCode)
+    Clear-ActiveDeployMarker
     exit $gitCode
 }
 
@@ -11834,16 +11889,18 @@ foreach ($entry in @($selected | Where-Object { $mode -ne 'prepared' })) {
             -ProgressTitle ("Выгрузить {0} из {1} и {2}" -f $entry.Name, $script:ProdBase, $script:TempBase))
 
         $pRes = $pairRes[0]
-        $pAbsent = ($pRes.ExitCode -ne 0 -and $pRes.Text -match 'не найден')
-        if ($pRes.ExitCode -ne 0 -and $pHasDump -and -not $pRes.TimedOut -and -not $pAbsent) {
+        $pBusy = Test-DesignerBusy $pRes.Lines
+        $pAbsent = (-not $pBusy -and (Test-GateExtensionMissing $pRes $entry.Name))
+        if ($pRes.ExitCode -ne 0 -and $pHasDump -and -not $pRes.TimedOut -and -not $pBusy -and -not $pAbsent) {
             $prodDump = Update-Mirror -BaseName $script:ProdBase -Extension $entry.Name
         } else {
             if ($pAbsent -and (Test-Path -LiteralPath $entry.ProdDir)) { Remove-Item -LiteralPath $entry.ProdDir -Recurse -Force }
             $prodDump = [pscustomobject]@{ Ok = ($pRes.ExitCode -eq 0); Absent = $pAbsent; Dir = $entry.ProdDir; Detail = $pRes.Text }
         }
         $tRes = $pairRes[1]
-        $tAbsent = ($tRes.ExitCode -ne 0 -and $tRes.Text -match 'не найден')
-        if ($tRes.ExitCode -ne 0 -and $tHasDump -and -not $tRes.TimedOut -and -not $tAbsent) {
+        $tBusy = Test-DesignerBusy $tRes.Lines
+        $tAbsent = (-not $tBusy -and (Test-GateExtensionMissing $tRes $entry.Name))
+        if ($tRes.ExitCode -ne 0 -and $tHasDump -and -not $tRes.TimedOut -and -not $tBusy -and -not $tAbsent) {
             $tempDump = Update-Mirror -BaseName $script:TempBase -Extension $entry.Name
         } else {
             if ($tAbsent -and (Test-Path -LiteralPath $entry.TempDir)) { Remove-Item -LiteralPath $entry.TempDir -Recurse -Force }
@@ -13634,3 +13691,5 @@ finally {
 }
 } while ($false)
 if ($UiStopState.Stopping) { throw [OperationCanceledException]::new('остановлено из интерфейса ci.exe') }
+}
+finally { Clear-ActiveDeployMarker }

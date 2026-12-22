@@ -5,6 +5,7 @@
     Run = {
         param($Name)
         $sb = New-Sandbox $Name
+        . (Join-Path $sb 'common.ps1')
 
         $runAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'run.ps1'), [ref]$null, [ref]$null)
         foreach ($fnName in @('Invoke-ExtensionDumps', 'Remove-OrphanedDumpObjects', 'Read-SelfCheckSnapshots', 'Get-MaskedSnapshotLine', 'Compare-SelfCheckSnapshots')) {

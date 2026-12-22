@@ -1456,9 +1456,13 @@ function Invoke-DeliveryVerifyRun {
     if (Test-Path -LiteralPath $runsRoot) { foreach ($dir in @(Get-ChildItem -LiteralPath $runsRoot -Directory)) { $before[$dir.Name] = $true } }
     Write-DeliveryEvent $D $State 'verify' ("всё из {0} уже в temp, итога проверки нет: прогон гейта на temp как есть" -f (Get-GitShort $Commit)) 'Cyan'
     Test-UiStop
-    $process = Start-Process -FilePath 'powershell.exe' -ArgumentList ($runArgs -join ' ') -NoNewWindow -PassThru
-    $null = $process.Handle
-    $process.WaitForExit()
+    $process = Start-DeployGateRun -ArgumentLine ($runArgs -join ' ')
+    try {
+        if ($process -is [System.Diagnostics.Process]) { $null = $process.Handle }
+        $process.WaitForExit()
+        $verifyCode = $process.ExitCode
+    }
+    finally { if ($process -is [System.IDisposable]) { $process.Dispose() } }
     Test-UiStop
     foreach ($dir in @(Get-ChildItem -LiteralPath $runsRoot -Directory -ErrorAction SilentlyContinue)) {
         if ($before.ContainsKey($dir.Name) -or $dir.Name -notmatch '^\d{8}-\d{6}$') { continue }
@@ -1469,7 +1473,7 @@ function Invoke-DeliveryVerifyRun {
         $codes = @{ GREEN=0; RED=1; YELLOW=2 }
         if ($v.runId -ne $dir.Name -or $v.kitSource -cne ("git {0}@{1}" -f $Setup.Repo,$Commit) -or
             $v.server -ine $script:Server -or $v.baseKey -ine $script:TempBase -or
-            -not $codes.ContainsKey($v.verdict) -or $codes[$v.verdict] -ne $process.ExitCode) { break }
+            -not $codes.ContainsKey($v.verdict) -or $codes[$v.verdict] -ne $verifyCode) { break }
         return [pscustomobject]@{ outcome = 'verified'; run = $dir.Name; note = 'проверка temp как есть' }
     }
     return [pscustomobject]@{ outcome = 'noverdict'; run = ''; note = 'нет подтверждённого итога собственного прогона' }

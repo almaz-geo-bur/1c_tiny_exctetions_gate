@@ -232,13 +232,35 @@ $script:GateOperation = $null
 $script:RunTelemetry = $null
 $script:ResumeReport = $null
 $script:ActiveRunMarker = ''
+$script:RunLocalGuard = $null
+$script:RunTransferGuard = $null
+$script:StopRun = $false
+$script:UtDumpFailed = @{}
 $script:MaskValues = @()
+
+function Stop-RunGuardedChild {
+    param($Child)
+    if ($null -eq $Child) { return }
+    # Сохраняем обе блокировки, пока завершается именно запущенный нами процесс.
+    try {
+        if (-not $Child.HasExited) { $Child.Kill() }
+    } catch { }
+    finally { try { $null = $Child.WaitForExit() } catch { } }
+}
 
 function Clear-ActiveRunMarker {
     if ($script:ActiveRunMarker -and (Test-Path -LiteralPath $script:ActiveRunMarker)) {
         Remove-Item -LiteralPath $script:ActiveRunMarker -Force -ErrorAction SilentlyContinue
     }
     $script:ActiveRunMarker = ''
+    if ($null -ne $script:RunTransferGuard) {
+        try { $script:RunTransferGuard.Dispose() } catch { }
+        $script:RunTransferGuard = $null
+    }
+    if ($null -ne $script:RunLocalGuard) {
+        try { $script:RunLocalGuard.Dispose() } catch { }
+        $script:RunLocalGuard = $null
+    }
 }
 
 # Скрипт остановился: причина одной строкой. Место в скрипте показывается только для неожиданной
@@ -255,9 +277,10 @@ trap {
     if ($hasUiTrap) { Write-UiStyled -Text ("Остановлено: {0}" -f $reason) -Color 'Red' -Style 'bad-bold' }
     else { Write-Host ("Остановлено: {0}" -f $reason) -ForegroundColor Red }
     # Проверка конфигурации, запущенная параллельно (ParallelCheckConfig), не должна пережить скрипт.
-    Clear-ActiveRunMarker
-    if ($null -ne $script:BackgroundCheck) { try { Stop-Process -Id $script:BackgroundCheck.Process.Id -Force -ErrorAction Stop } catch { } }
-    if ($null -ne $script:CheckedStateTask -and $null -ne $script:CheckedStateTask.Process -and -not $script:CheckedStateTask.Process.HasExited) { try { Stop-Process -Id $script:CheckedStateTask.Process.Id -Force -ErrorAction Stop } catch { } }
+    try {
+        if ($null -ne $script:BackgroundCheck) { Stop-RunGuardedChild $script:BackgroundCheck.Process }
+        if ($null -ne $script:CheckedStateTask) { Stop-RunGuardedChild $script:CheckedStateTask.Process }
+    } finally { Clear-ActiveRunMarker }
     if ([string]$_.FullyQualifiedErrorId -ne [string]$_.Exception.Message -and $null -ne $_.InvocationInfo) {
         $posLine = "  {0}" -f ($_.InvocationInfo.PositionMessage -split "`r?`n")[0]
         if ($hasUiTrap) { Write-UiStyled -Text $posLine -Color 'DarkGray' } else { Write-Host $posLine -ForegroundColor DarkGray }
@@ -580,16 +603,6 @@ function Get-RecordKind {
     if ($Record.Contains('Возможно ошибочн')) { return [pscustomobject]@{ Kind = 'возможно ошибочное обращение'; Red = $false } }
     if ($Record.Contains('Отсутствует обработчик')) { return [pscustomobject]@{ Kind = 'отсутствует обработчик'; Red = $false } }
     return [pscustomobject]@{ Kind = 'прочее'; Red = $true }
-}
-
-function Test-DesignerBusy {
-    # Пакетный конфигуратор не подключился: конфигурация этой базы открыта в другом конфигураторе.
-    param([string[]]$Lines)
-    foreach ($line in $Lines) {
-        if ($null -eq $line) { continue }
-        if ($line.Contains('уже работает конфигуратор') -or $line.Contains('уже открыта Конфигуратором') -or $line.Contains('Ошибка блокировки информационной базы для конфигурирования')) { return $true }
-    }
-    return $false
 }
 
 function Compare-WithBaseline {
@@ -1908,7 +1921,7 @@ function Invoke-ExtensionDumps {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }
         $result = Invoke-Designer -Command $command -LogName ("dump_{0}.log" -f $extension) -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} в файлы" -f $extension)
-        if ($result.ExitCode -ne 0 -and $hasDump -and -not $result.TimedOut) {
+        if ($result.ExitCode -ne 0 -and $hasDump -and -not $result.TimedOut -and -not (Test-DesignerBusy $result.Lines)) {
             # Выгрузка с -update бывает недовольна прежней: заново целиком.
             Remove-Item -LiteralPath $dir -Recurse -Force
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -1917,7 +1930,7 @@ function Invoke-ExtensionDumps {
         }
         if ($result.ExitCode -ne 0) {
             $logText = (@($result.Lines | Where-Object { $_ }) -join ' ')
-            if ($logText -match 'не найден') {
+            if (-not (Test-DesignerBusy $result.Lines) -and (Test-GateExtensionMissing $result $extension)) {
                 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
                 continue
             }
@@ -1970,7 +1983,9 @@ function Invoke-CoverageStep {
         # ** Хлебников С.Ю. 20261120 конец
         if ($null -eq $TestResults) { $testsNote = '; модульные тесты в этом прогоне не выполнялись - их @Проверяет не учтены' }
         try {
-            $catalogs = Get-UtCatalogs
+            # Без пройденных тестов их @Проверяет не участвуют в расчёте. Старую выгрузку не читаем.
+            $catalogs = @()
+            if ($passedTests.Count -gt 0) { $catalogs = Get-UtCatalogs }
             foreach ($catalog in $catalogs) {
                 foreach ($test in @($catalog.Tests | Where-Object { -not $_.Disabled -and $_.Registered -and $_.Checks -and $passedTests.Contains([string]$_.Key) -and -not $failedTests.Contains([string]$_.Key) -and -not $failedModules.Contains([string]$_.Module) })) {
                     foreach ($hint in (Get-CoverageHints -Texts @([string]$test.Checks) -Source ('тест ' + $test.Key))) { $testHints.Add($hint) }
@@ -4490,8 +4505,12 @@ function Get-UtTempDir {
 
 function Invoke-UtDump {
     # ** Хлебников С.Ю. 20261202 Выгрузить тестовое расширение тестовой базы в файлы: повторно - через -update
-    # (при ошибке -убьём папку и выгрузим целиком). Missing - расширения в базе нет.
+    # (при ошибке - заново целиком в отдельный журнал; при занятом конфигураторе или таймауте кэш не трогаем). Missing - расширения в базе нет.
     param([string]$Extension, [string]$Dir, [string]$LogName)
+    # Сбой и прерывание процесса не должны делать старую выгрузку пригодной для выбора тестов.
+    $invalid = $Dir + '.incomplete'
+    $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $invalid))
+    [IO.File]::WriteAllText($invalid, 'pending')
     $hasDump = Test-Path -LiteralPath (Join-Path $Dir 'ConfigDumpInfo.xml')
     if (-not $hasDump) {
         if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
@@ -4503,18 +4522,26 @@ function Invoke-UtDump {
         -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1}" -f $Extension, $baseKey)
     $text = (@($result.Lines | Where-Object { $_ }) -join ' ')
     $ok = ($result.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Dir 'Configuration.xml')))
-    $missing = (-not $ok -and -not $result.TimedOut -and $text -match 'не найден')
-    if (-not $ok -and $hasDump -and -not $missing -and -not $result.TimedOut) {
+    $busy = (-not $ok -and -not $result.TimedOut -and (Test-DesignerBusy $result.Lines))
+    $missing = (-not $busy -and (Test-GateExtensionMissing $result $Extension))
+    if (-not $ok -and $hasDump -and -not $missing -and -not $busy -and -not $result.TimedOut) {
         Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-        $result = Invoke-Designer -Command @('/DumpConfigToFiles', ('"{0}"' -f $Dir), '-Extension', $Extension) -LogName $LogName `
+        $fullLogName = if ($LogName -match '\.log$') { $LogName -replace '\.log$', '_full.log' } else { $LogName + '_full.log' }
+        $result = Invoke-Designer -Command @('/DumpConfigToFiles', ('"{0}"' -f $Dir), '-Extension', $Extension) -LogName $fullLogName `
             -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1}" -f $Extension, $baseKey)
         $text = (@($result.Lines | Where-Object { $_ }) -join ' ')
         $ok = ($result.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Dir 'Configuration.xml')))
-        $missing = (-not $ok -and -not $result.TimedOut -and $text -match 'не найден')
+        $busy = (-not $ok -and -not $result.TimedOut -and (Test-DesignerBusy $result.Lines))
+        $missing = (-not $busy -and (Test-GateExtensionMissing $result $Extension))
     }
-    if (-not $ok) { Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue }
-    return [pscustomobject]@{ Ok = $ok; Missing = $missing; Text = $text; Result = $result }
+    if (-not $ok -and ($missing -or (-not $busy -and -not $result.TimedOut))) {
+        Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($ok -or ($missing -and -not (Test-Path -LiteralPath $Dir))) {
+        [IO.File]::Delete($invalid)
+    }
+    return [pscustomobject]@{ Ok = $ok; Missing = $missing; Busy = $busy; Text = $text; Result = $result }
 }
 
 function New-UtZip {
@@ -4601,8 +4628,21 @@ function Invoke-UtLoad {
     $state = @{ sourcehash = $SourceHash; loaded = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'); run = $runId; temphash = '' }
     if ($dump.Ok) { $state['temphash'] = Get-UtDirHash $dumpDir }
     Save-UtState -Extension $Extension -Values $state
+    if (-not $dump.Ok) {
+        $script:UtDumpFailed[$Extension] = $dump
+        if ($dump.Busy) {
+            $script:StopRun = $true
+            $busyDiag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'designer_busy'
+            $busyDetail = "загрузилось и обновилось из {0}, но при обратной выгрузке конфигуратор этой базы открыт в другом сеансе: закрой его и запусти прогон заново. {1}" -f $Source, (Get-LogTail $dump.Result.Lines 2)
+            Add-StepResult -Name $stepName -Status 'FAIL' -Detail $busyDetail -Log $dump.Result.Log -Seconds ($result.Seconds + $update.Seconds) -Diagnostic $busyDiag
+            return $false
+        }
+        $failDiag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'dump_failed'
+        $warnDetail = "загрузилось из {0} ({1} с), но выгрузить обратно не вышло ({2}): правки в конфигураторе temp гейт заметить не сможет, каталог тестов пропущен" -f $Source, ($result.Seconds + $update.Seconds), $dump.Text
+        Add-StepResult -Name $stepName -Status 'WARN' -Detail $warnDetail -Log $dump.Result.Log -Seconds ($result.Seconds + $update.Seconds) -Diagnostic $failDiag
+        return $false
+    }
     $detail = 'из {0}, {1} с' -f $Source, ($result.Seconds + $update.Seconds)
-    if (-not $dump.Ok) { $detail += ('; выгрузить обратно не вышло ({0}): правки в конфигураторе temp гейт заметить не сможет' -f $dump.Text) }
     Add-StepResult -Name $stepName -Status 'OK' -Detail $detail -Log $result.Log -Seconds ($result.Seconds + $update.Seconds)
     return $true
 }
@@ -4620,6 +4660,7 @@ function Invoke-UtPrepare {
     # Правили в конфигураторе temp, а файлы новые - вопрос: не загружать / загрузить из файлов / забрать temp в файлы.
     # Без человека - не загружать. Force - кнопка «Загрузить тесты в temp»: грузить, даже если файлы не менялись.
     param([bool]$Force = $false)
+    $script:UtDumpFailed = @{}
     foreach ($extension in $unitTestExtensions) {
         $source = Join-Path $unitTestsDir $extension
         $sourceHash = Get-UtDirHash $source
@@ -4630,7 +4671,16 @@ function Invoke-UtPrepare {
         $dumpDir = Get-UtTempDir $extension
         $dump = Invoke-UtDump -Extension $extension -Dir $dumpDir -LogName ("ut_dump_{0}.log" -f $extension)
         if (-not $dump.Ok -and -not $dump.Missing) {
-            Add-StepResult -Name ('Тесты: выгрузить {0}' -f $extension) -Status 'WARN' -Detail ("не выгрузилось из {0}: {1}. Тесты не загружаются, каталога тестов нет" -f $baseKey, $dump.Text) -Log $dump.Result.Log -Seconds $dump.Result.Seconds
+            $script:UtDumpFailed[$extension] = $dump
+            if ($dump.Busy) {
+                $script:StopRun = $true
+                $busyDiag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'designer_busy'
+                $busyDetail = "конфигуратор этой базы открыт в другом сеансе: закрой его и запусти прогон заново. {0}" -f (Get-LogTail $dump.Result.Lines 2)
+                Add-StepResult -Name ('Тесты: выгрузить {0}' -f $extension) -Status 'FAIL' -Detail $busyDetail -Log $dump.Result.Log -Seconds $dump.Result.Seconds -Diagnostic $busyDiag
+                break
+            }
+            $failDiag = New-StepTelemetryDiagnostic -Kind 'generic' -Code 'dump_failed'
+            Add-StepResult -Name ('Тесты: выгрузить {0}' -f $extension) -Status 'WARN' -Detail ("не выгрузилось из {0}: {1}. Тесты не загружаются, каталога тестов нет" -f $baseKey, $dump.Text) -Log $dump.Result.Log -Seconds $dump.Result.Seconds -Diagnostic $failDiag
             continue
         }
         $tempHash = ''
@@ -4675,7 +4725,8 @@ function Invoke-UtPrepare {
                 continue
             }
         }
-        $null = Invoke-UtLoad -Extension $extension -Source $source -SourceHash $sourceHash
+        $loaded = Invoke-UtLoad -Extension $extension -Source $source -SourceHash $sourceHash
+        if (-not $loaded -and $script:StopRun) { break }
     }
 }
 
@@ -4683,14 +4734,24 @@ function Get-UtCatalogs {
     # Каталоги тестов по выгрузкам temp (Get-UtTempDir), в папку прогона: unittests-<имя>.catalog.txt и .json.
     $all = New-Object System.Collections.Generic.List[object]
     foreach ($extension in $unitTestExtensions) {
-        $dir = Get-UtTempDir $extension
-        if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) { continue }
+        if ($script:UtDumpFailed.ContainsKey($extension)) { continue }
         try {
+            $dir = Get-UtTempDir $extension
+            if (Test-Path -LiteralPath ($dir + '.incomplete')) { throw 'Предыдущая выгрузка тестов не завершилась' }
+            if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml') -ErrorAction Stop)) { continue }
             $catalog = Get-UtCatalog -Dir $dir -Extension $extension
+            if (-not $catalog.Ok) { throw $catalog.Error }
+            $absent = @($catalog.Problems | Where-Object { $_.Kind -eq 'nofile' } | ForEach-Object { $_.Module })
+            if ($absent.Count) { throw ("Нет файлов модулей тестов: {0}" -f ($absent -join ', ')) }
             Write-UtCatalog -Catalog $catalog -Dir $RunDir -Prefix ('unittests-' + $extension)
             $all.Add($catalog)
         }
-        catch { Write-RunLog ("Каталог тестов {0} не собрался: {1}" -f $extension, $_.Exception.Message) }
+        catch {
+            # Подбор тестов и карта покрытия читают те же каталоги. Ошибку учитываем один раз.
+            $detail = "Каталог тестов {0} не собрался: {1}" -f $extension, $_.Exception.Message
+            $script:UtDumpFailed[$extension] = @{ Ok = $false; Text = $detail; CatalogError = $true }
+            Add-StepResult -Name ('Тесты: каталог {0}' -f $extension) -Status 'FAIL' -Detail $detail
+        }
     }
     return , $all.ToArray()
 }
@@ -4747,14 +4808,14 @@ function Invoke-UtSession {
     # Сеанс YAxUnit: тонкий клиент с /C"RunUnitTests=<файл настроек>". Итог - файл кода возврата (exitcode.txt)
     # и отчёт jUnit. Начало работы движка - появился его лог. State: done, exited, nostart, timeout; junit - кода
     # возврата нет, а отчёт целый (движок упал после него): итог берётся по отчёту.
-    param([string]$OutDir, [string[]]$Tests = @(), [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
+    param([string]$OutDir, [string[]]$Extensions, [string[]]$Tests = @(), [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $junit = Join-Path $OutDir 'junit.xml'
     $exitFile = Join-Path $OutDir 'exitcode.txt'
     $logFile = Join-Path $OutDir 'yaxunit.log'
     # Итоги прошлого сеанса в той же папке (продолжение прогона) приняли бы за итог этого.
     foreach ($stale in @($junit, $exitFile)) { if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force } }
-    $filter = [ordered]@{ extensions = @($unitTestExtensions) }
+    $filter = [ordered]@{ extensions = @($Extensions) }
     if (@($Tests).Count -gt 0) { $filter['tests'] = @($Tests) }
     $settings = [ordered]@{
         filter = $filter; reportFormat = 'jUnit'; reportPath = $junit; closeAfterTests = $true; showReport = $false
@@ -4918,7 +4979,7 @@ function Save-UtBaselineTimings {
 function Invoke-UtParallelSessions {
     # ** Хлебников С.Ю. 20261211 Параллельный запуск YAxUnit в W тонких клиентов (подпапки w1..wW) с единым
     # таймаутом, повтором упавшего исполнителя и слиянием jUnit в общий unittests\junit.xml.
-    param([string]$OutDir, [object[]]$Shards, [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
+    param([string]$OutDir, [string[]]$Extensions, [object[]]$Shards, [string]$Title, [string]$StatTitle = '', [int]$TestCount = 0)
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $mergedJunit = Join-Path $OutDir 'junit.xml'
     $mergedLog = Join-Path $OutDir 'yaxunit.log'
@@ -4938,7 +4999,7 @@ function Invoke-UtParallelSessions {
         foreach ($stale in @($Worker.Junit, $Worker.ExitFile, $Worker.Log)) {
             if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
         }
-        $filter = [ordered]@{ extensions = @($unitTestExtensions); tests = @($Worker.Tests) }
+        $filter = [ordered]@{ extensions = @($Extensions); tests = @($Worker.Tests) }
         $settings = [ordered]@{
             filter = $filter; reportFormat = 'jUnit'; reportPath = $Worker.Junit; closeAfterTests = $true; showReport = $false
             exitCode = $Worker.ExitFile; logging = [ordered]@{ file = $Worker.Log; level = 'info' }
@@ -5166,7 +5227,8 @@ function Get-UtLogDiagnostic {
 # ** Хлебников С.Ю. 20261207 Для комплекта только из внешних обработок ищем тесты YAxUnit с подходящим @Проверяет.
 function Get-UtProcessingTargets {
     # Без @() при вызове (см. Get-UtCatalogs): возвращает одномерный string[] через унарную запятую.
-    param([object[]]$Processings = @())
+    param([object[]]$Processings = @(), [switch]$Prepared, [hashtable]$Bindings = @{})
+    $script:UtTargetsNeedRefresh = $false
     if (-not $unitTestsDir -or @($unitTestExtensions).Count -eq 0 -or @($Processings).Count -eq 0) { return , [string[]]@() }
     $targets = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($proc in $Processings) {
@@ -5176,27 +5238,44 @@ function Get-UtProcessingTargets {
     }
     if ($targets.Count -eq 0) { return , [string[]]@() }
     $found = New-Object System.Collections.Generic.List[string]
-    foreach ($extension in $unitTestExtensions) {
-        $dir = Join-Path $unitTestsDir $extension
-        if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
-            $dir = Get-UtTempDir $extension
+    if ($Prepared) {
+        # Обработки уже записаны. В случае ошибки каталогов нужен штатный вердикт с возможностью отката.
+        $catalogs = Get-UtCatalogs
+    }
+    else {
+        $catalogs = foreach ($extension in $unitTestExtensions) {
+            try {
+                $dumpDir = Get-UtTempDir $extension
+                $dir = Join-Path $unitTestsDir $extension
+                if (Test-Path -LiteralPath ($dumpDir + '.incomplete')) { $script:UtTargetsNeedRefresh = $true }
+                if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) {
+                    $script:UtTargetsNeedRefresh = $true
+                    continue
+                }
+                $preview = Get-UtCatalog -Dir $dir -Extension $extension
+                if (-not $preview.Ok) { throw $preview.Error }
+                if (@($preview.Problems | Where-Object { $_.Kind -eq 'nofile' }).Count) {
+                    $script:UtTargetsNeedRefresh = $true
+                    continue
+                }
+                $preview
+            }
+            catch {
+                $script:UtTargetsNeedRefresh = $true
+                Write-RunLog ("Подбор тестов для обработок ({0}): {1}" -f $extension, $_.Exception.Message)
+            }
         }
-        if (-not (Test-Path -LiteralPath (Join-Path $dir 'Configuration.xml'))) { continue }
-        try {
-            $catalog = Get-UtCatalog -Dir $dir -Extension $extension
-        }
-        catch {
-            Write-RunLog ("Подбор тестов для обработок ({0}): {1}" -f $extension, $_.Exception.Message)
-            continue
-        }
+    }
+    foreach ($catalog in $catalogs) {
         foreach ($test in @($catalog.Tests)) {
             if (-not $test.Registered -or $test.Disabled -or -not $test.Checks) { continue }
             foreach ($token in ([string]$test.Checks -split '[,;\r\n]+')) {
                 $trimmed = $token.Trim()
                 if ($trimmed -match '^(?:ExternalDataProcessor|ExternalReport|ВнешняяОбработка|ВнешнийОтчет)\.([^.\s]+)') {
                     if ($targets.Contains($Matches[1])) {
+                        # Для запуска достаточно ключа. Для сверки важны все аннотации каждой обработки.
+                        $Bindings[('{0} / {1} / {2}' -f $catalog.Extension, $Matches[1], $test.Key)] = $true
                         $found.Add([string]$test.Key)
-                        break
                     }
                 }
             }
@@ -5216,10 +5295,23 @@ function Invoke-UtStep {
     # Функции Get-Ut..., которые возвращают «, массив», - без @(): иначе массив в массиве.
     $catalogs = Get-UtCatalogs
     if ($catalogs.Count -eq 0) {
-        # Выгрузки тестовых расширений нет: в базе их нет (и файлов тоже) или выгрузка не удалась (об этом - свой шаг выше).
-        Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет тестовых расширений {1} (или они не выгрузились): тесты не прогнаны. Файлы тестов - {2}\<имя>" -f $baseKey, ($unitTestExtensions -join ', '), $unitTestsDir) -UnitTests (New-UtTelemetry -Code catalog_missing)
+        # Выгрузки тестовых расширений нет: выгрузка не удалась либо расширений действительно нет в базе.
+        if ($script:UtDumpFailed.Count -gt 0) {
+            if (@($script:UtDumpFailed.Values | Where-Object { $_ -is [hashtable] -and $_.ContainsKey('CatalogError') }).Count -gt 0) {
+                Add-StepResult -Name $StepName -Status 'SKIP' -Detail 'Нет доступных каталогов тестов после ошибки сборки.'
+                return
+            }
+            $failedNames = (@($script:UtDumpFailed.Keys | Sort-Object)) -join ', '
+            Add-StepResult -Name $StepName -Status 'WARN' -Detail ("выгрузка тестовых расширений {0} из {1} не удалась (см. шаг «Тесты: выгрузить ...»): тесты не прогнаны" -f $failedNames, $baseKey) -UnitTests (New-UtTelemetry -Code catalog_missing)
+        }
+        else {
+            Add-StepResult -Name $StepName -Status 'WARN' -Detail ("в {0} нет тестовых расширений {1} (или они не выгрузились): тесты не прогнаны. Файлы тестов - {2}\<имя>" -f $baseKey, ($unitTestExtensions -join ', '), $unitTestsDir) -UnitTests (New-UtTelemetry -Code catalog_missing)
+        }
         return
     }
+    # Без фильтра по именам тестов YAxUnit выполняет все тесты указанных расширений.
+    # Недоступный каталог нельзя подменять полным списком расширений из настроек.
+    $catalogExtensions = @($catalogs | ForEach-Object { $_.Extension })
     $known = New-Object System.Collections.Generic.List[object]
     $problems = 0
     foreach ($catalog in $catalogs) {
@@ -5265,10 +5357,10 @@ function Invoke-UtStep {
         $utShards = Split-UtShards -TestKeys $shardInput -Workers $unitTestWorkerCount -ModuleWeights $moduleWeights -AffinityPatterns $unitTestWorkerAffinity
     }
     if ($utShards.Count -gt 1) {
-        $session = Invoke-UtParallelSessions -OutDir $outDir -Shards $utShards -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
+        $session = Invoke-UtParallelSessions -OutDir $outDir -Extensions $catalogExtensions -Shards $utShards -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
     }
     else {
-        $session = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
+        $session = Invoke-UtSession -OutDir $outDir -Extensions $catalogExtensions -Tests $whitelist -Title $StepName -StatTitle $statTitle -TestCount $statTestCount
         if ($session.State -eq 'exited' -and -not $script:StopRun) {
             $firstSec = $session.Seconds
             $firstExit = $session.ExitCode
@@ -5280,7 +5372,7 @@ function Invoke-UtStep {
             }
             Write-RunLog ("  YAxUnit: попытка 1 закрылась без итога (код {0}, {1} с; {2}) - повторяю один раз" -f $firstExit, $firstSec, $firstDiag)
             Wait-UiDelay -Seconds 2
-            $retry = Invoke-UtSession -OutDir $outDir -Tests $whitelist -Title ($StepName + ' (повтор)') -StatTitle $statTitle -TestCount $statTestCount
+            $retry = Invoke-UtSession -OutDir $outDir -Extensions $catalogExtensions -Tests $whitelist -Title ($StepName + ' (повтор)') -StatTitle $statTitle -TestCount $statTestCount
             $firstLogRel = ''
             if (Test-Path -LiteralPath $try1Log -PathType Leaf) { $firstLogRel = 'unittests\yaxunit.try1.log' }
             $session = [pscustomobject]@{
@@ -5435,7 +5527,10 @@ function Get-UtCheckIgnorePattern {
     # на каждый тест. Модуль теста, который не компилируется, видно в шаге «Модульные тесты».
     $names = New-Object System.Collections.Generic.List[string]
     foreach ($extension in $unitTestExtensions) {
-        $modules = Join-Path (Get-UtTempDir $extension) 'CommonModules'
+        if ($script:UtDumpFailed.ContainsKey($extension)) { continue }
+        $dir = Get-UtTempDir $extension
+        if (Test-Path -LiteralPath ($dir + '.incomplete')) { continue }
+        $modules = Join-Path $dir 'CommonModules'
         if (-not (Test-Path -LiteralPath $modules)) { continue }
         foreach ($file in @(Get-ChildItem -LiteralPath $modules -Filter '*.xml' -File)) { $names.Add([regex]::Escape($file.BaseName)) }
     }
@@ -5488,6 +5583,7 @@ function Get-UtMenuCatalog {
     $tempDir = Get-UtTempDir $Extension
     $source = Join-Path $unitTestsDir $Extension
     foreach ($candidate in @(@($tempDir, ('выгрузка {0}' -f $baseKey)), @($source, ('файлы {0}' -f $source)))) {
+        if ($candidate[0] -eq $tempDir -and (Test-Path -LiteralPath ($tempDir + '.incomplete'))) { continue }
         if (Test-Path -LiteralPath (Join-Path $candidate[0] 'Configuration.xml')) {
             $catalog = Get-UtCatalog -Dir $candidate[0] -Extension $Extension
             return [pscustomobject]@{ Catalog = $catalog; From = $candidate[1] }
@@ -5541,7 +5637,10 @@ function Show-UtCard {
             'run' { Invoke-UtChild -Mode 'Run' -Filter $Test.Key; return }
             'open' {
                 $file = Join-Path $source ($Test.File.Replace('/', '\'))
-                if (-not (Test-Path -LiteralPath $file)) { $file = Join-Path (Get-UtTempDir $Extension) ($Test.File.Replace('/', '\')) }
+                if (-not (Test-Path -LiteralPath $file)) {
+                    $tempDir = Get-UtTempDir $Extension
+                    if (-not (Test-Path -LiteralPath ($tempDir + '.incomplete'))) { $file = Join-Path $tempDir ($Test.File.Replace('/', '\')) }
+                }
                 if (Test-Path -LiteralPath $file) { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f $file) }
                 else { Write-Host ("  Файла нет: {0}" -f $file) -ForegroundColor Yellow; Wait-UiAcknowledge -Label 'Вернуться к тесту' }
             }
@@ -5703,6 +5802,7 @@ function Show-UtMenu {
 
 # Итоги прежних прогонов, которые не ушли в GitHub (прогон оборвался, не было связи), - до всего остального.
 if ($showMainMenu -and (Test-OperationEnabled $cfg)) { Start-OperationSender $cfg $configPath }
+if ($Tests -and $SelfCheckGroup) { throw 'Нельзя совмещать -Tests и -SelfCheckGroup.' }
 if (-not ($Tests -or $SelfCheckGroup)) { Invoke-RunPublish -Pending } # ** Хлебников С.Ю. 20261120 служебные запуски не публикуются
 
 function Invoke-MenuUpdate {
@@ -6230,22 +6330,84 @@ $timeoutCheckSec = 60 * [int](Get-Setting $cfg 'TimeoutCheckMin' 120)
 
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
 $runsRoot = Resolve-RootPath ([string](Get-Setting $cfg 'RunsDir' 'runs'))
-# Захватываем имя атомарно: два процесса в одну секунду не должны писать в один журнал.
-if (-not $Tests -and -not $SelfCheckGroup) {
-    $null = [IO.Directory]::CreateDirectory($runsRoot)
-    while ($true) {
-        $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $RunDir = Join-Path $runsRoot $runId
-        try { New-Item -ItemType Directory -Path $RunDir -ErrorAction Stop | Out-Null; break }
-        catch [IO.IOException] {
-            if (-not [IO.Directory]::Exists($RunDir)) { throw }
-            Start-Sleep -Milliseconds 200
+$deployRoot = Resolve-RootPath ([string](Get-Setting $cfg 'DeployDir' 'deploy'))
+$exchangeDir = ''
+# Переданные родителем дескрипторы читаем и сразу убираем из окружения, чтобы не ушли дальше в 1С.
+$inheritedRunHandle = [Environment]::GetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', 'Process')
+$inheritedTransferHandle = [Environment]::GetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', 'Process')
+[Environment]::SetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', $null, 'Process')
+[Environment]::SetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', $null, 'Process')
+# Захватываем блокировки и имя атомарно: два процесса (включая -Tests Run/Load/Take) не должны пересекаться.
+if (-not $SelfCheckGroup) {
+    $inProcessDeploy = ($MyInvocation.ScriptName -in @((Join-Path $Root 'deploy.ps1'), (Join-Path $Root 'erp-update.ps1')))
+    $parentMarker = Get-GateParentDeployMarker -DeployRoot $deployRoot -InProcess:$inProcessDeploy
+    $excludePids = @($PID)
+    if ($null -ne $parentMarker) { $excludePids += $parentMarker.Pid }
+    $parentHoldsRunLock = ($null -ne $parentMarker -and $parentMarker.Mode -in @('GitImport', 'Delivery', 'ErpUpdateTemp'))
+    if ($parentHoldsRunLock) {
+        if ($inProcessDeploy) {
+            if (-not (Test-GateFileLockHeld (Join-Path $deployRoot 'run.lock'))) {
+                throw 'Не подтверждена локальная блокировка прогона (run.lock). Операция не начата.'
+            }
+        }
+        else {
+            $script:RunLocalGuard = Take-GateInheritedLock -HandleText $inheritedRunHandle -ExpectedPath (Join-Path $deployRoot 'run.lock')
+            if ($null -eq $script:RunLocalGuard) {
+                throw 'Не подтверждена переданная локальная блокировка прогона (run.lock). Операция не начата.'
+            }
         }
     }
-    $script:ActiveRunMarker = Join-Path $runsRoot ('active-run.{0}.pid' -f $PID)
+    else {
+        $null = [IO.Directory]::CreateDirectory($deployRoot)
+        try {
+            $script:RunLocalGuard = [IO.File]::Open((Join-Path $deployRoot 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+        }
+        catch {
+            throw 'Уже идёт другой прогон гейта или операция Git (run.lock занят). Дождитесь его завершения и повторите запуск.'
+        }
+    }
+    $otherActive = Find-GateLocalActiveOperation -RunsRoot $runsRoot -DeployRoot $deployRoot -ExcludePids $excludePids
+    if ($null -ne $otherActive) {
+        throw ("Уже идёт другая операция гейта ({0}). Дождитесь её завершения и повторите запуск." -f $otherActive.Detail)
+    }
+    $exchangeDir = Get-GateExchangeDir $cfg
+    if ($exchangeDir) {
+        $parentHoldsTransfer = ($null -ne $parentMarker -and $parentMarker.Mode -in @('GitImport', 'Delivery', 'ErpUpdateTemp', 'Rollback', 'Deploy', 'Prepare', 'ApplyPrepared', 'Resume'))
+        if ($parentHoldsTransfer) {
+            if ($inProcessDeploy) {
+                if (-not (Test-GateTransferHeld $exchangeDir)) {
+                    throw "Не подтверждена блокировка общего каталога гейта ($exchangeDir). Операция не начата."
+                }
+            }
+            else {
+                $script:RunTransferGuard = Take-GateInheritedLock -HandleText $inheritedTransferHandle -ExpectedPath (Join-Path $exchangeDir 'transfer.lock')
+                if ($null -eq $script:RunTransferGuard) {
+                    throw "Не подтверждена переданная блокировка общего каталога гейта ($exchangeDir). Операция не начата."
+                }
+            }
+        }
+        else {
+            $script:RunTransferGuard = Enter-GateTransfer $exchangeDir
+        }
+    }
+    if (-not $Tests) {
+        $null = [IO.Directory]::CreateDirectory($runsRoot)
+        while ($true) {
+            $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
+            $RunDir = Join-Path $runsRoot $runId
+            try { New-Item -ItemType Directory -Path $RunDir -ErrorAction Stop | Out-Null; break }
+            catch [IO.IOException] {
+                if (-not [IO.Directory]::Exists($RunDir)) { throw }
+                Start-Sleep -Milliseconds 200
+            }
+        }
+    }
+    $markerDir = if ($Tests) { $deployRoot } else { $runsRoot }
+    $markerMode = if ($Tests) { 'tests-' + $Tests.ToLowerInvariant() } else { 'run' }
+    $script:ActiveRunMarker = Join-Path $markerDir ('active-run.{0}.pid' -f $PID)
     try {
         $markerProc = Get-Process -Id $PID
-        [System.IO.File]::WriteAllText($script:ActiveRunMarker, ('run|{0}|{1}|{2}' -f $runId, $PID, $markerProc.StartTime.ToString('o')), $Utf8Bom)
+        [System.IO.File]::WriteAllText($script:ActiveRunMarker, ('{0}|{1}|{2}|{3}' -f $markerMode, $runId, $PID, $markerProc.StartTime.ToString('o')), $Utf8Bom)
     } catch { $script:ActiveRunMarker = '' }
 }
 # Служебные запуски для тестов (-Tests) - в tests-runs: в список прогонов гейта и в эталон они не попадают.
@@ -6253,13 +6415,9 @@ if ($Tests) { $RunDir = Join-Path (Resolve-RootPath 'tests-runs') ('{0}-{1}' -f 
 # ** Хлебников С.Ю. 20261120 Замеры одной группы самопроверки (-SelfCheckGroup) - в selfcheck-runs: имя папки - время запуска.
 if ($SelfCheckGroup) { $RunDir = Join-Path (Resolve-RootPath 'selfcheck-runs') $runId }
 if ($Tests -or $SelfCheckGroup) { New-Item -ItemType Directory -Path $RunDir -Force | Out-Null }
-$exchangeDir = ''
-if (-not ($Tests -or $SelfCheckGroup)) {
-    $exchangeDir = Get-GateExchangeDir $cfg
-    if ($exchangeDir) {
-        # До публикации нового итога на другом компьютере нельзя использовать предыдущий.
-        [IO.File]::WriteAllText((Join-Path $exchangeDir ($runId + '.pending')), $runId)
-    }
+if (-not ($Tests -or $SelfCheckGroup) -and $exchangeDir) {
+    # До публикации нового итога на другом компьютере нельзя использовать предыдущий.
+    [IO.File]::WriteAllText((Join-Path $exchangeDir ($runId + '.pending')), $runId)
 }
 $script:RunLogPath = Join-Path $RunDir 'run.log'
 if ($UiChannel) { Send-UiEvent @{ kind = 'run-log'; text = $script:RunLogPath } }
@@ -9791,7 +9949,7 @@ function Stop-CheckedStateSnapshot {
     if ($null -eq $script:CheckedStateTask) { return }
     $proc = $script:CheckedStateTask.Process
     if ($null -ne $proc) {
-        if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
+        Stop-RunGuardedChild $proc
         try { $null = $UiStopState.Children.Remove($proc); $proc.Dispose() } catch { }
     }
     $script:CheckedStateTask = $null
@@ -10603,14 +10761,17 @@ if ($Tests) {
         if ($Tests -eq 'Run') {
             $runStepName = 'Модульные тесты'
             if ($TestFilter) { $runStepName = 'Модульный тест {0}' -f $TestFilter }
-            Invoke-UtStep -StepName $runStepName -Filter $TestFilter
+            if ($script:StopRun) { Add-StepResult -Name $runStepName -Status 'SKIP' -Detail 'пропущено: прогон остановлен' }
+            else { Invoke-UtStep -StepName $runStepName -Filter $TestFilter }
         }
         $serviceFailed = @($script:Steps | Where-Object { $_.status -eq 'FAIL' }).Count
+        if ($script:UtDumpFailed.Count -gt 0) { $serviceFailed++ }
         if ($script:Steps.Count -eq 0) { Write-Host 'Загружать нечего: файлы тестов не менялись или их нет (подробности - run.log).' }
     }
     Write-Host ("Папка запуска: {0}" -f $RunDir)
-    if ($serviceFailed -gt 0) { Complete-RunTelemetry 'failed' 1; exit 1 }
+    if ($serviceFailed -gt 0) { Complete-RunTelemetry 'failed' 1; Clear-ActiveRunMarker; exit 1 }
     Complete-RunTelemetry 'completed' 0
+    Clear-ActiveRunMarker
     exit 0
 }
 
@@ -10676,8 +10837,9 @@ Set-StatRun $runId
 $processingOnly = ($kitItems.Count -eq 0 -and $kitProcessings.Count -gt 0 -and -not ($FullCheckConfig -or $FullUnitTests))
 $processingOnlyText = 'комплект только из внешних обработок: конфигурация и расширения не менялись, обработку проверила запись в справочник'
 $processingUnitTests = [string[]]@()
+$script:UtTargetsNeedRefresh = $false
 if ($processingOnly -and $runUnitTests) { $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings }
-$runUnitTestsThisRun = ($runUnitTests -and (-not $processingOnly -or $processingUnitTests.Count -gt 0))
+$runUnitTestsThisRun = ($runUnitTests -and (-not $processingOnly -or $processingUnitTests.Count -gt 0 -or $script:UtTargetsNeedRefresh))
 
 # ** Хлебников С.Ю. 20261202 Проверка конфигурации (все расширения или очередь CheckOnly) идёт параллельно с остальными
 # шагами после загрузки: самопроверка и модульные тесты от неё не зависят. Итог берётся перед вердиктом.
@@ -11020,8 +11182,7 @@ elseif ($kitItems.Count -gt 0) {
 
         # Новым расширение считается, только когда сошлись оба признака: его нет в списке расширений
         # из самопроверки и конфигуратор сообщил, что расширение не найдено.
-        $missingExtension = ($result.Lines -match 'расширени[ея].*не найден|не найден[оа]? расширение')
-        if ($listed -eq 'no' -and $result.ExitCode -ne 0 -and -not $result.TimedOut -and $missingExtension -and -not (Test-DesignerBusy $result.Lines)) {
+        if ($listed -eq 'no' -and (Test-GateExtensionMissing $result $item.Name) -and -not (Test-DesignerBusy $result.Lines)) {
             $item.WasInBase = 'no'
             Add-StepResult -Name $stepName -Status 'OK' -Detail 'расширения в базе ещё нет, оно новое: сохранять нечего' -Log $result.Log -Seconds $result.Seconds
             continue
@@ -11397,14 +11558,31 @@ if (-not $loadReused) {
 # Выполняется в каждом прогоне, и в продолжении тоже: готовой не берётся.
 $script:StepPhase = 'testsload'
 if ($processingOnly -and $runUnitTests -and $proceed -and -not $script:StopRun) {
-    $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings
-    $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0)
+    $plannedBindings = @{}
+    $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Bindings $plannedBindings
+    $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0 -or $script:UtTargetsNeedRefresh)
 }
-if ($runUnitTestsThisRun -and $proceed -and -not $script:StopRun) {
-    Invoke-UtPrepare
+# Комплект уже записан. При ошибке файлов тестов сохраняем штатный вердикт и откат.
+try {
+    if ($runUnitTestsThisRun -and $proceed -and -not $script:StopRun) {
+        Invoke-UtPrepare
+        if ($processingOnly -and -not $script:StopRun) {
+            $preparedBindings = @{}
+            $processingUnitTests = Get-UtProcessingTargets -Processings $kitProcessings -Prepared -Bindings $preparedBindings
+            $missingTests = @($plannedBindings.Keys | Where-Object { -not $preparedBindings.ContainsKey($_) } | Sort-Object)
+            if ($missingTests.Count) {
+                Add-StepResult -Name 'Подбор тестов обработок' -Status 'FAIL' -Detail ("В свежей выгрузке пропали ожидаемые проверки обработок: {0}" -f ($missingTests -join ', '))
+            }
+            $runUnitTestsThisRun = ($processingUnitTests.Count -gt 0)
+        }
+    }
+    # Замечания тестовых расширений и движка не учитываем, даже когда тесты отключены.
+    if (-not $script:StopRun) { $script:UtCheckIgnore = Get-UtCheckIgnorePattern }
 }
-# Замечания тестовых расширений и движка тестов - не в счёт, и когда тесты не гоняются: в базе они всё равно стоят.
-$script:UtCheckIgnore = Get-UtCheckIgnorePattern
+catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+    $script:StopRun = $true
+    Add-StepResult -Name 'Подготовка тестов' -Status 'FAIL' -Detail ("Ошибка доступа к файлам тестов. Каталоги не используются. {0}" -f $_.Exception.Message)
+}
 
 # 4. Проверки конфигуратором.
 $script:StepPhase = 'checks'
@@ -11526,6 +11704,10 @@ elseif ($SkipCanary) {
 }
 elseif (-not $proceed) {
     Add-StepResult -Name 'Канареечный вход' -Status 'SKIP' -Detail 'пропущено: загрузка не прошла'
+    $canaryState = 'skipped'
+}
+elseif ($script:StopRun) {
+    Add-StepResult -Name 'Канареечный вход' -Status 'SKIP' -Detail 'пропущено: прогон остановлен'
     $canaryState = 'skipped'
 }
 elseif ($canaryUsers.Count -eq 0) {
@@ -11715,6 +11897,10 @@ elseif ($selfCheckOff) {
 }
 elseif (-not $proceed) {
     Add-StepResult -Name $afterName -Status 'SKIP' -Detail 'пропущено: загрузка не прошла'
+    $selfCheckState = 'skipped'
+}
+elseif ($script:StopRun) {
+    Add-StepResult -Name $afterName -Status 'SKIP' -Detail 'пропущено: прогон остановлен'
     $selfCheckState = 'skipped'
 }
 elseif ($canaryFailed) {
@@ -11921,11 +12107,14 @@ if ($null -ne $script:CoveragePending) {
 # Проверка конфигурации, которая шла параллельно (одна или очередь CheckOnly): дождаться и оценить, как обычно.
 Start-PendingBackgroundCheck
 if ($null -ne $script:BackgroundCheck -or $script:BackgroundCheckQueue.Count -gt 0) { Complete-BackgroundCheck }
-Save-FullCheckCounter -WasFullAll ($checkOnly.Count -eq 0)
+if (-not $script:StopRun) { Save-FullCheckCounter -WasFullAll ($checkOnly.Count -eq 0) }
 
 #region Вердикт
 
-Complete-CheckedStateSnapshot
+if ($script:StopRun -and $null -eq $script:CheckedStateTask) {
+    # После остановки не открываем новое соединение ради снимка.
+    $script:CheckedState = $null
+} else { Complete-CheckedStateSnapshot }
 $dependencies = Get-UiField $script:VerifiedActionPackage 'dependencies' $null
 if ($null -ne $dependencies -and (Get-Setting $cfg 'ProdBase' '')) {
     try {
