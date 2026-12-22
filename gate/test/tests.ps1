@@ -7501,6 +7501,87 @@ exit 1
         }
     },
     @{
+        Name = 'git-import-retired-card-after-merged-snapshot'
+        Text = 'Архивная копия из GitProcessingCardProofs подтверждается после слияния очищенного снимка, изменения снова дают drift.'
+        Run = {
+            param($Name)
+            $sb = New-GitSandbox $Name
+            $gh = Get-FakeGh $sb
+            $git = @{ Sandbox=$sb; Script='deploy.ps1'; Fake=@{dumps=(New-GitDumps)} }
+            $active = New-PrintProcessing '3' $printNew
+            $active.ref = 'dddddddd-0000-0000-0000-000000000003'
+            $active.use = 'Используется'
+            $boot = Invoke-Script @git -Arguments '-GitExport' -Com (New-ComState -TempProcessings @($active)) -Answers $gitBootstrapAnswers
+            Check-DeployCommon $boot -LocksExpected $false
+            $cleanMain = (Read-GitStateFile $sb).commit
+
+            $dup = New-PrintProcessing '1' $printOld
+            $dup.ref = 'aaaaaaaa-0000-0000-0000-000000000001'
+            $dup.use = 'Используется'
+            $dup.deleted = $false
+            $activeOff = $active.Clone()
+            $activeOff.use = 'Отключена'
+            $mode = '-GitImport -GitUnattended'
+            $snap = Invoke-Script @git -Arguments $mode -Com (New-ComState -TempProcessings @($dup, $activeOff))
+            $stSnap = Read-GitStateFile $sb
+            Check ($snap.ExitCode -eq 0 -and $stSnap.pendingCommit -and $stSnap.pendingCommit -ne $cleanMain) 'не создан снимок с дублем'
+
+            $cleanFiles = Get-GhFiles $gh $cleanMain
+            $snapFiles = Get-GhFiles $gh $stSnap.pendingCommit
+            $restore = New-Object System.Collections.Generic.List[object]
+            foreach ($p in $cleanFiles.Keys) {
+                if (-not $snapFiles.ContainsKey($p) -or $snapFiles[$p] -cne $cleanFiles[$p]) {
+                    $restore.Add([pscustomobject]@{ Path = $p; Bytes = (Get-GhBlob $gh $cleanFiles[$p]) })
+                }
+            }
+            foreach ($p in $snapFiles.Keys) {
+                if (-not $cleanFiles.ContainsKey($p)) {
+                    $restore.Add([pscustomobject]@{ Path = $p; Bytes = $null })
+                }
+            }
+            $merged = New-GhCommit -Gh $gh -Parent $stSnap.pendingCommit -Changes $restore.ToArray() -Message 'Merge cleaned snapshot'
+            Set-GhBranch $gh main $merged
+
+            $dup.use = 'Отключена'
+            $dup.deleted = $true
+            $comFixed = New-ComState -TempProcessings @($dup, $active)
+
+            $beforeStatePath = Join-Path $sb 'git\ext\state.json'
+            $savedSnapState = [IO.File]::ReadAllText($beforeStatePath, $utf8)
+            $beforeProof = Invoke-Script @git -Arguments $mode -Com $comFixed
+            $stBefore = Read-GitStateFile $sb
+            Check ($beforeProof.ExitCode -eq 0 -and $stBefore.pendingCommit -and $stBefore.pendingCommit -ne $stSnap.pendingCommit) 'без подтверждения архивная карточка не дала drift'
+
+            $manifest = (Get-GhFiles $gh $stBefore.pendingCommit)['processings/manifest.json']
+            $rows = $utf8.GetString((Get-GhBlob $gh $manifest)) | ConvertFrom-Json
+            . (Join-Path $sb 'common.ps1')
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'deploy.ps1'), [ref]$null, [ref]$null)
+            foreach ($fn in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Get-GitCardFingerprint','Get-GitCardProof')}, $false)) {
+                . ([scriptblock]::Create($fn.Extent.Text))
+            }
+            $archRow = @($rows | Where-Object { $_.ref -eq $dup.ref })[0]
+            Check ($null -ne $archRow -and $archRow.folder -ceq 'Печать~aaaaaaaa') 'не найдена архивная папка дубля'
+            $rules = @(@{ Repo='owner/ext'; Ref=$archRow.ref; Fingerprint=(Get-GitCardFingerprint $archRow); ArchivedFileHash=$archRow.fileHash })
+            [IO.File]::WriteAllText((Join-Path $sb 'config.site.psd1'), (ConvertTo-Psd1 @{GitProcessingCardProofs=$rules}), $utf8Bom)
+            [IO.File]::WriteAllText($beforeStatePath, $savedSnapState, $utf8)
+
+            $afterProof = Invoke-Script @git -Arguments $mode -Com $comFixed
+            $stAfter = Read-GitStateFile $sb
+            Check ($afterProof.ExitCode -eq 0 -and $stAfter.commit -eq $merged -and -not $stAfter.pendingCommit) ('подтверждённая архивная карточка после слияния снимка заблокировала импорт: ' + $afterProof.Output)
+
+            $dupChanged = $dup.Clone()
+            $dupChanged.content = $printNew
+            $driftFile = Invoke-Script @git -Arguments $mode -Com (New-ComState -TempProcessings @($dupChanged, $active))
+            Check ($driftFile.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit) 'изменение файла архивной копии не дало drift'
+
+            [IO.File]::WriteAllText($beforeStatePath, $savedSnapState, $utf8)
+            $dupUse = $dup.Clone()
+            $dupUse.use = 'Используется'
+            $driftUse = Invoke-Script @git -Arguments $mode -Com (New-ComState -TempProcessings @($dupUse, $active))
+            Check ($driftUse.ExitCode -eq 0 -and (Read-GitStateFile $sb).pendingCommit) 'включение архивной копии не дало drift'
+        }
+    },
+    @{
         Name = 'git-import-retired-processing'
         Text = 'Действие архивирует удалённую из Git обработку. Повтор загрузки и выгрузка пусты, ручные изменения сохраняются.'
         Run = {
