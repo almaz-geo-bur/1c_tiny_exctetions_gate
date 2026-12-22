@@ -1393,5 +1393,46 @@ if (([IO.File]::ReadAllText((Join-Path (Split-Path $env:CI_FAKE_COM) 'com.log'))
             Check (@($r.ComLog | Where-Object { $_ -match 'AlternatingEmptyOk ' }).Count -eq 2) 'не воспроизведены промежуточные пустые выборки'
             Check (-not [bool]$r.ComState.bases.erp_temp_test.sessionsDenied) 'осталась блокировка входа'
         }
+    },
+    @{
+        Name = 'gate-temp-sessions-first-empty-waits-console'
+        Text = 'если первый опрос с открытым общим соединением вернул пустой список, гейт закрывает соединение и ждёт выхода COMConsole до загрузки'
+        Run = {
+            param($Name)
+            $params = New-TempSessionCase $Name
+            $params.Answers = @()
+            $params.Arguments += ' -OnSessions Warn -ExpectedTestServer fake -ExpectedTestBase erp_temp_test'
+            Enable-WorkerConsoleCase $params
+            $params.Com.workerDelayReads = 2
+            $params.Com.sessions = @(
+                @{ id = 7; base = 'erp_temp_test'; app = '1CV8C'; user = 'BeforeWarning'; host = 'pc1' },
+                @{ id = 5; base = 'erp_base'; app = '1CV8C'; user = 'Other'; host = 'pc3' })
+            $runPath = Join-Path $params.Sandbox 'run.ps1'
+            $runCode = [IO.File]::ReadAllText($runPath)
+            $start = $runCode.IndexOf('function Wait-TestSessionExit {')
+            $enter = $runCode.IndexOf('$lastCount = -1', $start)
+            $onEnter = @'
+    $fake = Read-FakeComState $env:CI_FAKE_COM
+    $fake.sessions = @($fake.sessions | Where-Object { $_.id -ne 7 })
+    Save-FakeComState $env:CI_FAKE_COM $fake
+    Write-FakeComLog $env:CI_FAKE_COM 'UserExitedBeforeFirstRead'
+'@
+            $runCode = $runCode.Insert($enter, $onEnter + [Environment]::NewLine)
+            [IO.File]::WriteAllText($runPath, $runCode, $utf8Bom)
+            $fakePath = Join-Path $params.Sandbox 'test\fakecom.ps1'
+            $fakeCode = [IO.File]::ReadAllText($fakePath)
+            $hide = 'if ($state.bases.erp_temp_test.sessionsDenied -and $session.app -eq "COMConsole" -and -not $session.PSObject.Properties["remainingReads"]) { continue }'
+            $loopLine = '            if ($session.base -ine $ShortBase.Name) { continue }'
+            Check ($fakeCode.Contains($loopLine)) 'не нашли точку скрытия активной консоли до закрытия'
+            $fakeCode = $fakeCode.Replace($loopLine, ($loopLine + [Environment]::NewLine + '            ' + $hide))
+            [IO.File]::WriteAllText($fakePath, $fakeCode, $utf8Bom)
+            $r = Invoke-Script @params
+            Check-Common $r
+            Check-Verdict $r 'GREEN' 0
+            $log = $r.ComLog -join ' '
+            Check ($log -match 'UserExitedBeforeFirstRead (?:(?!Designer /LoadCfg).)*OpenWorker (?:(?!Designer /LoadCfg).)*CloseWorker (?:(?!Designer /LoadCfg).)*PendingSession (?:(?!Designer /LoadCfg).)*PendingSession (?:(?!OpenWorker).)*Designer /LoadCfg') 'загрузили комплект до закрытия и ожидания собственной COMConsole'
+            Check (@($r.ComLog | Where-Object { $_ -match 'TerminateSession ' }).Count -eq 0) 'отключили собственную служебную консоль'
+            Check (@($r.ComState.sessions).Count -eq 1 -and $r.ComState.sessions[0].id -eq 5) 'в базе остались служебные сеансы'
+        }
     }
 )
