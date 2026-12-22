@@ -4,14 +4,16 @@ package main
 // построчно и отвечает на вопросы файлами в папке канала. Протокол описан в ui.ps1.
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -87,12 +89,50 @@ type exitMsg struct {
 }
 
 type engine struct {
-	cmd     *exec.Cmd
-	stdout  io.Reader
-	stderr  io.Reader
-	channel string
-	started time.Time
-	script  string
+	baseDir     string
+	sessionID   string
+	pid         int
+	createdNano int64
+	cmd         *exec.Cmd
+	streamPath  string
+	channel     string
+	started     time.Time
+	script      string
+	attached    bool
+	mu          sync.Mutex
+	operationID string
+}
+
+func (e *engine) setOperationID(id string) {
+	if e == nil || id == "" {
+		return
+	}
+	e.mu.Lock()
+	changed := e.operationID != id
+	e.operationID = id
+	base, sid, pid, created, script, ch, sp, started := e.baseDir, e.sessionID, e.pid, e.createdNano, e.script, e.channel, e.streamPath, e.started
+	e.mu.Unlock()
+	if changed && base != "" && sid != "" && ch != "" {
+		_ = saveSessionMeta(base, &sessionMeta{
+			SessionID:   sid,
+			PID:         pid,
+			CreatedNano: created,
+			Script:      script,
+			Channel:     ch,
+			StreamPath:  sp,
+			OperationID: id,
+			StartedAt:   started,
+		})
+	}
+}
+
+func (e *engine) getOperationID() string {
+	if e == nil {
+		return ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.operationID
 }
 
 // envWithoutPSModulePath убирает PSModulePath перед запуском powershell.exe: PowerShell 7 (pwsh)
@@ -127,7 +167,44 @@ func engineCommand(baseDir, script string, extra []string, channel string) *exec
 	return cmd
 }
 
+func attachEngine(baseDir string) (*engine, error) {
+	meta, err := loadActiveSession(baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("не удалось прочитать состояние фоновой операции: %w", err)
+	}
+	if meta == nil {
+		return nil, errors.New("активная фоновая операция не найдена")
+	}
+	return &engine{
+		baseDir:     baseDir,
+		sessionID:   meta.SessionID,
+		pid:         meta.PID,
+		createdNano: meta.CreatedNano,
+		streamPath:  meta.StreamPath,
+		channel:     meta.Channel,
+		started:     meta.StartedAt,
+		script:      meta.Script,
+		attached:    true,
+		operationID: meta.OperationID,
+	}, nil
+}
+
 func startEngine(baseDir, script string, extra []string) (*engine, error) {
+	// Если уже идёт фоновая операция, подключаемся к ней вместо запуска второго конкурирующего процесса.
+	if meta, err := loadActiveSession(baseDir); err == nil && meta != nil {
+		return &engine{
+			baseDir:     baseDir,
+			sessionID:   meta.SessionID,
+			pid:         meta.PID,
+			createdNano: meta.CreatedNano,
+			streamPath:  meta.StreamPath,
+			channel:     meta.Channel,
+			started:     meta.StartedAt,
+			script:      meta.Script,
+			attached:    true,
+			operationID: meta.OperationID,
+		}, nil
+	}
 	// Папка канала - в папке гейта (ui\), а не в %TEMP%: сессионную временную папку RDP Windows чистит при
 	// отключении, и вопрос, оставшийся без ответа на ночь, уже не получал ответа. Не вышло - %TEMP%, как раньше.
 	if os.Getenv("CI_ENGINE") == "" {
@@ -145,58 +222,201 @@ func startEngine(baseDir, script string, extra []string) (*engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("не удалось создать папку для связи с %s. Проверьте свободное место и право записи в %s или временную папку Windows. Затем нажмите Enter. Причина: %w", script, uiDir, err)
 	}
+	streamPath := filepath.Join(channel, streamLogFile)
+	streamFile, err := os.OpenFile(streamPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		_ = os.RemoveAll(channel)
+		return nil, fmt.Errorf("не удалось создать журнал сеанса %s. Проверьте право записи в %s. Затем нажмите Enter. Причина: %w", streamPath, channel, err)
+	}
 	cmd := engineCommand(baseDir, script, extra, channel)
 	cmd.Dir = baseDir
 	cmd.Stdin = nil
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = os.Remove(channel)
-		return nil, fmt.Errorf("не удалось подключить вывод %s. Повторите запуск клавишей Enter. Причина: %w", script, err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdout.Close()
-		_ = os.Remove(channel)
-		return nil, fmt.Errorf("не удалось подключить поток ошибок %s. Повторите запуск клавишей Enter. Причина: %w", script, err)
-	}
+	cmd.Stdout = streamFile
+	cmd.Stderr = streamFile
 	hideChildWindow(cmd)
 	if err := cmd.Start(); err != nil {
-		_ = os.Remove(channel)
+		_ = streamFile.Close()
+		_ = os.RemoveAll(channel)
 		return nil, fmt.Errorf("не запустился %s. Проверьте, что программа %s доступна и разрешена к запуску из %s. Затем нажмите Enter. Причина: %w", script, cmd.Path, baseDir, err)
 	}
-	return &engine{cmd: cmd, stdout: stdout, stderr: stderr, channel: channel, started: time.Now(), script: script}, nil
+	// Дескриптор унаследован дочерним процессом; родителю он больше не нужен.
+	_ = streamFile.Close()
+	pid := cmd.Process.Pid
+	created := processCreationTime(pid)
+	started := time.Now()
+	sessionID := filepath.Base(channel)
+	meta := &sessionMeta{
+		SessionID:   sessionID,
+		PID:         pid,
+		CreatedNano: created,
+		Script:      script,
+		Extra:       extra,
+		Channel:     channel,
+		StreamPath:  streamPath,
+		StartedAt:   started,
+	}
+	_ = saveSessionMeta(baseDir, meta)
+	return &engine{
+		baseDir:     baseDir,
+		sessionID:   sessionID,
+		pid:         pid,
+		createdNano: created,
+		cmd:         cmd,
+		streamPath:  streamPath,
+		channel:     channel,
+		started:     started,
+		script:      script,
+	}, nil
 }
 
 // Модель уже приняла engineStartedMsg: даже короткий процесс не пришлёт выход раньше запуска.
 func (e *engine) wait(p *tea.Program) tea.Msg {
-	done := make(chan struct{}, 2)
-	go readLines(p, e.stdout, false, done)
-	go readLines(p, e.stderr, true, done)
-	<-done
-	<-done
-	err := e.cmd.Wait()
-	code := 0
-	if e.cmd.ProcessState != nil {
-		code = e.cmd.ProcessState.ExitCode()
+	if e.cmd != nil {
+		var (
+			waitErr error
+			code    int
+		)
+		waitDone := make(chan struct{})
+		go func() {
+			waitErr = e.cmd.Wait()
+			if e.cmd.ProcessState != nil {
+				code = e.cmd.ProcessState.ExitCode()
+			}
+			close(waitDone)
+		}()
+		e.tailStream(p, waitDone)
+		return exitMsg{code: code, err: waitErr}
 	}
-	return exitMsg{code: code, err: err}
+	e.tailStream(p, nil)
+	if code, ok := readExitCode(e.channel); ok {
+		return exitMsg{code: code, err: nil}
+	}
+	return exitMsg{code: -1, err: errors.New("фоновый процесс завершился без exit.json")}
 }
 
-func readLines(p *tea.Program, r io.Reader, stderr bool, done chan<- struct{}) {
-	defer func() { done <- struct{}{} }()
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
+func (e *engine) emitLine(p *tea.Program, raw string, skipQuestions map[int]bool) {
+	line := strings.TrimRight(raw, "\r")
+	line = strings.TrimPrefix(line, "\ufeff")
+	if strings.HasPrefix(line, uiPrefix) {
+		var ev uiEvent
+		if err := json.Unmarshal([]byte(line[len(uiPrefix):]), &ev); err == nil {
+			if ev.Kind == "operation" && ev.Text != "" {
+				e.setOperationID(ev.Text)
+			}
+			if skipQuestions != nil && isQuestionKind(ev.Kind) {
+				if skipQuestions[ev.ID] || questionAnswered(e.channel, ev.ID) {
+					return
+				}
+			}
+			p.Send(eventMsg{ev: ev})
+			return
+		}
+	}
+	p.Send(lineMsg{text: line})
+}
+
+func collectCanceledIDs(data []byte) map[int]bool {
+	canceled := make(map[int]bool)
+	for _, raw := range bytes.Split(data, []byte("\n")) {
+		line := strings.TrimRight(string(raw), "\r")
 		line = strings.TrimPrefix(line, "\ufeff")
-		if !stderr && strings.HasPrefix(line, uiPrefix) {
-			var ev uiEvent
-			if err := json.Unmarshal([]byte(line[len(uiPrefix):]), &ev); err == nil {
-				p.Send(eventMsg{ev: ev})
-				continue
+		if !strings.HasPrefix(line, uiPrefix) {
+			continue
+		}
+		var ev uiEvent
+		if err := json.Unmarshal([]byte(line[len(uiPrefix):]), &ev); err == nil && ev.Kind == "cancel" && ev.ID > 0 {
+			canceled[ev.ID] = true
+		}
+	}
+	return canceled
+}
+
+func (e *engine) tailStream(p *tea.Program, waitDone <-chan struct{}) {
+	var f *os.File
+	var err error
+	for tries := 0; tries < 20; tries++ {
+		f, err = os.Open(e.streamPath)
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		if waitDone != nil {
+			<-waitDone
+		}
+		return
+	}
+	defer f.Close()
+
+	var partial []byte
+	buf := make([]byte, 32*1024)
+	if e.attached {
+		// Сначала проигрываем уже записанную историю, пропуская отвеченные и снятые вопросы.
+		initial, _ := io.ReadAll(f)
+		canceled := collectCanceledIDs(initial)
+		lines := bytes.Split(initial, []byte("\n"))
+		for i := 0; i < len(lines)-1; i++ {
+			e.emitLine(p, string(lines[i]), canceled)
+		}
+		if len(lines) > 0 && len(lines[len(lines)-1]) > 0 {
+			partial = append(partial, lines[len(lines)-1]...)
+		}
+	}
+
+	lastOpCheck := time.Time{}
+	drain := func(flushPartial bool) {
+		for {
+			n, rerr := f.Read(buf)
+			if n > 0 {
+				chunk := append(partial, buf[:n]...)
+				partial = nil
+				for {
+					idx := bytes.IndexByte(chunk, '\n')
+					if idx < 0 {
+						partial = append(partial, chunk...)
+						break
+					}
+					e.emitLine(p, string(chunk[:idx]), nil)
+					chunk = chunk[idx+1:]
+				}
+			}
+			if rerr != nil {
+				break
 			}
 		}
-		p.Send(lineMsg{text: line, stderr: stderr})
+		if flushPartial && len(partial) > 0 {
+			e.emitLine(p, string(partial), nil)
+			partial = nil
+		}
+	}
+
+	for {
+		drain(false)
+		if time.Since(lastOpCheck) >= 500*time.Millisecond {
+			lastOpCheck = time.Now()
+			if e.getOperationID() == "" {
+				if opID := readOperationID(e.channel); opID != "" {
+					e.setOperationID(opID)
+					p.Send(eventMsg{ev: uiEvent{Kind: "operation", Text: opID}})
+				}
+			}
+		}
+		if waitDone != nil {
+			select {
+			case <-waitDone:
+				drain(true)
+				return
+			default:
+				time.Sleep(50 * time.Millisecond)
+			}
+		} else {
+			if !processAlive(e.pid, e.createdNano) {
+				drain(true)
+				return
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
 	}
 }
 
@@ -232,13 +452,22 @@ func (e *engine) requestStop() error {
 
 // kill - если движок не реагирует на просьбу.
 func (e *engine) kill() error {
-	if e == nil || e.cmd == nil || e.cmd.Process == nil {
+	if e == nil {
 		return fmt.Errorf("процесс ещё не запущен")
 	}
-	return e.cmd.Process.Kill()
+	if e.pid > 0 {
+		return killProcessTree(e.pid)
+	}
+	if e.cmd == nil || e.cmd.Process == nil {
+		return fmt.Errorf("процесс ещё не запущен")
+	}
+	return killProcessTree(e.cmd.Process.Pid)
 }
 
 func (e *engine) cleanup() {
+	if e.baseDir != "" && e.sessionID != "" {
+		clearActiveSession(e.baseDir, e.sessionID)
+	}
 	if e.channel != "" {
 		_ = os.RemoveAll(e.channel)
 	}

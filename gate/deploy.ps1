@@ -142,6 +142,8 @@ param(
     [switch]$ErpUpdateProd,
     [string]$ErpUpdateKit = '',
     [switch]$ErpUpdateUnattended,
+    # Ручной диагностический режим: открывать окна платформы 1С на текущем рабочем столе.
+    [switch]$ShowWindows,
     # Папка канала интерфейса ci.exe: его задаёт сам ci.exe (или run.ps1 из ci.exe), руками не нужен.
     [string]$UiChannel = '',
     [Parameter(DontShow)][string]$ParentOperationId = '',
@@ -229,12 +231,19 @@ trap {
         Complete-DeployReport $errorOutcome
     }
     if ($script:ShowDeployStages) { Close-DeployPipeline -Outcome $errorOutcome }
+    if (Get-Command Close-GateBackgroundDesktop -CommandType Function -ErrorAction SilentlyContinue) {
+        try { Close-GateBackgroundDesktop } catch { }
+    }
+    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) {
+        try { Complete-UiChannelExit -ExitCode 1 } catch { }
+    }
     Clear-ActiveDeployMarker
     exit 1
 }
 
 $Root = $PSScriptRoot
 . (Join-Path $Root 'common.ps1')
+$script:GateShowWindows = [bool]$ShowWindows
 . (Join-Path $Root 'meta-ib.ps1')
 . (Join-Path $Root 'operation-report.ps1')
 . (Join-Path $Root 'cluster-target.ps1')
@@ -331,14 +340,14 @@ function Invoke-V8 {
     }
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     Test-UiStop
-    $process = Start-Process -FilePath $Exe -ArgumentList $argLine -PassThru
+    $process = Start-GateProcess -FilePath $Exe -ArgumentLine $argLine
     Register-UiProcess $process
     $null = $process.Handle
     # Строка хода (ui.ps1): полоса по прогнозу из статистики (stats.ps1) или бегающий блок.
     $finished = Wait-UiProcess -Process $process -Watch $watch -TimeoutSec $TimeoutSec -Title $Title -Expected (Get-StatPlan $Title)
     $exitCode = $null
     if ($finished) { $process.WaitForExit(); $exitCode = $process.ExitCode }
-    else { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+    else { Stop-GateProcessTree -Process $process -WaitMs 3000 }
     $watch.Stop()
     $seconds = [int]$watch.Elapsed.TotalSeconds
     Write-RunLog ("  код={0} таймаут={1} секунд={2}" -f $exitCode, (-not $finished), $seconds)
@@ -436,7 +445,7 @@ function Invoke-V8Group {
     try {
         foreach ($task in @($Tasks)) {
             $argLine = @($task.Arguments) -join ' '
-            $proc = Start-Process -FilePath ([string]$task.Exe) -ArgumentList $argLine -PassThru
+            $proc = Start-GateProcess -FilePath ([string]$task.Exe) -ArgumentLine $argLine
             Register-UiProcess $proc
             $null = $proc.Handle
             $slots.Add([pscustomobject]@{
@@ -461,7 +470,7 @@ function Invoke-V8Group {
                     $slot.TimedOut = $true
                     $slot.RawSeconds = $nowElapsed
                     $slot.Seconds = [int]$nowElapsed
-                    try { Stop-Process -Id $slot.Process.Id -Force -ErrorAction Stop } catch { }
+                    Stop-GateProcessTree -Process $slot.Process -WaitMs 3000
                     $slot.Done = $true
                 }
                 else { $allDone = $false }
@@ -477,7 +486,7 @@ function Invoke-V8Group {
         foreach ($slot in $slots) {
             if ($null -ne $slot.Process) {
                 if (-not $slot.Process.HasExited) {
-                    try { Stop-Process -Id $slot.Process.Id -Force -ErrorAction Stop } catch { }
+                    Stop-GateProcessTree -Process $slot.Process -WaitMs 3000
                 }
                 $null = $UiStopState.Children.Remove($slot.Process)
             }
@@ -2825,7 +2834,7 @@ function Invoke-ProdClient {
     Write-Host ("  ...  {0}: начато в {1}, жду не дольше {2} мин" -f $Title, (Get-Date -Format 'HH:mm:ss'), [int]($TimeoutSec / 60)) -ForegroundColor DarkGray
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     Test-UiStop
-    $process = Start-Process -FilePath $script:V8C -ArgumentList $argLine -PassThru
+    $process = Start-GateProcess -FilePath $script:V8C -ArgumentLine $argLine
     Register-UiProcess $process
     $null = $process.Handle
     # Строка хода. У самопроверки - настоящая полоса по заданиям: последняя часть журнала в папке итога.
@@ -2867,8 +2876,8 @@ function Invoke-ProdClient {
     }
     Complete-UiProgress
     $done = Test-Path -LiteralPath $DoneFile
-    if ($done) { if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } } }
-    elseif (-not $process.HasExited) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+    if ($done) { if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { Stop-GateProcessTree -Process $process -WaitMs 3000 } }
+    elseif (-not $process.HasExited) { Stop-GateProcessTree -Process $process -WaitMs 3000 }
     $statStatus = 'TIMEOUT'
     if ($done) { $statStatus = 'OK' }
     Add-StatFact -Title $Title -Seconds $watch.Elapsed.TotalSeconds -Status $statStatus -Size ([Math]::Max(0, $total))
@@ -8540,6 +8549,7 @@ function Invoke-GitImport {
     if ($UiChannel) { $runArgs += @('-UiChannel', (& $quote $UiChannel)) }
     if ($FullUnitTests) { $runArgs += '-FullUnitTests' }
     if ($FullCheckConfig) { $runArgs += '-FullCheckConfig' }
+    if ($ShowWindows) { $runArgs += '-ShowWindows' }
     if ($UnitTestWorkers -gt 0) { $runArgs += @('-UnitTestWorkers', [string]$UnitTestWorkers) }
     # Без человека - как ночной прогон: вопросов нет, комплект остаётся (temp идёт за main, красное видно в итоге).
     if ($Unattended) {
@@ -9297,6 +9307,7 @@ if ($Delivery) {
     . (Join-Path $Root 'delivery.ps1')
     $deliveryCode = Invoke-Delivery -Unattended:$DeliveryUnattended -OnlyId $DeliveryId
     Set-DeployReportResult $(if ($deliveryCode -ne 0) { 'failed' } else { 'completed' })
+    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode $deliveryCode }
     exit $deliveryCode
 }
 
@@ -9315,6 +9326,7 @@ if ($ErpUpdateTemp -or $ErpUpdateProd) {
     }
     finally { if ($null -ne $erpGuard) { $erpGuard.Dispose() }; $deployGuard.Dispose() }
     Set-DeployReportResult $(if ($erpCode -ne 0) { 'failed' } else { 'completed' })
+    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode $erpCode }
     exit $erpCode
 }
 
@@ -9372,6 +9384,7 @@ if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
         } catch { Add-GateOperationLine -Context $script:DeployReport -Text ('Статус слияния PR не прочитан: ' + $_.Exception.Message) }
     }
     Set-DeployReportResult $importOutcome -Text ('{0}. Коммит {1}, прогон {2}, код {3}.' -f $importNote, $script:GitImportLast.commit, $script:GitImportLast.run, $gitCode)
+    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode $gitCode }
     Clear-ActiveDeployMarker
     exit $gitCode
 }
@@ -12707,7 +12720,7 @@ if ($outcome -eq 'updated') {
             Start-DeployPipelineStep -Id apply-check
             Write-RunLog ("> {0} {1}" -f (Split-Path -Leaf $script:V8), (Get-MaskedLine $applyArgLine))
             Write-Host ("  ...  {0}: начато в {1}, жду не дольше {2} мин (параллельно с канарейкой и самопроверкой)" -f $applyTitle, (Get-Date -Format 'HH:mm:ss'), [int]($timeoutLoadSec / 60)) -ForegroundColor DarkGray
-            $applyProc = Start-Process -FilePath $script:V8 -ArgumentList $applyArgLine -PassThru
+            $applyProc = Start-GateProcess -FilePath $script:V8 -ArgumentLine $applyArgLine
             Register-UiProcess $applyProc
             $null = $applyProc.Handle
             $applyWatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -12813,7 +12826,7 @@ if ($outcome -eq 'updated') {
                 $elapsed = $applyWatch.Elapsed.TotalSeconds
                 if ($elapsed -ge $timeoutLoadSec) {
                     $applyTimedOut = $true
-                    try { Stop-Process -Id $applyProc.Id -Force -ErrorAction Stop } catch { }
+                    Stop-GateProcessTree -Process $applyProc -WaitMs 3000
                     break
                 }
                 Write-UiProgress -Title $applyTitle -Elapsed $elapsed -Expected $applyPlan
@@ -12825,7 +12838,7 @@ if ($outcome -eq 'updated') {
             Complete-UiProgress
             if ($null -ne $applyProc) {
                 if (-not $applyProc.HasExited) {
-                    try { Stop-Process -Id $applyProc.Id -Force -ErrorAction Stop } catch { }
+                    Stop-GateProcessTree -Process $applyProc -WaitMs 3000
                 }
                 $null = $UiStopState.Children.Remove($applyProc)
             }
@@ -13658,7 +13671,11 @@ $releaseOutcome = switch ($outcome) {
     default { 'failed' }
 }
 Set-DeployReportResult $releaseOutcome
-if ($outcome -eq 'updated') { exit 0 }
+if ($outcome -eq 'updated') {
+    if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode 0 }
+    exit 0
+}
+if (Get-Command Complete-UiChannelExit -CommandType Function -ErrorAction SilentlyContinue) { Complete-UiChannelExit -ExitCode 1 }
 exit 1
 
 }
@@ -13690,6 +13707,7 @@ finally {
         Close-DeployPipeline -Outcome $script:DeployReportOutcome
     }
     if ($script:DeployReportOutcome -and -not $UiStopState.Stopping) { Complete-DeployReport $script:DeployReportOutcome }
+    Close-GateBackgroundDesktop
 }
 } while ($false)
 if ($UiStopState.Stopping) { throw [OperationCanceledException]::new('остановлено из интерфейса ci.exe') }

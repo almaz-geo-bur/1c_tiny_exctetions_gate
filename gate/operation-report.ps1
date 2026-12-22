@@ -220,7 +220,13 @@ function Start-GateReportProcess {
         # Start-Process требует разные назначения двух потоков. Оба устройства отбрасывают вывод.
         Start-Process -FilePath (Join-Path $PSHOME 'pwsh') -ArgumentList $arguments -RedirectStandardOutput '/dev/null' -RedirectStandardError '/dev/zero' -PassThru:$PassThru -ErrorAction Stop
     } else {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru:$PassThru -ErrorAction Stop
+        $psi = New-Object System.Diagnostics.ProcessStartInfo('powershell.exe', $arguments)
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+        $started = [Diagnostics.Process]::Start($psi)
+        if ($PassThru) { return $started }
+        if ($null -ne $started) { $started.Dispose() }
     }
 }
 

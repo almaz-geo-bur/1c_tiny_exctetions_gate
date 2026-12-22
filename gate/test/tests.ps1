@@ -11946,6 +11946,7 @@ try {
 # песочница, запуск скрипта и проверки отсюда.
 $tests = @($tests) + @(. (Join-Path $here 'deploy-contract.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'shared-run.tests.ps1'))
+$tests = @($tests) + @(. (Join-Path $here 'background-no-focus.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-file-preflight.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-target-contract.tests.ps1'))
 $tests = @($tests) + @(. (Join-Path $here 'action-archive.tests.ps1'))

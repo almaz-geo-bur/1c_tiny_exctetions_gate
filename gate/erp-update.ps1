@@ -1022,7 +1022,7 @@ function Invoke-ErpUpdateClient {
     Write-Host ("  ...  {0}: начато в {1}, жду не дольше {2} мин" -f $Title, (Get-Date -Format 'HH:mm:ss'), [Math]::Max(1, [int][Math]::Ceiling($TimeoutSec / 60.0))) -ForegroundColor DarkGray
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     Test-UiStop
-    $process = Start-Process -FilePath $script:V8C -ArgumentList $argLine -PassThru
+    $process = Start-GateProcess -FilePath $script:V8C -ArgumentLine $argLine
     Register-UiProcess $process
     $null = $process.Handle
     while ($watch.Elapsed.TotalSeconds -lt $TimeoutSec -and -not $process.HasExited) {
@@ -1036,11 +1036,11 @@ function Invoke-ErpUpdateClient {
     $done = if ($DoneFile) { Test-Path -LiteralPath $DoneFile -PathType Leaf } else { $process.HasExited }
     if ($DoneFile -and $done) {
         if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) {
-            try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+            Stop-GateProcessTree -Process $process -WaitMs 3000
         }
     }
     elseif (-not $process.HasExited) {
-        try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+        Stop-GateProcessTree -Process $process -WaitMs 3000
     }
     $exitCode = if ($process.HasExited) { [int]$process.ExitCode } else { -1 }
     $started = ($done -or -not $StartFile -or (Test-Path -LiteralPath $StartFile -PathType Leaf))

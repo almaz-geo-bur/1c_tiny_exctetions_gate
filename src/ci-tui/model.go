@@ -89,6 +89,9 @@ type model struct {
 	height         int
 	stopAsked      time.Time
 	stopSent       bool
+	detached       bool
+	attachOnly     bool
+	operationID    string
 	notice         string
 
 	logTruncated bool
@@ -147,8 +150,12 @@ func tick() tea.Cmd {
 }
 
 func (m model) startCmd() tea.Cmd {
-	base, script, extra := m.baseDir, m.script, m.extra
+	base, script, extra, attachOnly := m.baseDir, m.script, m.extra, m.attachOnly
 	return func() tea.Msg {
+		if attachOnly {
+			eng, err := attachEngine(base)
+			return engineStartedMsg{eng: eng, err: err}
+		}
 		eng, err := startEngine(base, script, extra)
 		return engineStartedMsg{eng: eng, err: err}
 	}
@@ -406,8 +413,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.exitErr = nil
 		m.stopAsked = time.Time{}
 		m.stopSent = false
+		m.detached = false
+		m.operationID = msg.eng.getOperationID()
 		m.closeAfter = false
 		m.restartAfter = false
+		if msg.eng.attached {
+			m.appendLine("Подключено к идущей фоновой операции.")
+		}
 		m.touchActive()
 		return m, func() tea.Msg { return msg.eng.wait(program) }
 
@@ -461,6 +473,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "context":
 			m.context = ev.Text
+		case "operation":
+			if ev.Text != "" {
+				m.operationID = ev.Text
+				if m.eng != nil {
+					m.eng.setOperationID(ev.Text)
+				}
+			}
 		case "run-log":
 			m.runLogPath = ev.Text
 		case "test-log":
@@ -686,7 +705,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.arcade.handleKey(msg)
 		}
-		if m.running && (key == "ctrl+c" || (key == "q" && (m.dialog == nil || (m.dialog.ev.Kind != "text" && !m.dialog.menu.finding && m.dialog.menu.info == nil && m.dialog.keyItem(key) < 0)))) {
+		if m.running && (key == "ctrl+c" ||
+			((key == "q" || ((key == "b" || key == "B" || key == "и" || key == "И") &&
+				!(m.arcade != nil && !m.stopSent && !m.closeAfter && !m.starting && m.dialog == nil && !isGateSquished(m.width, m.height) && m.arcade.expectsKonamiB(time.Now())))) &&
+				(m.dialog == nil || (m.dialog.ev.Kind != "text" && !m.dialog.menu.finding && m.dialog.menu.info == nil && m.dialog.keyItem(key) < 0)))) {
 			return m.handleKey(msg)
 		}
 		if msg.Type == tea.KeyF9 && m.arcade != nil && !m.starting && m.testLog.window == nil && (m.dialog == nil || m.dialog.ev.Kind != "text") {
@@ -876,6 +898,12 @@ func describeAnswer(d *dialog) string {
 
 func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
+	case "b", "B", "и", "И":
+		if m.running && !m.starting && !m.stopSent {
+			m.detached = true
+			return m, tea.Quit
+		}
+		return m, nil
 	case "ctrl+c", "q":
 		if m.starting {
 			return m, nil
@@ -918,6 +946,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Прогон кончился: снова главное меню гейта. Esc - так же, как Enter: привычнее.
 		if !m.starting && !m.running {
 			m.starting = true
+			m.attachOnly = false
 			m.activity = activityState{title: openingActivity(m.script, m.extra), since: time.Now()}
 			m.lines = nil
 			m.entries = nil
@@ -1075,6 +1104,17 @@ func (m model) viewHeader() string {
 	// Скрипт давно молчит - когда было последнее сообщение; вывода «завис» нет: тихий шаг бывает и долгим.
 	quiet := m.quietText(now, false)
 	context := m.context
+	if m.operationID != "" {
+		opLabel := m.operationID
+		if len(opLabel) > 22 {
+			opLabel = opLabel[:15] + "…" + opLabel[len(opLabel)-4:]
+		}
+		if context != "" {
+			context += " · " + opLabel
+		} else {
+			context = opLabel
+		}
+	}
 	// ** Хлебников С.Ю. 20261120 Шапка - ровно в одну строку окна: сначала короче пометка о молчании, потом база
 	// с многоточием, в самом узком - без часов. Состояние («работает», «ждёт ответа») остаётся всегда.
 	fit := func() int {
@@ -1264,9 +1304,9 @@ func (m model) viewFooter() string {
 	case m.dialog != nil || m.starting:
 		help = ""
 	case m.running:
-		help = "↑↓ журнал · f к концу · F2 копировать · q остановить"
+		help = "↑↓ журнал · f к концу · F2 копировать · b в фон · q остановить"
 		if !m.follow && !m.logView.AtBottom() {
-			help = "Журнал не в конце · f к концу · F2 копировать · q остановить"
+			help = "Журнал не в конце · f к концу · F2 копировать · b в фон · q остановить"
 		}
 		if !m.stopAsked.IsZero() && time.Since(m.stopAsked) > 20*time.Second {
 			help += " · k снять процесс"

@@ -532,6 +532,11 @@ func (g *arcadeGame) comboFooterHint() string {
 	return ""
 }
 
+// expectsKonamiB - активен ли шаг ввода клавиши B/И в Konami-коде, чтобы не перехватить его отсоединением в фон.
+func (g *arcadeGame) expectsKonamiB(now time.Time) bool {
+	return g != nil && g.acceptsKonami(now) && g.konamiIdx < len(konamiSeq) && konamiSeq[g.konamiIdx] == "b"
+}
+
 // feedKonami - отслеживает Konami-код (↑↑↓↓←→←→ba / иф). Возвращает true при завершении кода.
 func (g *arcadeGame) feedKonami(msg tea.KeyMsg) bool {
 	if !g.acceptsKonami(time.Now()) {

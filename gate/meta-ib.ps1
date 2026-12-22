@@ -771,7 +771,18 @@ function Start-GateMetaIbBackgroundSync {
     if ($ConfigVersion) { $args.Add('-ConfigVersion'); $args.Add($ConfigVersion) }
     if ($Force) { $args.Add('-Force') }
     try {
-        [void](Start-Process -FilePath 'powershell.exe' -ArgumentList (Format-IbcmdArgLine $args.ToArray()) -WindowStyle Hidden)
+        $argLine = Format-IbcmdArgLine $args.ToArray()
+        if (Get-Command Start-GateProcess -CommandType Function -ErrorAction SilentlyContinue) {
+            $null = Start-GateProcess -FilePath 'powershell.exe' -ArgumentLine $argLine -Console
+        }
+        else {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo('powershell.exe', $argLine)
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+            $started = [Diagnostics.Process]::Start($psi)
+            if ($null -ne $started) { $started.Dispose() }
+        }
         return $true
     }
     catch {
