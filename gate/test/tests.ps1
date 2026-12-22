@@ -10882,6 +10882,118 @@ function Invoke-Delivery {
         }
     },
     @{
+        Name = 'gate-final-deploy-cancel'
+        Text = 'выход до выбора имени базы возвращает управление меню без занятых файлов и отметок'
+        Run = {
+            param($Name)
+            $share = Join-Path $workRoot ($Name + '-share')
+            $null = [IO.Directory]::CreateDirectory($share)
+            $sb = New-GitSandbox $Name -Extra @{ ProdBase = ''; PublishOperations = $false; RunProgressToGit = $false; GateExchangeDir = $share; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+            $menu = @'
+param($UiChannel, $Share)
+& (Join-Path $PSScriptRoot 'deploy.ps1') -GitExport -UiChannel $UiChannel
+if ($LASTEXITCODE -ne 0) { exit 3 }
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'probe.ps1') -Share $Share
+exit $LASTEXITCODE
+'@
+            $probe = @'
+param($Share)
+$ErrorActionPreference = 'Stop'
+if (Get-ChildItem (Join-Path $PSScriptRoot 'deploy') -Filter 'active-run.*.pid') { exit 4 }
+foreach ($path in (Join-Path $PSScriptRoot 'deploy\run.lock'), (Join-Path $Share 'transfer.lock')) {
+    $guard = [IO.File]::Open($path, 'Open', 'ReadWrite', 'None')
+    $guard.Dispose()
+}
+exit 0
+'@
+            [IO.File]::WriteAllText((Join-Path $sb 'menu.ps1'), $menu, $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $sb 'probe.ps1'), $probe, $utf8Bom)
+            $r = Invoke-Script -Sandbox $sb -Script 'menu.ps1' -Arguments ('-Share "{0}"' -f $share) -Com (New-ComState) -Answers @(@{ Kind = 'text'; Header = 'Имя рабочей базы'; Cancel = $true })
+            Check ($r.ExitCode -eq 0) "Занятая операция после отмены. Код $($r.ExitCode)"
+            Check (@($r.Calls).Count -eq 0) 'Отмена дошла до вызова 1С'
+        }
+    },
+    @{
+        Name = 'gate-final-dump-busy'
+        Text = 'занятый конфигуратор и файл не найден не означают, что расширения нет'
+        Run = {
+            param($Name)
+            . (Join-Path $ciRoot 'common.ps1')
+            foreach ($file in 'deploy.ps1','run.ps1') {
+                $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot $file), [ref]$null, [ref]$null)
+                $wanted = @('Test-DesignerBusy','Update-DumpDir','Invoke-ExtensionDumps')
+                foreach ($node in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted}, $true)) {
+                    . ([scriptblock]::Create($node.Extent.Text))
+                }
+            }
+            $baselineDir = Join-Path $workRoot $Name
+            $knownExtensions = @('Проба')
+            $script:KnownExtensionHashes = @{}
+            $kitItems = @()
+            $timeoutLoadSec = 60
+            $cache = Join-Path $baselineDir 'dump\Проба'
+            $null = [IO.Directory]::CreateDirectory($cache)
+            $marker = Join-Path $cache 'ConfigDumpInfo.xml'
+            function Invoke-Designer {
+                $lines = @('Ошибка блокировки информационной базы для конфигурирования','Расширение конфигурации Проба не найдено')
+                return [pscustomobject]@{ ExitCode = 1; TimedOut = $false; Lines = $lines; Text = ($lines -join ' ') }
+            }
+            [IO.File]::WriteAllText($marker,'old')
+            $one = Update-DumpDir -BaseName 'erp_temp_test' -Extension 'Проба' -Dir $cache
+            Check ($one.Busy -and -not $one.Absent -and (Test-Path -LiteralPath $marker)) 'Экспорт Git удалил кэш или вернул отсутствие'
+            $null = [IO.Directory]::CreateDirectory($cache)
+            [IO.File]::WriteAllText($marker,'old')
+            $all = Invoke-ExtensionDumps
+            Check ($all.Problems.Count -eq 1 -and (Test-Path -LiteralPath $marker)) 'Обычный прогон потерял кэш или пропустил ошибку'
+        }
+    },
+    @{
+        Name = 'gate-final-crash-guards'
+        Text = 'обе блокировки удерживаются до остановки фоновой проверки и снимка при аварии'
+        Run = {
+            param($Name)
+            $share = Join-Path $workRoot ($Name + '-share')
+            $null = [IO.Directory]::CreateDirectory($share)
+            $sb = New-GitSandbox $Name -Extra @{ GateExchangeDir = $share; GateExchangeBase = 'erp_temp_test'; GateExchangeServers = @('fake') }
+            $file = Join-Path $sb 'run.ps1'
+            $body = [IO.File]::ReadAllText($file)
+            $fault = @'
+foreach ($task in 'BackgroundCheck','CheckedStateTask') {
+    $p = [pscustomobject]@{ HasExited = $false; StopRequested = $false; Name = $task }
+    $p | Add-Member ScriptMethod Kill { $this.StopRequested = $true }
+    $p | Add-Member ScriptMethod WaitForExit {
+        if (-not $this.StopRequested) { throw 'нет команды завершения' }
+        foreach ($path in (Join-Path $deployRoot 'run.lock'), (Join-Path $exchangeDir 'transfer.lock')) {
+            try {
+                $guard = [IO.File]::Open($path, 'Open', 'ReadWrite', 'None')
+                $guard.Dispose()
+                throw 'блокировка отпущена раньше времени'
+            } catch [IO.IOException] { }
+        }
+        [IO.File]::WriteAllText((Join-Path $Root ($this.Name + '.waited')), 'held')
+        $this.HasExited = $true
+    }
+    Set-Variable -Name $task -Scope Script -Value ([pscustomobject]@{ Process = $p })
+}
+throw 'проверка аварийного выхода'
+'@
+            $hook = '$markerProc.StartTime.ToString(''o'')), $Utf8Bom)'
+            $idx = $body.IndexOf($hook)
+            Check ($idx -gt 0) 'Нет установки отметки прогона'
+            $idx = $body.IndexOf([Environment]::NewLine + '}', $idx) + [Environment]::NewLine.Length + 1
+            [IO.File]::WriteAllText($file, $body.Insert($idx, [Environment]::NewLine + $fault + [Environment]::NewLine), $utf8Bom)
+            $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Com (New-ComState)
+            Check ($r.ExitCode -eq 1 -and ($r.Output -join ' ') -match 'проверка аварийного выхода') 'Авария не воспроизведена'
+            foreach ($task in 'BackgroundCheck','CheckedStateTask') {
+                Check (Test-Path -LiteralPath (Join-Path $sb ($task + '.waited'))) "Нет ожидания $task при двух блокировках"
+            }
+            foreach ($path in (Join-Path $sb 'deploy\run.lock'), (Join-Path $share 'transfer.lock')) {
+                $guard = [IO.File]::Open($path, 'Open', 'ReadWrite', 'None')
+                $guard.Dispose()
+            }
+        }
+    },
+    @{
         Name = 'gate-complete-delivery-lock'
         Text = 'приёмка не обращается к базе и Git при занятой локальной либо общей блокировке'
         Run = {
@@ -11388,6 +11500,7 @@ try {
 
             # Проверка таймаута через AST-загрузку функций: кэш не удаляется, Get-UtCatalogs и Get-UtCheckIgnorePattern пропускают расширение из UtDumpFailed.
             $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ciRoot 'run.ps1'), [ref]$null, [ref]$null)
+            . (Join-Path $ciRoot 'common.ps1')
             $wanted = @('Invoke-UtDump', 'Invoke-UtPrepare', 'Get-UtCatalogs', 'Invoke-UtStep', 'Get-UtCheckIgnorePattern', 'Test-DesignerBusy')
             $defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $wanted -contains $n.Name }, $false))
             foreach ($fn in $defs) { . ([scriptblock]::Create($fn.Extent.Text)) }

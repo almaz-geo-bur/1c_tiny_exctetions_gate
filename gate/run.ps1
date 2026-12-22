@@ -238,6 +238,16 @@ $script:StopRun = $false
 $script:UtDumpFailed = @{}
 $script:MaskValues = @()
 
+function Stop-RunGuardedChild {
+    param($Child)
+    if ($null -eq $Child) { return }
+    # Сохраняем обе блокировки, пока завершается именно запущенный нами процесс.
+    try {
+        if (-not $Child.HasExited) { $Child.Kill() }
+    } catch { }
+    finally { try { $null = $Child.WaitForExit() } catch { } }
+}
+
 function Clear-ActiveRunMarker {
     if ($script:ActiveRunMarker -and (Test-Path -LiteralPath $script:ActiveRunMarker)) {
         Remove-Item -LiteralPath $script:ActiveRunMarker -Force -ErrorAction SilentlyContinue
@@ -267,9 +277,10 @@ trap {
     if ($hasUiTrap) { Write-UiStyled -Text ("Остановлено: {0}" -f $reason) -Color 'Red' -Style 'bad-bold' }
     else { Write-Host ("Остановлено: {0}" -f $reason) -ForegroundColor Red }
     # Проверка конфигурации, запущенная параллельно (ParallelCheckConfig), не должна пережить скрипт.
-    Clear-ActiveRunMarker
-    if ($null -ne $script:BackgroundCheck) { try { Stop-Process -Id $script:BackgroundCheck.Process.Id -Force -ErrorAction Stop } catch { } }
-    if ($null -ne $script:CheckedStateTask -and $null -ne $script:CheckedStateTask.Process -and -not $script:CheckedStateTask.Process.HasExited) { try { Stop-Process -Id $script:CheckedStateTask.Process.Id -Force -ErrorAction Stop } catch { } }
+    try {
+        if ($null -ne $script:BackgroundCheck) { Stop-RunGuardedChild $script:BackgroundCheck.Process }
+        if ($null -ne $script:CheckedStateTask) { Stop-RunGuardedChild $script:CheckedStateTask.Process }
+    } finally { Clear-ActiveRunMarker }
     if ([string]$_.FullyQualifiedErrorId -ne [string]$_.Exception.Message -and $null -ne $_.InvocationInfo) {
         $posLine = "  {0}" -f ($_.InvocationInfo.PositionMessage -split "`r?`n")[0]
         if ($hasUiTrap) { Write-UiStyled -Text $posLine -Color 'DarkGray' } else { Write-Host $posLine -ForegroundColor DarkGray }
@@ -1929,7 +1940,7 @@ function Invoke-ExtensionDumps {
         }
         if ($result.ExitCode -ne 0) {
             $logText = (@($result.Lines | Where-Object { $_ }) -join ' ')
-            if ($logText -match 'не найден') {
+            if (-not (Test-DesignerBusy $result.Lines) -and (Test-GateExtensionMissing $result $extension)) {
                 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
                 continue
             }
@@ -4504,10 +4515,6 @@ function Invoke-UtDump {
     # ** Хлебников С.Ю. 20261202 Выгрузить тестовое расширение тестовой базы в файлы: повторно - через -update
     # (при ошибке - заново целиком в отдельный журнал; при занятом конфигураторе или таймауте кэш не трогаем). Missing - расширения в базе нет.
     param([string]$Extension, [string]$Dir, [string]$LogName)
-    # Сообщения о ненайденном файле или другом расширении не разрешают загрузку.
-    $namePattern = '["«'']?' + [regex]::Escape($Extension) + '["»'']?'
-    $extPattern = 'расширение(?:\s+конфигурации)?(?:\s+с\s+именем)?\s+' + $namePattern
-    $missingPattern = '^\s*(?:' + $extPattern + '\s+не найдено|не найдено\s+' + $extPattern + ')[.!]?\s*$'
     $hasDump = Test-Path -LiteralPath (Join-Path $Dir 'ConfigDumpInfo.xml')
     if (-not $hasDump) {
         if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
@@ -4520,7 +4527,7 @@ function Invoke-UtDump {
     $text = (@($result.Lines | Where-Object { $_ }) -join ' ')
     $ok = ($result.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Dir 'Configuration.xml')))
     $busy = (-not $ok -and -not $result.TimedOut -and (Test-DesignerBusy $result.Lines))
-    $missing = (-not $ok -and -not $busy -and -not $result.TimedOut -and [bool]($result.Lines -match $missingPattern))
+    $missing = (-not $busy -and (Test-GateExtensionMissing $result $Extension))
     if (-not $ok -and $hasDump -and -not $missing -and -not $busy -and -not $result.TimedOut) {
         Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Path $Dir -Force | Out-Null
@@ -4530,7 +4537,7 @@ function Invoke-UtDump {
         $text = (@($result.Lines | Where-Object { $_ }) -join ' ')
         $ok = ($result.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Dir 'Configuration.xml')))
         $busy = (-not $ok -and -not $result.TimedOut -and (Test-DesignerBusy $result.Lines))
-        $missing = (-not $ok -and -not $busy -and -not $result.TimedOut -and [bool]($result.Lines -match $missingPattern))
+        $missing = (-not $busy -and (Test-GateExtensionMissing $result $Extension))
     }
     if (-not $ok -and ($missing -or (-not $busy -and -not $result.TimedOut))) {
         Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
@@ -9807,7 +9814,7 @@ function Stop-CheckedStateSnapshot {
     if ($null -eq $script:CheckedStateTask) { return }
     $proc = $script:CheckedStateTask.Process
     if ($null -ne $proc) {
-        if (-not $proc.HasExited) { try { $proc.Kill() } catch { } }
+        Stop-RunGuardedChild $proc
         try { $null = $UiStopState.Children.Remove($proc); $proc.Dispose() } catch { }
     }
     $script:CheckedStateTask = $null

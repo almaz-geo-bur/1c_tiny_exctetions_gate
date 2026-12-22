@@ -327,6 +327,16 @@ public static class GateNativeProcess {
     }
 }
 
+function Test-GateExtensionMissing {
+    param($Result, [string]$Extension)
+    if ($Result.ExitCode -eq 0 -or $Result.TimedOut -or -not $Extension) { return $false }
+    # Сообщения о ненайденном файле или другом расширении не разрешают загрузку.
+    $namePattern = '["«'']?' + [regex]::Escape($Extension) + '["»'']?'
+    $extPattern = 'расширение(?:\s+конфигурации)?(?:\s+с\s+именем)?\s+' + $namePattern
+    $missingPattern = '^\s*(?:' + $extPattern + '\s+не найдено|не найдено\s+' + $extPattern + ')[.!]?\s*$'
+    return [bool]($Result.Lines -match $missingPattern)
+}
+
 function Find-GateLocalActiveOperation {
     param([string]$RunsRoot, [string]$DeployRoot = '', [int[]]$ExcludePids = @($PID))
     $markerRoots = New-Object System.Collections.Generic.List[string]

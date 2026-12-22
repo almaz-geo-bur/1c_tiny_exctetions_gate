@@ -1253,6 +1253,8 @@ if ($GitWarnSessions) {
 . (Join-Path $Root 'operations.ps1')
 $script:GateOperation = $OperationContext
 if ($script:GateOperation) { $childConfig['ParentOperationId'] = [IO.Path]::GetFileName($script:GateOperation.Dir) }
+# В том числе ранний выход до выбора базы и возврат в живой процесс меню.
+try {
 if (-not $OperationContext -and -not $NsiCleanup) {
     $kind = 'Deploy'
     foreach ($flag in $operationModes) {
@@ -1673,14 +1675,15 @@ function Update-DumpDir {
         $result = Invoke-Designer -BaseName $BaseName -Command @('/DumpConfigToFiles', ('"{0}"' -f $dir), '-Extension', $Extension) `
             -LogName $logName -TimeoutSec $timeoutLoadSec -Title ("Выгрузить {0} из {1} целиком" -f $Extension, $BaseName)
     }
-    $absent = ($result.ExitCode -ne 0 -and $result.Text -match 'не найден')
+    $busy = Test-DesignerBusy $result.Lines
+    $absent = (-not $busy -and (Test-GateExtensionMissing $result $Extension))
     if ($absent -and (Test-Path -LiteralPath $dir)) { Remove-Item -LiteralPath $dir -Recurse -Force }
     return [pscustomobject]@{
         Ok     = ($result.ExitCode -eq 0)
         Absent = $absent
         Dir    = $dir
         Detail = $result.Text
-        Busy   = (Test-DesignerBusy $result.Lines)
+        Busy   = $busy
     }
 }
 
@@ -9296,39 +9299,32 @@ function Set-GitLoaded {
     }
 }
 
-# При выключенном журнале нет внешнего вызова с OperationContext.
-# Процесс меню живёт дольше операции, поэтому снимаем свою отметку при любом выходе.
-if ($Delivery -or $ErpUpdateTemp -or $ErpUpdateProd) {
-    try {
-        if ($Delivery) {
-            # Приёмка поставок (раздел 5.26): свой файл, подключается точкой - пользуется функциями git этого скрипта.
-            if (-not $DeliveryUnattended -and -not (Test-UiCanAsk)) { throw 'приёмку поставок с вопросами - из консоли или ci.exe; без человека - deploy.ps1 -Delivery -DeliveryUnattended' }
-            . (Join-Path $Root 'github.ps1')
-            . (Join-Path $Root 'delivery.ps1')
-            $deliveryCode = Invoke-Delivery -Unattended:$DeliveryUnattended -OnlyId $DeliveryId
-            Set-DeployReportResult $(if ($deliveryCode -ne 0) { 'failed' } else { 'completed' })
-            exit $deliveryCode
-        }
+if ($Delivery) {
+    # Приёмка поставок (раздел 5.26): свой файл, подключается точкой - пользуется функциями git этого скрипта.
+    if (-not $DeliveryUnattended -and -not (Test-UiCanAsk)) { throw 'приёмку поставок с вопросами - из консоли или ci.exe; без человека - deploy.ps1 -Delivery -DeliveryUnattended' }
+    . (Join-Path $Root 'github.ps1')
+    . (Join-Path $Root 'delivery.ps1')
+    $deliveryCode = Invoke-Delivery -Unattended:$DeliveryUnattended -OnlyId $DeliveryId
+    Set-DeployReportResult $(if ($deliveryCode -ne 0) { 'failed' } else { 'completed' })
+    exit $deliveryCode
+}
 
-        if ($ErpUpdateTemp -and $ErpUpdateProd) { throw '-ErpUpdateTemp и -ErpUpdateProd вместе не задаются' }
-        if ($ErpUpdateTemp -or $ErpUpdateProd) {
-            if (-not $ErpUpdateUnattended -and -not (Test-UiCanAsk)) { throw 'обновление типовой конфигурации запускается из консоли или ci.exe (без человека - с ключом -ErpUpdateUnattended)' }
-            . (Join-Path $Root 'github.ps1')
-            . (Join-Path $Root 'erp-update.ps1')
-            try { $deployGuard = [IO.File]::Open((Join-Path $deployRoot 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
-            catch { throw 'Каталог обновлений занят или недоступен. Обновление ERP не начато.' }
-            $erpGuard = $null
-            try {
-                $erpGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
-                if (Test-Path -LiteralPath (Join-Path $deployRoot 'prepared.json')) { throw 'Сначала завершите или отмените подготовленное обновление.' }
-                $erpCode = if ($ErpUpdateTemp) { Invoke-ErpUpdateTemp -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended } else { Invoke-ErpUpdateProd -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended }
-            }
-            finally { if ($null -ne $erpGuard) { $erpGuard.Dispose() }; $deployGuard.Dispose() }
-            Set-DeployReportResult $(if ($erpCode -ne 0) { 'failed' } else { 'completed' })
-            exit $erpCode
-        }
+if ($ErpUpdateTemp -and $ErpUpdateProd) { throw '-ErpUpdateTemp и -ErpUpdateProd вместе не задаются' }
+if ($ErpUpdateTemp -or $ErpUpdateProd) {
+    if (-not $ErpUpdateUnattended -and -not (Test-UiCanAsk)) { throw 'обновление типовой конфигурации запускается из консоли или ci.exe (без человека - с ключом -ErpUpdateUnattended)' }
+    . (Join-Path $Root 'github.ps1')
+    . (Join-Path $Root 'erp-update.ps1')
+    try { $deployGuard = [IO.File]::Open((Join-Path $deployRoot 'deploy.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { throw 'Каталог обновлений занят или недоступен. Обновление ERP не начато.' }
+    $erpGuard = $null
+    try {
+        $erpGuard = Enter-GateTransfer (Get-GateExchangeDir $cfg)
+        if (Test-Path -LiteralPath (Join-Path $deployRoot 'prepared.json')) { throw 'Сначала завершите или отмените подготовленное обновление.' }
+        $erpCode = if ($ErpUpdateTemp) { Invoke-ErpUpdateTemp -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended } else { Invoke-ErpUpdateProd -KitName $ErpUpdateKit -Unattended:$ErpUpdateUnattended }
     }
-    finally { Clear-ActiveDeployMarker }
+    finally { if ($null -ne $erpGuard) { $erpGuard.Dispose() }; $deployGuard.Dispose() }
+    Set-DeployReportResult $(if ($erpCode -ne 0) { 'failed' } else { 'completed' })
+    exit $erpCode
 }
 
 if ($GitExport -or $GitImport -or $GitProd -or $GitTypical) {
@@ -11904,16 +11900,18 @@ foreach ($entry in @($selected | Where-Object { $mode -ne 'prepared' })) {
             -ProgressTitle ("Выгрузить {0} из {1} и {2}" -f $entry.Name, $script:ProdBase, $script:TempBase))
 
         $pRes = $pairRes[0]
-        $pAbsent = ($pRes.ExitCode -ne 0 -and $pRes.Text -match 'не найден')
-        if ($pRes.ExitCode -ne 0 -and $pHasDump -and -not $pRes.TimedOut -and -not $pAbsent) {
+        $pBusy = Test-DesignerBusy $pRes.Lines
+        $pAbsent = (-not $pBusy -and (Test-GateExtensionMissing $pRes $entry.Name))
+        if ($pRes.ExitCode -ne 0 -and $pHasDump -and -not $pRes.TimedOut -and -not $pBusy -and -not $pAbsent) {
             $prodDump = Update-Mirror -BaseName $script:ProdBase -Extension $entry.Name
         } else {
             if ($pAbsent -and (Test-Path -LiteralPath $entry.ProdDir)) { Remove-Item -LiteralPath $entry.ProdDir -Recurse -Force }
             $prodDump = [pscustomobject]@{ Ok = ($pRes.ExitCode -eq 0); Absent = $pAbsent; Dir = $entry.ProdDir; Detail = $pRes.Text }
         }
         $tRes = $pairRes[1]
-        $tAbsent = ($tRes.ExitCode -ne 0 -and $tRes.Text -match 'не найден')
-        if ($tRes.ExitCode -ne 0 -and $tHasDump -and -not $tRes.TimedOut -and -not $tAbsent) {
+        $tBusy = Test-DesignerBusy $tRes.Lines
+        $tAbsent = (-not $tBusy -and (Test-GateExtensionMissing $tRes $entry.Name))
+        if ($tRes.ExitCode -ne 0 -and $tHasDump -and -not $tRes.TimedOut -and -not $tBusy -and -not $tAbsent) {
             $tempDump = Update-Mirror -BaseName $script:TempBase -Extension $entry.Name
         } else {
             if ($tAbsent -and (Test-Path -LiteralPath $entry.TempDir)) { Remove-Item -LiteralPath $entry.TempDir -Recurse -Force }
@@ -13704,3 +13702,5 @@ finally {
 }
 } while ($false)
 if ($UiStopState.Stopping) { throw [OperationCanceledException]::new('остановлено из интерфейса ci.exe') }
+}
+finally { Clear-ActiveDeployMarker }
