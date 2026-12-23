@@ -415,7 +415,7 @@ foreach ($mode in @('kit', 'asis')) {
 # ** Хлебников С.Ю. 20261223 конец
 
 # ** Хлебников С.Ю. 20261223 Равенство новой пары не должно скрывать уже случившееся расхождение.
-foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted')) {
+foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted', 'accepted')) {
     @{
         Name = "gate-snapshot-version-before-$sourceCase"
         Text = 'проверка до загрузки сохраняет прошлый эталон при расхождении или нестабильном входе'
@@ -445,6 +445,26 @@ foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted')) {
             Check-Step $r 'Самопроверка до загрузки' 'WARN'
             Check ([IO.File]::ReadAllText($reference, $utf8) -ceq $original) 'перезаписан снимок исходного состояния'
             Check ([IO.File]::ReadAllText($norm, $utf8).Trim() -ceq '[ОК] эталон') 'перезаписан эталон самопроверки'
+            if ($Name.EndsWith('-accepted')) {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir | Out-Null
+                Check ($LASTEXITCODE -eq 0) 'проверенное изменение не принято'
+                Reset-FakeState $sb
+                $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $afterTasks; fingerprint = 'повтор' })
+                }
+                Check-Common $repeat
+                # Принято только изменение содержимого. Предупреждение старой цепочки остаётся до нового полного прогона.
+                Check-Verdict $repeat 'YELLOW' 2
+                Check-Step $repeat 'Самопроверка до загрузки' 'WARN'
+                Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
+                Check ([IO.File]::ReadAllText($reference, $utf8).Contains('Количество=9')) 'после повторной проверки потеряно принятое изменение'
+                Reset-FakeState $sb
+                $fresh = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
+                Check-Common $fresh
+                Check-Verdict $fresh 'GREEN' 0
+                Check-Step $fresh 'Самопроверка до загрузки' 'OK'
+                Check-Step $fresh 'Самопроверка после загрузки' 'OK'
+            }
             if ($Name.EndsWith('-changed') -or $Name.EndsWith('-casing')) {
                 Check (Test-Path -LiteralPath (Join-Path $r.RunDir 'selfcheck-before.snapshots.diff.txt')) 'не сохранена разница исходного состояния'
             }
@@ -636,13 +656,13 @@ foreach ($mode in @('fresh', 'cached', 'interrupted')) {
     }
 }
 
-foreach ($defect in @('missing', 'incomplete')) {
+foreach ($defect in @('missing', 'incomplete', 'after')) {
     @{
         Name = "gate-snapshot-version-resume-$defect"
         Text = 'потерянный или повреждённый файл полного замера при продолжении не даёт перейти на старый эталон'
         Run = {
             param($Name)
-            $sb = New-Sandbox $Name
+            $sb = if ($Name.EndsWith('-after')) { New-Sandbox $Name -Config $unitConfig } else { New-Sandbox $Name }
             $root = Join-Path $sb 'baseline\erp_temp_test'
             [void][IO.Directory]::CreateDirectory($root)
             $norm = Join-Path $root 'selfcheck.norm.txt'
@@ -653,9 +673,25 @@ foreach ($defect in @('missing', 'incomplete')) {
             $before = New-ExchangeTasks 'Количество=1'
             $after = New-ExchangeTasks 'Количество=2'
             $fake = @{ selfcheck = @(@{ tasks = $before }, @{ tasks = $after; fingerprint = 'после' }) }
+            if ($Name.EndsWith('-after')) { $fake.unittests = @($unitAllOk); $fake.absent = @('Тесты') }
             $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
             Check-Common $r
             Check-Verdict $r 'YELLOW' 2
+            if ($Name.EndsWith('-after')) {
+                Rename-Item -LiteralPath (Join-Path $r.RunDir 'verdict.json') -NewName 'interrupted.json'
+                $steps = Join-Path $r.RunDir 'steps.jsonl'
+                $remaining = @([IO.File]::ReadAllLines($steps, $utf8) | Where-Object { ($_ | ConvertFrom-Json).name -ne 'Самопроверка после загрузки' })
+                [IO.File]::WriteAllLines($steps, [string[]]$remaining, $utf8Bom)
+                Reset-FakeState $sb
+                $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep unittests -OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ fingerprint = 'проверка' }); unittests = @($unitAllOk)
+                }
+                Check-Common $repeat
+                Check-Verdict $repeat 'YELLOW' 2
+                Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
+                Check ([IO.File]::ReadAllText($snap, $utf8) -ceq $original) 'перезаписан снимок при потере предупреждения'
+                return
+            }
             $sample = Join-Path $r.RunDir 'selfcheck-before.snapshots.txt'
             if ($Name.EndsWith('-missing')) {
                 Rename-Item -LiteralPath $sample -NewName 'sample-missing.txt'

@@ -12038,6 +12038,7 @@ else { Set-PhaseState 'dumps' 'skipped' }
 # При продолжении прогона Restore-Phase переносит selfcheck-before* и статус этого шага.
 $beforeResults = @($script:Steps | Where-Object { $_.name -eq 'Самопроверка до загрузки' })
 $beforeMissing = $kitItems.Count -gt 0 -and -not $selfCheckOff -and $beforeResults.Count -ne 1
+# Принятие нового содержимого не отменяет предупреждение старого прогона. Нужен новый полный прогон.
 $beforeUnreliable = $beforeMissing -or @($beforeResults | Where-Object { $_.status -ne 'OK' }).Count -gt 0
 $snapshotSource = $selfCheckSnapshotsFile
 $recordSource = $selfCheckReferenceFile
@@ -12086,6 +12087,13 @@ $script:StepPhase = 'selfcheck'
 $selfCheckState = 'done'
 if (Restore-Phase 'selfcheck') {
     $selfCheckState = ''
+    # ** Хлебников С.Ю. 20261223 Потеря строки steps.jsonl не превращает предупреждение в успешный итог.
+    $afterResults = @($script:Steps | Where-Object { $_.phase -eq 'selfcheck' -and $_.name -eq $afterName })
+    if ($script:RunState.phases['selfcheck'].state -eq 'done' -and
+        ($afterResults.Count -ne 1 -or $afterResults[0].status -notin @('OK', 'WARN', 'FAIL', 'SKIP'))) {
+        Add-StepResult -Name $afterName -Status 'WARN' -Detail 'Нет единственного подтверждённого результата самопроверки. Повторите самопроверку.'
+    }
+    # ** Хлебников С.Ю. 20261223 конец
     if ($beforeMissing -or $beforeFilesInvalid -or ($script:RunState.afterStamp -and $script:RunState.afterStamp -cne (Get-SelfCheckSampleStamp $RunDir 'after'))) {
         Add-StepResult -Name 'Проверка файлов самопроверки' -Status 'WARN' -Detail 'Файлы полного замера утрачены или изменены. Нужен новый замер.'
     }
