@@ -371,7 +371,7 @@ function Test-LegacyModalContent {
     if ($Text -match 'Таймаут, обнаружен модальный диалог: (?!modal-dialog/blocked)') { return $true }
     # Список окон клиента имеет свой префикс. Признаки отсутствия окна и новый
     # фиксированный код не должны захватывать следующую запись журнала тестов.
-    if ($Text -match 'окна клиента: (?!видимых окон у клиента нет|окна перечислить не удалось|modal-dialog/blocked)') { return $true }
+    if ($Text -match 'окна клиента: (?!видимых окон у клиента нет|окна перечислить не удалось|modal-dialog/blocked|client-window/detected)') { return $true }
     # Describe видимых окон записывал заголовок в прямых кавычках и размеры.
     # В старой очереди название клиента или часть подписи уже заменены маской.
     if ($Text -match '(?:"|\\u0022|\*{3}) \[[^\r\n]{0,256}, -?\d+x-?\d+\]') { return $true }
@@ -387,15 +387,31 @@ function Test-LegacyModalContent {
     # У обычного сообщения об окне после заголовка нет класса. В самом
     # заголовке бывают вложенные кавычки, например название документа.
     $class = '\((?!\d+(?:[.,]\d+)?[ \t]+(?:с|сек|мин|мс)\))[^\r\n()]{1,256}\)'
-    # Завершающая кавычка ограничивает запись. Внутренние пары относятся
-    # к названию, следующая самостоятельная цитата относится уже к другому полю.
-    $caption = '«(?:[^«»\r\n]|«[^«»\r\n]*»){0,4096}?'
+    # Заголовок мог оборваться посреди вложенной цитаты. При неоднозначной
+    # границе оставляем запись на месте. Не захватываем следующую цитату.
+    if ($normalized -match ($label + '[ \t]+«[^»\r\n]*«')) { return $true }
+    if ($normalized -match '» \([^\r\n()]{1,256}\):') { return $true }
+    $caption = '«[^»\r\n]{0,4096}?'
     return $normalized -match ($label + '[ \t]+' + $caption + '(?:» ' + $class + '|\*{3})')
 }
 
 function Get-ShortModalReport {
     # В ответе остаются только сформированный гейтом заголовок и решение из verdict.json.
     param([string]$Dir, [string]$Title)
+    if ([IO.File]::Exists((Join-Path $Dir 'operation.json'))) {
+        $outcome = 'не подтверждён'
+        try {
+            $resultText = Read-TextFile (Join-Path $Dir 'result.json')
+            $value = Get-JsonText ($resultText | ConvertFrom-Json) 'outcome'
+            $known = @('completed','blocked','cancelled','failed','broken','preparation-cancelled','prepared','unchanged',
+                'kept-after-failed-checks','rolled-back','updated','rollback-failed','actions-failed')
+            if ($value -cin $known) { $outcome = $value }
+        }
+        catch { }
+        # В старой операции состояние блокировок доступно только в свободном
+        # тексте. Даже успешный исход не доказывает снятие запретов.
+        return "$Title · Исход операции $outcome. Краткий отчёт не подтверждает открытие входа и снятие запрета регламентных заданий. Подробности сохранены локально."
+    }
     $decision = ''
     try {
         $raw = Read-TextFile (Join-Path $Dir 'verdict.json')
@@ -534,6 +550,11 @@ function Publish-RunFiles {
     }
     $secrets = Get-PublishSecrets -Settings $Settings -Token $Token
     $list = Get-RunFileList -Dir $Dir -Id $id -Secrets $secrets
+    # Не подменяем прежний результат очищенной копией. Без исходного
+    # verdict.json принимающая сторона не сможет проверить комплект.
+    if ($list.Skipped -match '^verdict\.json: диагностика окна') {
+        throw 'В прежнем verdict.json есть содержимое окна. Файл остаётся локально. Нужен новый прогон с безопасной диагностикой.'
+    }
     $readme = [pscustomobject]@{ Path = ('runs/{0}/README.md' -f $id); Bytes = (New-RunFilesReadme -Dir $Dir -Id $id -Kind $Kind -List $list -Secrets $secrets) }
     $result = [pscustomobject]@{ Url = (Get-RunFilesUrl -Repo $Repo -Branch $Branch -Id $id); Changed = 0; Skipped = $list.Skipped.Count; Secrets = $list.Secrets }
     $blobCache = @{}

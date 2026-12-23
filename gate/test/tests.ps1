@@ -5607,6 +5607,33 @@ exit 0
                 $short = New-PublishPacket $dir 'final' '' '' @()
                 Check ($short.body.Contains($decision) -and $short.body -notmatch 'PII-MODAL|BUSINESS-MODAL') 'В кратком отчёте нужно сохранить решение по комплекту без текста окна'
             }
+            $cut = 'окно «Документ «PII-MODAL» (#32770): BUSINESS-MODAL'
+            [IO.File]::WriteAllText((Join-Path $dir 'summary.txt'), $cut, $utf8Bom)
+            $list = Get-RunFileList $dir '20000102-010203' @()
+            Check (@($list.Files | Where-Object Path -like '*/summary.txt').Count -eq 0) 'Обрезанный заголовок оказался в файлах отчёта'
+            $short = New-PublishPacket $dir 'final' '' '' @()
+            Check ($short.body -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Обрезанный заголовок попал в новый пакет'
+            $op = New-Item -ItemType Directory -Path (Join-Path $sb 'old-operation')
+            [IO.File]::WriteAllText((Join-Path $op.FullName 'operation.json'), '{"operation":"deploy"}', $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $op.FullName 'result.json'), '{"outcome":"failed"}', $utf8Bom)
+            [IO.File]::WriteAllText((Join-Path $op.FullName 'summary.txt'), ($cut + ' Блокировка начала сеансов: снятие не подтверждено.'), $utf8Bom)
+            $status = Get-ShortModalReport $op.FullName 'deploy'
+            Check ($status -match 'failed' -and $status -match 'вход' -and $status -match 'регламентных заданий' -and $status -notmatch 'PII-MODAL|BUSINESS-MODAL|решение по комплекту') 'Потерян исход операции или предупреждение о блокировках'
+            [IO.File]::WriteAllText((Join-Path $op.FullName 'result.json'), '{"outcome":"rollback-failed"}', $utf8Bom)
+            Check ((Get-ShortModalReport $op.FullName 'rollback') -match 'rollback-failed') 'Утерян исход отката'
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'run.ps1'), [ref]$null, [ref]$null)
+            $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Save-ProcessWindows' }, $true)
+            . ([scriptblock]::Create($fn.Extent.Text))
+            function Initialize-WinApi { return $false }
+            function Get-GateWindowDescriptions { return '"PII-MODAL" [#32770, 400x200]' }
+            $windows = @(Save-ProcessWindows -ProcessId 1 -FilePrefix (Join-Path $dir 'client'))
+            Check ($windows.Count -eq 1 -and $windows[0] -eq 'client-window/detected') 'В шаге должно быть только обозначение видимого окна'
+            $localText = Read-TextFile (Join-Path $dir 'client_windows.txt')
+            Check ($localText -match 'PII-MODAL') 'Список видимых окон не сохранён локально'
+            $verdict['detail'] = 'Окна клиента: ' + ($windows -join ' | ')
+            [IO.File]::WriteAllText($verdictPath, ($verdict | ConvertTo-Json), $utf8Bom)
+            $list = Get-RunFileList $dir '20000102-010203' @()
+            Check (@($list.Files | Where-Object Path -like '*/verdict.json').Count -eq 1 -and @($list.Files | Where-Object Path -like '*/client_windows.txt').Count -eq 0) 'Для обмена нужен итог без списка окон'
             $state = Get-PublishState $dir
             $state['sentPart'] = 1
             $before = $env:CI_FAKE_HTTP
