@@ -2681,12 +2681,19 @@ function Compare-SelfCheckSnapshots {
     # Разница по изменённым снимкам пишется в DiffPath: строки, которые ушли («-») и появились («+»).
     # SnapshotMasks - регулярные выражения: что они находят в строке снимка, заменяется на «*» с обеих сторон
     # (дата создания сообщения обмена, идентификаторы, которые 1С создаёт заново при каждом проведении).
-    param($Current, [string]$ReferenceFile, [string]$DiffPath)
+    param($Current, [string]$ReferenceFile, [string]$DiffPath, [string]$HistoricalFile = '')
     # ** Хлебников С.Ю. 20261223 Изменение входа не должно уводить сравнение в «новый / пропавший».
     $invalid = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $versionChanges = New-Object System.Collections.Generic.List[string]
     $reference = Get-SelfCheckSnapshotIndex -Snapshots (Read-SelfCheckSnapshots $ReferenceFile) -Invalid $invalid
     $currentMap = Get-SelfCheckSnapshotIndex -Snapshots $Current -Invalid $invalid
+    if ($HistoricalFile -and $HistoricalFile -ne $ReferenceFile) {
+        # Образец мог смениться в «до», а в «после» снова выбран прежний объект.
+        $historical = Get-SelfCheckSnapshotIndex -Snapshots (Read-SelfCheckSnapshots $HistoricalFile) -Invalid $invalid
+        foreach ($key in $currentMap.Keys) {
+            if (-not $reference.ContainsKey($key) -and $historical.ContainsKey($key)) { $reference[$key] = $historical[$key] }
+        }
+    }
     # ** Хлебников С.Ю. 20261223 конец
     # По умолчанию - поля заголовка сообщения обмена: XML-снимок, который не разобрался (обрезан), ими не отличается.
     $masks = @(Get-Setting $cfg 'SnapshotMasks' @('(?<=<(?:\w+:)?(?:CreationDate|MessageNo|ReceivedNo|LastUpdate)>)[^<]*') | Where-Object { $_ })
@@ -12025,7 +12032,7 @@ else {
                 New-Item -ItemType Directory -Path $referenceCopyDir -Force | Out-Null
                 Copy-Item -LiteralPath $snapshotSource -Destination (Join-Path $referenceCopyDir 'selfcheck.snapshots.txt') -Force
             }
-            $snapshotComparison = Compare-SelfCheckSnapshots -Current $after.Snapshots -ReferenceFile $snapshotSource -DiffPath (Join-Path $RunDir 'selfcheck-after.snapshots.diff.txt')
+            $snapshotComparison = Compare-SelfCheckSnapshots -Current $after.Snapshots -ReferenceFile $snapshotSource -HistoricalFile $selfCheckSnapshotsFile -DiffPath (Join-Path $RunDir 'selfcheck-after.snapshots.diff.txt')
             $snapshotChanged = $snapshotComparison.Changed.Count
             if ($snapshotComparison.VersionChanges.Count -gt 0) {
                 $tail += ('; изменилась версия входа или формат ключа у {0} снимков, содержимое сопоставлено' -f $snapshotComparison.VersionChanges.Count)

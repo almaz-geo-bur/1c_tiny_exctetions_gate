@@ -256,6 +256,12 @@
         $diff3 = [IO.File]::ReadAllText($diff3Path, $utf8)
         Check ($diff3.Contains('Количество=9') -and $diff3.Contains('Количество=2')) 'в разнице нет изменившихся количеств'
 
+        $altFile = Join-Path $sb 'before-alternate.snapshots.txt'
+        $otherKey = $snapKey.Replace('11111111-', '88888888-')
+        [IO.File]::WriteAllLines($altFile, [string[]]@(('@@snap ' + $otherKey), '|Кол=5', '@@snap-end'), $Utf8Bom)
+        $restored = Compare-SelfCheckSnapshots -Current $editedV2 -ReferenceFile $altFile -HistoricalFile $refFile -DiffPath ''
+        Check ($restored.Changed.Count -eq 1 -and $restored.Added.Count -eq 0) 'при возврате исходной ссылки после выбора другой для «до» нужен контроль прежнего снимка'
+
         $caseKeyUpper = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAAE='
         $caseKeyLower = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAaE='
         $refCaseFile = Join-Path $sb 'refCase.snapshots.txt'
