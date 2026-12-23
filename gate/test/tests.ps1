@@ -11681,9 +11681,34 @@ $null = [IO.Directory]::CreateDirectory($deployDir)
 $rl = [IO.File]::Open((Join-Path $deployDir 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 $marker = Join-Path $deployDir ('active-run.{0}.pid' -f $PID)
 try {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    try { [Console]::OutputEncoding = $utf8NoBom } catch { }
     [IO.File]::WriteAllText($marker, ('GitImport|20261221-235500|{0}|{1}' -f $PID, (Get-Process -Id $PID).StartTime.ToString('o')), (New-Object System.Text.UTF8Encoding($true)))
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -OnNotGreen Keep' -f (Join-Path $Sb 'run.ps1')) -NoNewWindow -PassThru -Wait
-    exit $p.ExitCode
+    $childPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $childPsi.FileName = 'powershell.exe'
+    $childRunPath = (Join-Path $Sb 'run.ps1').Replace("'", "''")
+    $childPsi.Arguments = ('-NoProfile -ExecutionPolicy Bypass -Command "try {{ [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) }} catch {{ }}; try {{ & ''{0}'' -OnNotGreen Keep; exit $(if ($LASTEXITCODE) {{ $LASTEXITCODE }} else {{ 0 }}) }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"' -f $childRunPath)
+    $childPsi.WorkingDirectory = $Sb
+    $childPsi.UseShellExecute = $false
+    $childPsi.CreateNoWindow = $true
+    $childPsi.RedirectStandardInput = $true
+    $childPsi.RedirectStandardOutput = $true
+    $childPsi.RedirectStandardError = $true
+    $childPsi.StandardOutputEncoding = $utf8NoBom
+    $childPsi.StandardErrorEncoding = $utf8NoBom
+    $p = [Diagnostics.Process]::Start($childPsi)
+    try {
+        $p.StandardInput.Close()
+        $outT = $p.StandardOutput.ReadToEndAsync()
+        $errT = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch { }; throw 'дочерний run.ps1 не завершился за 45 с' }
+        $null = $outT.Wait(10000); $null = $errT.Wait(10000)
+        if ($outT.Result) { [Console]::Out.Write($outT.Result) }
+        if ($errT.Result) { [Console]::Error.Write($errT.Result) }
+        exit $p.ExitCode
+    } finally {
+        $p.Dispose()
+    }
 } finally {
     Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
     $rl.Dispose()
