@@ -2975,7 +2975,13 @@ function Assert-AcceptedSnapshotVersions {
         $prior = Read-SelfCheckSnapshots (Join-Path $directory 'selfcheck.snapshots.txt')
         $index = Get-SelfCheckSnapshotIndex -Snapshots $prior -Invalid $invalid
         foreach ($key in $index.Keys) {
-            if ($index[$key].Size) { $versioned[$key] = $index[$key].Size }
+            $length = $index[$key].Size
+            if (-not $length) { continue }
+            # В reference может лежать проверяемый замер «до». Он не заменяет размер из исходного эталона.
+            if ($versioned.ContainsKey($key) -and $versioned[$key] -ne $length) {
+                throw 'Источники сравнения расходятся в длине версии снимка. Эталоны не изменены.'
+            }
+            $versioned[$key] = $length
         }
     }
     $invalid.Clear()

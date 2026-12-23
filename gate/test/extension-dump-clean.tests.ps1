@@ -370,7 +370,7 @@
 # ** Хлебников С.Ю. 20261223 Проверяем итог запуска и файлы эталона через настоящий run.ps1 с подставной 1С.
 foreach ($mode in @('kit', 'asis')) {
     foreach ($case in @('legacy', 'changed', 'same', 'equal', 'unstable', 'error', 'suffix', 'repeat', 'substitute', 'remove', 'tail', 'truncated', 'uid', 'short')) {
-        if ($mode -eq 'kit' -and $case -in @('suffix', 'repeat', 'substitute', 'remove', 'tail', 'truncated', 'uid', 'short')) { continue }
+        if ($mode -eq 'kit' -and $case -in @('suffix', 'repeat', 'substitute', 'remove', 'tail', 'truncated', 'uid')) { continue }
         @{
             Name = "gate-snapshot-version-$mode-$case"
             Text = 'различия тела, сбой или смена версии во время чтения блокируют принятие эталона'
@@ -406,6 +406,13 @@ foreach ($mode in @('kit', 'asis')) {
                     $runArgs += (' -Kit "{0}" -FreshBefore' -f (Add-InboxFile $sb $cfeName))
                     $beforeTasks = New-ExchangeTasks ''
                     $beforeTasks[1].snapshots = @{ $prior = $oldBody }
+                    if ($scenario -eq 'short') {
+                        [void][IO.Directory]::CreateDirectory($root)
+                        [IO.File]::WriteAllLines($norm, [string[]]@('[ОК] эталон'), $utf8Bom)
+                        [IO.File]::WriteAllLines($reference, [string[]]@(('@@snap ' + $prior), ('|' + $oldBody), '@@snap-end'), $utf8Bom)
+                        # Оба новых замера укорочены одинаково относительно исходного эталона.
+                        $beforeTasks[1].snapshots = @{ $current = $oldBody }
+                    }
                     $fake.selfcheck += @{ tasks = $beforeTasks }
                 }
                 elseif ($scenario -ne 'error') {
@@ -426,6 +433,7 @@ foreach ($mode in @('kit', 'asis')) {
                 else {
                     Check-Verdict $r 'YELLOW' 2
                     Check-Step $r $step 'WARN'
+                    if ($withKit -and $scenario -eq 'short') { Check-Step $r 'Самопроверка до загрузки' 'WARN' }
                     if ($scenario -in @('suffix', 'repeat', 'substitute', 'remove', 'tail', 'truncated', 'uid', 'short')) {
                         if ($scenario -in @('substitute', 'remove')) {
                             # Файл меняется после первоначальной проверки и до первой записи эталона.
