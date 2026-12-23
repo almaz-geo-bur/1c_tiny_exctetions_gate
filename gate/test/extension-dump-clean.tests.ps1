@@ -1065,6 +1065,31 @@ foreach ($defect in @('state', 'stamp')) {
     }
 }
 @{
+    Name = 'gate-snapshot-version-truncated'
+    Text = 'часть журнала с сохранённым маркером, но пропавшей ошибкой не даёт подтвердить успех'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $file = Join-Path $sb 'run.ps1'
+        $code = [IO.File]::ReadAllText($file, $utf8)
+        $where = $code.IndexOf('# Журнал и записи собираются из частей всех сеансов.')
+        Check ($where -ge 0) 'не найдено место итогового чтения журнала'
+        $alter = '$last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; [IO.File]::WriteAllText($last.FullName, "@@journal", $Utf8Bom)'
+        [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ tasks = $errorTasks })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        Check-Step $r 'Самопроверка' 'WARN'
+        Check ((Get-Step $r 'Самопроверка').detail -match 'журнал записан не полностью') 'нет причины неполноты'
+        $info = Join-Path $sb 'baseline\erp_temp_test\selfcheck.info.txt'
+        Check (-not (Test-Path -LiteralPath $info)) 'потеря ошибки не помешала автоматической записи'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+        Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'потеря ошибки не помешала ручной записи'
+    }
+}
+@{
     Name = 'gate-snapshot-version-piece'
     Text = 'часть журнала без маркера не даёт принять неполный результат при совпадении числа файлов'
     Run = {
@@ -1089,7 +1114,7 @@ foreach ($defect in @('state', 'stamp')) {
         Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'неполный журнал принят вручную'
     }
 }
-foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis')) {
+foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis', 'beforecopy')) {
     @{
         Name = "gate-snapshot-version-cached-$fault"
         Text = 'защита исходного набора обменов в продолжении проверки по сохранённому отпечатку'
@@ -1134,6 +1159,22 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
                 $set = Join-Path $r.RunDir 'exchange-set.txt'
                 Check ((Test-Path -LiteralPath $set) -and [IO.File]::ReadAllText($set, $utf8).Contains($exchangeUid)) 'исходный набор обменов утрачен'
                 Check (-not (Test-Path -LiteralPath (Join-Path $root ("selfcheck.{0}.txt" -f $kind)))) 'потерянный файл эталона автоматически заменён'
+                return
+            }
+            if ($Name.EndsWith('-beforecopy')) {
+                $file = Join-Path $sb 'run.ps1'
+                $code = [IO.File]::ReadAllText($file, $utf8)
+                $where = $code.IndexOf('New-Item -ItemType Directory -Path $referenceSnapshotDir')
+                Check ($where -ge 0) 'не найдено место копирования эталона'
+                $alter = '[IO.File]::WriteAllText($selfCheckExchangeFile, [IO.File]::ReadAllText($selfCheckExchangeFile).Replace("' + $exchangeUid + '", "bbbbbbbb-1111-2222-3333-444444444444"), $Utf8Bom)'
+                [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+                $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+                    selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $after; fingerprint = 'после' })
+                }
+                Check ($r.ExitCode -ne 0 -and ($r.Output -join ' ') -match 'исходный эталон') 'нет причины остановки до загрузки'
+                Check ((Get-Calls $r @('selfcheck')).Count -eq 1) 'после подмены началась повторная проверка'
+                Check ((Get-Calls $r @('selfcheck', 'exch=')).Count -eq 0) 'подменённый перечень передан на повторную выгрузку'
+                Check ((Get-Calls $r @('/LoadCfg')).Count -eq 0) 'выполнена загрузка при подмене'
                 return
             }
             if ($Name -match '-(current|snapshot)$') {

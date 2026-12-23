@@ -8968,6 +8968,7 @@ function Invoke-SelfCheck {
         $worker = if ($session.Lane -gt 0) { 'w' + $session.Lane } else { 'w1' }
         $prevTask = $null
         $pieceNumber = 0
+        $firstRecord = $records.Count
         foreach ($file in @(Get-SelfCheckPieceFiles $session.Dir)) {
             $pieceNumber++
             $piece = $null
@@ -9050,6 +9051,20 @@ function Invoke-SelfCheck {
             $journal.Add(("{0} [ОШИБКА]   {1}: {2} (запись гейта)" -f (Get-Date -Format 'HH:mm:ss'), $session.LastTitle, $SelfCheckBrokenTask))
         }
         if ($session.State -eq 'result') {
+            # Обрыв после @@journal оставляет корректное число файлов, но может скрыть строку ошибки.
+            $observed = @{ 'ОК' = 0; 'ОШИБКА' = 0; 'ВНИМАНИЕ' = 0; 'ПРОПУСК' = 0 }
+            for ($i = $firstRecord; $i -lt $records.Count; $i++) {
+                $mark = $records[$i].Split(']')[0].TrimStart('[')
+                if ($observed.ContainsKey($mark)) { $observed[$mark]++ }
+            }
+            $counters = [ordered]@{ ok = 'ОК'; errors = 'ОШИБКА'; warnings = 'ВНИМАНИЕ'; skipped = 'ПРОПУСК' }
+            foreach ($field in $counters.Keys) {
+                $expected = Get-Setting $session.Result $field $null
+                $actual = $observed[$counters[$field]]
+                if ($null -ne $expected -and [string]$expected -ne [string]$actual) {
+                    $problems.Add(("сеанс {0}: журнал записан не полностью, {1} по итогу обработки {2}, прочитано {3}" -f $number, $field, $expected, $actual))
+                }
+            }
             $writeErrors = [int](Get-Setting $session.Result 'writeerrors' 0)
             $declared = [int](Get-Setting $session.Result 'pieces' 0)
             if ($writeErrors -gt 0 -or $declared -ne $session.PieceCount -or $declared -ne $pieceNumber) {
@@ -11330,7 +11345,9 @@ if ($null -ne $script:ResumeRun) { Invoke-ResumeBaseCheck }
 # Заодно из её сведений известно, какие расширения стояли в базе до загрузки.
 # Если база не менялась после прошлой самопроверки гейта, заново она не выполняется: эталон уже есть.
 $script:StepPhase = 'before'
+$cachedReferenceStamp = ''
 if (Restore-Phase 'before') {
+    $cachedReferenceStamp = [string]$script:ResumeRun.State.referenceStamp
     # При ошибке копирования нельзя восстанавливать поверх действующего эталона более старый.
     if ($script:RunState.fullBefore -and $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')) {
         throw 'Не удалось перенести файлы полного замера. Нужен новый прогон.'
@@ -11343,6 +11360,7 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
     $known = ''
     if (-not $FreshBefore -and (Test-Path -LiteralPath $selfCheckReferenceFile)) {
         # У прежних версий отпечаток мог относиться к другому набору записей после отката.
+        $cachedReferenceStamp = Get-SelfCheckSampleStamp $baselineDir ''
         $lastInfo = Read-KeyValueFile $selfCheckLastFile
         $referenceInfo = Read-KeyValueFile $selfCheckReferenceInfoFile
         $known = [string](Get-Setting $lastInfo 'fingerprint' '')
@@ -11451,6 +11469,15 @@ elseif ($kitItems.Count -gt 0) {
         if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file -Destination $referenceSnapshotDir -Force }
     }
 
+    # При совпадении отпечатка подтверждаем именно те файлы, которые проверены до первого вызова 1С.
+    $script:RunState.referenceSnapshotDir = $referenceSnapshotDir
+    $script:RunState.referenceStamp = Get-SelfCheckSampleStamp $referenceSnapshotDir ''
+    if (-not $script:RunState.fullBefore -and $script:RunState.beforeComplete -and
+        ($cachedReferenceStamp -cne $script:RunState.referenceStamp -or
+        -not (Test-SelfCheckStoredSample $referenceSnapshotDir -RequireStamp))) {
+        throw 'Исходный эталон изменился до сохранения копии. Загрузка не начата. Нужен новый прогон.'
+    }
+
     $beforeDir = Join-Path $RunDir 'before'
     New-Item -ItemType Directory -Path $beforeDir -Force | Out-Null
     foreach ($item in $kitItems) {
@@ -11484,8 +11511,6 @@ elseif ($kitItems.Count -gt 0) {
         $item.Backup = $backupFile
         $item.WasInBase = 'yes'
     }
-    $script:RunState.referenceSnapshotDir = $referenceSnapshotDir
-    $script:RunState.referenceStamp = Get-SelfCheckSampleStamp $referenceSnapshotDir ''
     if ($proceed) { Set-PhaseState 'backup' 'done' } else { Set-PhaseState 'backup' 'failed' }
 }
 else { Set-PhaseState 'backup' 'na' }
