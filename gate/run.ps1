@@ -948,6 +948,8 @@ function Read-SelfCheckPiece {
         }
         if ($inBody) {
             if ($line -eq '@@snapshots') { $inSnapshots = $true; continue }
+            # Служебные строки блока без маркера не могут считаться обычным журналом.
+            if ($line -match '^@@snap') { $snapshots['!broken|'] = @() }
             $body.Add($line)
             continue
         }
@@ -4218,6 +4220,11 @@ function Get-ResumePlan {
         if ($st -eq 'missing') { $reason = 'прогон до него не дошёл' }
         elseif ($st -eq 'skipped') { $reason = 'не выполнялся (пропущен после ошибки раньше)' }
         elseif ($st -eq 'failed') { $reason = 'не прошёл' }
+        elseif ($phase -eq 'before' -and $st -eq 'done' -and $state.beforeComplete -and
+            -not $state.fullBefore -and -not $state.referenceStamp) {
+            # При обрыве после совпадения отпечатка и до создания копии проверяем отпечаток заново.
+            $reason = 'после сверки отпечатка не сохранена копия эталона'
+        }
         elseif ($st -eq 'na' -and -not $plan.WithKit -and @('before', 'backup', 'load') -contains $phase) { $reason = '' }
         else {
             $changedInputs = Compare-PhaseInputs (Get-UiField $phaseState 'inputs' $null) (Get-PhaseInputs $phase)
@@ -8224,6 +8231,10 @@ function Save-SelfCheckReference {
         ("time={0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
     )
     [System.IO.File]::WriteAllLines($selfCheckReferenceInfoFile, [string[]]$info, $Utf8Bom)
+    if ($Label -eq 'after' -and $script:RunState.acceptedSample) {
+        # При следующем продолжении сверяем подтверждённый замер, которым гейт сам заменил принятый.
+        $script:RunState.acceptedSample = $script:RunState.afterStamp
+    }
     Write-RunLog ("Эталон самопроверки обновлён: {0}, записей {1}" -f $Label, @($Records).Count)
 }
 

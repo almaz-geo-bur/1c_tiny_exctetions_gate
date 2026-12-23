@@ -1191,31 +1191,55 @@ foreach ($fault in @('truncated','missingcounts')) {
             Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'неполный журнал принят вручную'
         }
 }
-foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis', 'beforecopy', 'acceptedlost', 'emptymarker')) {
+foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis', 'beforecopy', 'acceptedlost', 'emptymarker', 'lostmarker', 'beforestop', 'acceptedupdate')) {
     @{
         Name = "gate-snapshot-version-cached-$fault"
         Text = 'защита исходного набора обменов в продолжении проверки по сохранённому отпечатку'
         Run = {
             param($Name)
-            $sb = New-Sandbox $Name
+            $update = $Name.EndsWith('-acceptedupdate')
+            $sb = if ($update) { New-Sandbox $Name -Config $unitConfig } else { New-Sandbox $Name }
             $root = Join-Path $sb 'baseline\erp_temp_test'
             $before = New-ExchangeResultTasks 'ok'
             $after = New-ExchangeResultTasks 'ok'
             $key = 'обмен|Бухгалтерия|Документ.СписаниеДС|' + $exchangeUid
             $before[1].snapshots[$key] = 'Количество=1'
             $after[1].snapshots[$key] = 'Количество=2'
-            $init = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
-                selfcheck = @(@{ tasks = $before; fingerprint = 'sample' })
-            }
+            $fake = @{ selfcheck = @(@{ tasks = $before; fingerprint = 'sample' }) }
+            if ($update) { $fake.unittests = @($unitAllOk) }
+            $init = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake $fake
             Check-Common $init
             Check-Verdict $init 'GREEN' 0
             Reset-FakeState $sb
-            if ($Name.EndsWith('-emptymarker')) {
+            if ($Name.EndsWith('-beforestop')) {
+                $file = Join-Path $sb 'run.ps1'
+                $code = [IO.File]::ReadAllText($file, $utf8)
+                $hook = "Set-PhaseState 'before' 'done'"
+                Check ($code.Contains($hook)) 'не найдено завершение замера'
+                [IO.File]::WriteAllText($file, $code.Replace($hook, $hook + '; exit 3'), $utf8Bom)
+                $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+                    selfcheck = @(@{ fingerprint = 'sample' })
+                }
+                Check ($r.ExitCode -eq 3) 'не воспроизведена остановка до сохранения копии'
+                [IO.File]::WriteAllText($file, $code, $utf8Bom)
+                Reset-FakeState $sb
+                $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $before; fingerprint = 'после' })
+                }
+                Check-Common $repeat
+                Check-Verdict $repeat 'GREEN' 0
+                Check ($repeat.Verdict.resume.start -eq 'before') 'ожидалась повторная проверка отпечатка'
+                return
+            }
+            if ($Name.EndsWith('marker')) {
                 $file = Join-Path $sb 'run.ps1'
                 $code = [IO.File]::ReadAllText($file, $utf8)
                 $where = $code.IndexOf('# Журнал и записи собираются из частей всех сеансов.')
                 Check ($where -ge 0) 'не найдено место итогового чтения журнала'
-                $alter = '$last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; $text = [IO.File]::ReadAllText($last.FullName); [IO.File]::WriteAllText($last.FullName, $text.Substring(0,$text.IndexOf("@@snap ")), $Utf8Bom)'
+                $alter = '$last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; $text = [IO.File]::ReadAllText($last.FullName); '
+                if ($Name.EndsWith('-lostmarker')) { $alter += '$text = $text.Replace("@@snapshots","")' }
+                else { $alter += '$text = $text.Substring(0,$text.IndexOf("@@snap "))' }
+                $alter += '; [IO.File]::WriteAllText($last.FullName, $text, $Utf8Bom)'
                 [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
                 $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
                     selfcheck = @(@{ tasks = $after; fingerprint = 'после' })
@@ -1224,7 +1248,10 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
                 Check-Verdict $r 'YELLOW' 2
                 Check-Step $r 'Самопроверка' 'WARN'
                 $saved = Join-Path $root 'selfcheck.snapshots.txt'
-                Check ((Test-Path -LiteralPath $saved) -and [IO.File]::ReadAllText($saved, $utf8).Contains('Количество=1')) 'обрыв после маркера стёр прежний снимок'
+                Check ((Test-Path -LiteralPath $saved) -and [IO.File]::ReadAllText($saved, $utf8).Contains('Количество=1')) 'неполный блок стёр прежний снимок'
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+                Check ($LASTEXITCODE -ne 0) 'принят неполный набор после повреждения маркера'
+                Check ((Test-Path -LiteralPath $saved) -and [IO.File]::ReadAllText($saved, $utf8).Contains('Количество=1')) 'ручная команда заменила прежний снимок'
                 return
             }
             if ($Name.EndsWith('-asis')) {
@@ -1286,15 +1313,35 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
                 }
                 [IO.File]::WriteAllText($file, $code.Insert($where, [Environment]::NewLine + $alter), $utf8Bom)
             }
-            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
-                selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $after; fingerprint = 'после' })
-            }
+            $fake.selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $after; fingerprint = 'после' })
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
             Check-Common $r
             Check-Verdict $r 'YELLOW' 2
             Check ((Get-Step $r 'Самопроверка до загрузки').detail -match 'не запускалась') 'прежний отпечаток не был использован'
-            if ($Name -match '-(missing|acceptedlost)$') {
+            if ($Name -match '-(missing|acceptedlost|acceptedupdate)$') {
                 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir | Out-Null
                 Check ($LASTEXITCODE -eq 0) 'корректный результат не принят'
+            }
+            if ($update) {
+                Reset-FakeState $sb
+                $after[1].snapshots.Remove($key)
+                $after[1].snapshots[$key + '|v=0000000000000002'] = 'Количество=2'
+                $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
+                    unittests = @($unitMinusFails)
+                }
+                Check-Common $repeat
+                Check-Verdict $repeat 'RED' 1
+                Check-Step $repeat 'Самопроверка после загрузки' 'OK'
+                Check ([IO.File]::ReadAllText((Join-Path $root 'selfcheck.snapshots.txt'), $utf8).Contains('|v=0000000000000002')) 'версия эталона не обновилась'
+                Reset-FakeState $sb
+                $last = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep unittests -OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ fingerprint = 'повтор' })
+                    unittests = @($unitAllOk)
+                }
+                Check-Common $last
+                Check-Verdict $last 'GREEN' 0
+                return
             }
             $stored = Join-Path $root 'selfcheck.exchange.txt'
             $known = [IO.File]::ReadAllText($stored, $utf8)
