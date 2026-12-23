@@ -901,6 +901,18 @@ function Read-KeyValueFile {
     return $table
 }
 
+# ** Хлебников С.Ю. 20261223 Второй снимок того же ключа не должен стирать первый.
+function Add-SelfCheckSnapshot {
+    param($Table, [string]$Key, [string[]]$Lines)
+    if ($Table.Contains($Key) -and $Key -notmatch '^(?:время|выгрузка)\|') {
+        # Первый блок остаётся для сравнения, метка второго попадёт и в файл ручной проверки.
+        $Key = '!duplicate|' + $Key
+        if ($Table.Contains($Key)) { return }
+    }
+    $Table[$Key] = $Lines
+}
+# ** Хлебников С.Ю. 20261223 конец
+
 function Read-SelfCheckPiece {
     # Часть журнала: заголовок из строк «@@имя=значение» до строки «@@journal», дальше строки журнала.
     param([string]$Path)
@@ -922,7 +934,7 @@ function Read-SelfCheckPiece {
                 $snapLines = New-Object System.Collections.Generic.List[string]
             }
             elseif ($line -eq '@@snap-end') {
-                if ($null -ne $snapKey -and $snapKey.Length -gt 0) { $snapshots[$snapKey] = $snapLines.ToArray() }
+                if ($null -ne $snapKey -and $snapKey.Length -gt 0) { Add-SelfCheckSnapshot $snapshots $snapKey $snapLines.ToArray() }
                 $snapKey = $null
                 $snapLines = $null
             }
@@ -1185,7 +1197,7 @@ function Read-SelfCheckSnapshots {
             $lines = New-Object System.Collections.Generic.List[string]
         }
         elseif ($clean -eq '@@snap-end') {
-            if ($null -ne $key) { $result[$key] = $lines.ToArray() }
+            if ($null -ne $key) { Add-SelfCheckSnapshot $result $key $lines.ToArray() }
             $key = $null
             $lines = $null
         }
@@ -2655,6 +2667,10 @@ function Get-SelfCheckSnapshotIndex {
     if ($null -eq $Snapshots) { return $index }
     foreach ($wireKey in @($Snapshots.Keys)) {
         $key = [string]$wireKey
+        if ($key.StartsWith('!duplicate|', [System.StringComparison]::Ordinal)) {
+            [void]$Invalid.Add($key)
+            continue
+        }
         $version = ''
         if ($key -match '^((?:движения|печать|обмен)\|.+)\|v=([^|]*)$') {
             $key = $Matches[1]
@@ -2814,17 +2830,22 @@ function Test-SelfCheckStampRecord {
     # У завершённого прогона сведения о замерах должны совпадать в двух независимых файлах.
     # В прежнем формате контрольных сумм нет в обоих файлах.
     param($State, $Verdict)
-    $stamps = $Verdict.PSObject.Properties['sampleStamps']
-    if ($null -eq $stamps) {
-        return ($null -eq $State -or ($null -eq $State.PSObject.Properties['beforeStamp'] -and $null -eq $State.PSObject.Properties['afterStamp']))
-    }
-    if ($null -eq $State -or $null -eq $stamps.Value) { return $false }
-    foreach ($key in @('fullBefore', 'beforeStamp', 'afterStamp')) {
-        $actual = $State.PSObject.Properties[$key]
+    $stamps = $null
+    if ($null -ne $Verdict) { $stamps = $Verdict.PSObject.Properties['sampleStamps'] }
+    if ($null -eq $State) { return ($null -eq $stamps) }
+    $keys = @('fullBefore', 'beforeStamp', 'afterStamp')
+    $present = @($keys | Where-Object { $null -ne $State.PSObject.Properties[$_] }).Count
+    if ($present -eq 0) { return ($null -eq $stamps) }
+    if ($present -ne $keys.Count -or $State.fullBefore -isnot [bool] -or $State.beforeStamp -isnot [string] -or
+        $State.afterStamp -isnot [string] -or $State.fullBefore -ne [bool]$State.beforeStamp) { return $false }
+    # До записи verdict.json проверяем собственную согласованность полного замера.
+    if ($null -eq $Verdict) { return $true }
+    if ($null -eq $stamps -or $null -eq $stamps.Value) { return $false }
+    foreach ($key in $keys) {
         $expected = $stamps.Value.PSObject.Properties[$key]
-        if ($null -eq $actual -or $null -eq $expected -or $actual.Value -cne $expected.Value) { return $false }
+        if ($null -eq $expected -or $State.$key -cne $expected.Value) { return $false }
     }
-    return (-not $State.fullBefore -or [bool]$State.beforeStamp)
+    return $true
 }
 
 function Assert-AcceptedSnapshotVersions {
@@ -4043,7 +4064,7 @@ function Get-ResumePlan {
     $plan.Record = $record
     $state = $record.State
     if ($null -eq $state) { $plan.Reason = 'прогон сделан версией гейта без продолжения (в папке нет resume.json): только новый прогон'; return $plan }
-    if ($null -ne $record.Verdict -and -not (Test-SelfCheckStampRecord $state $record.Verdict)) {
+    if (-not (Test-SelfCheckStampRecord $state $record.Verdict)) {
         $plan.Reason = 'сведения полного замера утрачены или изменены: нужен новый прогон'
         return $plan
     }
@@ -8903,7 +8924,7 @@ function Invoke-SelfCheck {
                     $exchange[$snapKey.Substring(9)] = [pscustomobject]@{ State = $exchangeState; Text = $exchangeText }
                     continue
                 }
-                $snapshots[$snapKey] = Format-SelfCheckSnapshot $piece.Snapshots[$snapKey]
+                Add-SelfCheckSnapshot $snapshots $snapKey (Format-SelfCheckSnapshot $piece.Snapshots[$snapKey])
             }
             if ($piece.Header.ContainsKey('n') -and $piece.Header.ContainsKey('key')) {
                 $taskTime = $null

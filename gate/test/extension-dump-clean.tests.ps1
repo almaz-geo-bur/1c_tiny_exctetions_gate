@@ -8,7 +8,7 @@
         . (Join-Path $sb 'common.ps1')
 
         $runAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'run.ps1'), [ref]$null, [ref]$null)
-        foreach ($fnName in @('Invoke-ExtensionDumps', 'Remove-OrphanedDumpObjects', 'Read-SelfCheckPiece', 'Read-SelfCheckSnapshots', 'Read-ExchangeSnapshotKeys', 'Write-ExchangeSetFile', 'Get-MaskedSnapshotLine', 'Get-SelfCheckSnapshotIndex', 'Compare-SelfCheckSnapshots')) {
+        foreach ($fnName in @('Invoke-ExtensionDumps', 'Remove-OrphanedDumpObjects', 'Add-SelfCheckSnapshot', 'Read-SelfCheckPiece', 'Read-SelfCheckSnapshots', 'Read-ExchangeSnapshotKeys', 'Write-ExchangeSetFile', 'Get-MaskedSnapshotLine', 'Get-SelfCheckSnapshotIndex', 'Compare-SelfCheckSnapshots')) {
             $astFn = $runAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $false)
             if ($null -ne $astFn) { . ([scriptblock]::Create($astFn.Extent.Text)) }
         }
@@ -308,6 +308,16 @@
             '@@snap-end'
         )
         [System.IO.File]::WriteAllLines($pieceFile, $pieceLines, $Utf8Bom)
+        $repeated = Join-Path $sb 'repeated.txt'
+        $wire = '@@snap ' + $caseKeyUpper
+        $payload = [string[]]@($wire, '|Строка=9', '@@snap-end', $wire, '|Строка=1', '@@snap-end')
+        [IO.File]::WriteAllLines($repeated, $payload, $Utf8Bom)
+        $filePair = Compare-SelfCheckSnapshots -Current (Read-SelfCheckSnapshots $repeated) -ReferenceFile $refCaseFile -DiffPath ''
+        Check ($filePair.Invalid.Count -gt 0 -and $filePair.Changed.Count -eq 1) 'одинаковые ключи в файле скрыли первое отличие'
+        [IO.File]::WriteAllLines($repeated, [string[]](@('@@journal', '@@snapshots') + $payload), $Utf8Bom)
+        $piecePair = Compare-SelfCheckSnapshots -Current (Read-SelfCheckPiece $repeated).Snapshots -ReferenceFile $refCaseFile -DiffPath ''
+        Check ($piecePair.Invalid.Count -gt 0 -and $piecePair.Changed.Count -eq 1) 'одинаковые ключи в части журнала скрыли первое отличие'
+
         $pieceParsed = Read-SelfCheckPiece $pieceFile
         Check ($pieceParsed.Snapshots.Count -eq 2) ('Read-SelfCheckPiece должен сохранять оба Base64-ключа с разным регистром, получено: {0}' -f $pieceParsed.Snapshots.Count)
 
@@ -458,7 +468,7 @@ foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted')) {
 # ** Хлебников С.Ю. 20261223 конец
 
 # ** Хлебников С.Ю. 20261223 Возврат ошибки сверяем с полным «до» и при отсутствии снимков.
-foreach ($mode in @('fresh', 'cached')) {
+foreach ($mode in @('fresh', 'cached', 'interrupted')) {
     @{
         Name = "gate-snapshot-version-records-$mode"
         Text = 'выбор эталона записей при нуле снимков зависит от факта полного замера и сохраняется в продолжении'
@@ -495,9 +505,21 @@ foreach ($mode in @('fresh', 'cached')) {
             Check-Verdict $r 'RED' 1
             Check-Step $r 'Самопроверка после загрузки' 'FAIL'
             Check ([IO.File]::ReadAllText($norm, $utf8) -ceq $oldRecord -and [IO.File]::ReadAllText($reference, $utf8) -ceq $oldSnapshot) 'исходный эталон сдвинулся при возврате ошибки'
+            if ($Name.EndsWith('-interrupted')) {
+                Rename-Item -LiteralPath (Join-Path $r.RunDir 'verdict.json') -NewName 'interrupted.json'
+                $resume = Join-Path $r.RunDir 'resume.json'
+                $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
+                $state.PSObject.Properties.Remove('fullBefore')
+                [IO.File]::WriteAllText($resume, (ConvertTo-Json $state -Depth 10), $utf8Bom)
+            }
             Reset-FakeState $sb
             $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -OnNotGreen Keep' -Fake @{
                 selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $errorTasks; fingerprint = 'повтор' })
+            }
+            if ($Name.EndsWith('-interrupted')) {
+                Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'сведения полного замера') 'утрачен признак полного замера, продолжение нужно запретить'
+                Check ([IO.File]::ReadAllText($norm, $utf8) -ceq $oldRecord -and [IO.File]::ReadAllText($reference, $utf8) -ceq $oldSnapshot) 'исходный эталон изменился'
+                return
             }
             Check-Common $repeat
             Check-Verdict $repeat 'RED' 1
@@ -728,6 +750,35 @@ foreach ($defect in @('state', 'stamp')) {
         Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
         Check ((Get-Step $repeat 'Самопроверка после загрузки').detail -match 'полного замера') 'нет причины отказа от сравнения'
         Check ([IO.File]::ReadAllText($info, $utf8) -ceq $accepted) 'принятый эталон изменился'
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец
+
+# ** Хлебников С.Ю. 20261223 Равный эталону повтор одного ключа не должен скрывать предыдущий результат.
+@{
+    Name = 'gate-snapshot-version-exact-duplicate'
+    Text = 'повтор одного ключа в разных частях журнала блокирует автоматическую и ручную запись'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        [void][IO.Directory]::CreateDirectory($root)
+        $key = 'движения|Документ.Тест|11111111-2222-3333-4444-555555555555|v=0000000000000001'
+        $snap = Join-Path $root 'selfcheck.snapshots.txt'
+        [IO.File]::WriteAllText((Join-Path $root 'selfcheck.norm.txt'), '[ОК] эталон', $utf8Bom)
+        [IO.File]::WriteAllLines($snap, [string[]]@(('@@snap ' + $key), '|Количество=1', '@@snap-end'), $utf8Bom)
+        $original = [IO.File]::ReadAllText($snap, $utf8)
+        $tasks = New-ExchangeTasks ''
+        $tasks[0].snapshots = @{ $key = 'Количество=9' }
+        $tasks[1].snapshots = @{ $key = 'Количество=1' }
+        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ selfcheck = @(@{ tasks = $tasks }) }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        Check-Step $r 'Самопроверка' 'WARN'
+        Check ([IO.File]::ReadAllText((Join-Path $r.RunDir 'selfcheck-after.snapshots.txt'), $utf8).Contains('Количество=9')) 'первый результат потерян'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+        Check ($LASTEXITCODE -ne 0) 'дублированный снимок принят вручную'
+        Check ([IO.File]::ReadAllText($snap, $utf8) -ceq $original) 'перезаписан эталон движений'
     }
 }
 # ** Хлебников С.Ю. 20261223 конец
