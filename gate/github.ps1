@@ -87,7 +87,19 @@ function Test-GhTextBytes {
 
 function Write-GhFakeLog {
     param($Gh, [string]$Text)
-    [System.IO.File]::AppendAllText((Join-Path $Gh.FakeDir 'requests.log'), ($Text + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $path = Join-Path $Gh.FakeDir 'requests.log'
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            [System.IO.File]::AppendAllText($path, ($Text + "`r`n"), $utf8NoBom)
+            return
+        }
+        catch [IO.IOException] {
+            $code = $_.Exception.GetBaseException().HResult -band 65535
+            if ($code -notin @(32, 33, 11) -or $attempt -ge 9) { throw }
+            Start-Sleep -Milliseconds 15
+        }
+    }
 }
 
 #endregion
@@ -218,19 +230,53 @@ function Read-GhFakeRefs {
     param($Gh)
     $refs = @{}
     $path = Join-Path $Gh.FakeDir 'refs.json'
-    if (Test-Path -LiteralPath $path) {
-        foreach ($line in [System.IO.File]::ReadAllLines($path)) {
-            $parts = $line.Split("`t")
-            if ($parts.Count -eq 2 -and $parts[0]) { $refs[$parts[0]] = $parts[1] }
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite,Delete')
+            try {
+                $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+                try {
+                    while ($null -ne ($line = $reader.ReadLine())) {
+                        $parts = $line.Split("`t")
+                        if ($parts.Count -eq 2 -and $parts[0]) { $refs[$parts[0]] = $parts[1] }
+                    }
+                }
+                finally { $reader.Dispose() }
+            }
+            finally { $stream.Dispose() }
+            return $refs
+        }
+        catch [IO.FileNotFoundException] { return $refs }
+        catch [IO.DirectoryNotFoundException] { return $refs }
+        catch [IO.IOException] {
+            $code = $_.Exception.GetBaseException().HResult -band 65535
+            if ($code -notin @(32, 33, 11) -or $attempt -ge 9) { throw }
+            Start-Sleep -Milliseconds 20
         }
     }
-    return $refs
 }
 
 function Save-GhFakeRefs {
     param($Gh, [hashtable]$Refs)
+    $path = Join-Path $Gh.FakeDir 'refs.json'
+    $tmp = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
     $lines = @($Refs.Keys | Sort-Object | ForEach-Object { '{0}{1}{2}' -f $_, "`t", $Refs[$_] })
-    [System.IO.File]::WriteAllLines((Join-Path $Gh.FakeDir 'refs.json'), [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        [System.IO.File]::WriteAllLines($tmp, [string[]]$lines, (New-Object System.Text.UTF8Encoding($false)))
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp, $path, [System.Management.Automation.Language.NullString]::Value) }
+                else { [IO.File]::Move($tmp, $path) }
+                return
+            }
+            catch [IO.IOException] {
+                $code = $_.Exception.GetBaseException().HResult -band 65535
+                if ($code -notin @(32, 33, 11, 80, 183, 17, 2) -or $attempt -ge 9 -or -not [IO.File]::Exists($tmp)) { throw }
+                Start-Sleep -Milliseconds 20
+            }
+        }
+    }
+    finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
 
 function Read-GhFakeCommit {
@@ -483,14 +529,27 @@ function Set-GhBranch {
     # Force - перенос на любой коммит: только для своих веток (пересборка кандидата поставки поверх нового main).
     param($Gh, [string]$Branch, [string]$Sha, [switch]$Create, [switch]$Force)
     if ($Gh.FakeDir) {
-        $refs = Read-GhFakeRefs $Gh
-        if ($Create -and $refs.ContainsKey($Branch)) { throw ("подставной GitHub: ветка {0} уже есть" -f $Branch) }
-        if (-not $Create -and -not $Force -and $refs.ContainsKey($Branch) -and -not (Test-GhContains -Gh $Gh -Branch '' -Commit $refs[$Branch] -Head $Sha)) {
-            throw ("подставной GitHub: {0} не перематывается вперёд" -f $Branch)
+        $lockPath = Join-Path $Gh.FakeDir 'refs.lock'
+        $deadline = [datetime]::UtcNow.AddSeconds(15)
+        $lease = $null
+        while (-not $lease) {
+            try { $lease = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+            catch [IO.IOException] {
+                if ([datetime]::UtcNow -ge $deadline) { throw }
+                Start-Sleep -Milliseconds 20
+            }
         }
-        $refs[$Branch] = $Sha
-        Save-GhFakeRefs $Gh $refs
-        Write-GhFakeLog $Gh ("ref {0} {1}" -f $Branch, $Sha)
+        try {
+            $refs = Read-GhFakeRefs $Gh
+            if ($Create -and $refs.ContainsKey($Branch)) { throw ("подставной GitHub: ветка {0} уже есть" -f $Branch) }
+            if (-not $Create -and -not $Force -and $refs.ContainsKey($Branch) -and -not (Test-GhContains -Gh $Gh -Branch '' -Commit $refs[$Branch] -Head $Sha)) {
+                throw ("подставной GitHub: {0} не перематывается вперёд" -f $Branch)
+            }
+            $refs[$Branch] = $Sha
+            Save-GhFakeRefs $Gh $refs
+            Write-GhFakeLog $Gh ("ref {0} {1}" -f $Branch, $Sha)
+        }
+        finally { $lease.Dispose() }
         return
     }
     if ($Create) {

@@ -775,7 +775,8 @@ public static class GateNativeLock {
             }
             PROCESS_INFORMATION pi;
             string cwd = string.IsNullOrEmpty(workingDirectory) ? null : workingDirectory;
-            if (!CreateProcessW(filePath, cmd, IntPtr.Zero, IntPtr.Zero, true, EXTENDED_STARTUPINFO_PRESENT, IntPtr.Zero, cwd, ref si, out pi)) {
+            uint creationFlags = EXTENDED_STARTUPINFO_PRESENT | (useStdHandles ? 0x08000000u : 0u);
+            if (!CreateProcessW(filePath, cmd, IntPtr.Zero, IntPtr.Zero, true, creationFlags, IntPtr.Zero, cwd, ref si, out pi)) {
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             }
             if (pi.hThread != IntPtr.Zero) { CloseHandle(pi.hThread); }
@@ -807,6 +808,11 @@ function Start-GateProcessWithLocks {
         if ($null -eq $RunLockStream -and $null -eq $TransferLockStream) {
             [Environment]::SetEnvironmentVariable('CI_GATE_RUN_LOCK_HANDLE', $null, 'Process')
             [Environment]::SetEnvironmentVariable('CI_GATE_TRANSFER_LOCK_HANDLE', $null, 'Process')
+            $isRedir = $false
+            try { $isRedir = [Console]::IsOutputRedirected -or [Console]::IsErrorRedirected } catch { $isRedir = $false }
+            if ($isRedir) {
+                return (Start-GateProcess -FilePath $FilePath -ArgumentLine $ArgumentLine -WorkingDirectory $WorkingDirectory -Console -NoWindow)
+            }
             if ($WorkingDirectory) {
                 return (Start-Process -FilePath $FilePath -ArgumentList $ArgumentLine -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru)
             }
@@ -863,3 +869,710 @@ function Take-GateInheritedLock {
         return $null
     }
 }
+
+#region Фоновый запуск процессов без захвата фокуса (скрытый рабочий стол и CREATE_NO_WINDOW)
+
+function Initialize-GateBackgroundHost {
+    if ('GateBackgroundHost' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class GateModalWindowInfo {
+    public IntPtr Hwnd { get; set; }
+    public int Pid { get; set; }
+    public string ClassName { get; set; }
+    public string Title { get; set; }
+    public string Text { get; set; }
+}
+
+public sealed class GateStartedProcessInfo {
+    public Process Process { get; set; }
+    public StreamReader StandardOutput { get; set; }
+}
+
+public static class GateBackgroundHost {
+    private const uint CREATE_SUSPENDED = 0x00000004;
+    private const uint CREATE_NO_WINDOW = 0x08000000;
+    private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    private const uint STARTF_USESHOWWINDOW = 0x00000001;
+    private const uint STARTF_USESTDHANDLES = 0x00000100;
+    private const uint DESKTOP_ALL_ACCESS = 0x000F01FF;
+    private const int UOI_NAME = 2;
+    private const uint HANDLE_FLAG_INHERIT = 0x00000001;
+    private const uint TH32CS_SNAPPROCESS = 0x00000002;
+    private const int GWL_STYLE = -16;
+    private const long WS_POPUP = 0x80000000L;
+    private const long DS_MODALFRAME = 0x00000080L;
+    private const long WS_MINIMIZE = 0x20000000L;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public uint dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public int bInheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr GetProcessWindowStation();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateDesktopW(string lpszDesktop, string lpszDevice, IntPtr pDevmode, int dwFlags, uint dwDesiredAccess, IntPtr lpsa);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenDesktopW(string lpszDesktop, int dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumWindowsProc lpfn, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
+    private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr hThread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, uint nSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    private static long GetWindowStyle(IntPtr hWnd) {
+        if (IntPtr.Size == 8) {
+            return GetWindowLongPtr64(hWnd, GWL_STYLE).ToInt64();
+        }
+        return GetWindowLong32(hWnd, GWL_STYLE);
+    }
+
+    public static string GetCurrentWindowStationName() {
+        IntPtr hSta = GetProcessWindowStation();
+        if (hSta == IntPtr.Zero) { return "WinSta0"; }
+        uint needed = 0;
+        StringBuilder sb = new StringBuilder(256);
+        if (!GetUserObjectInformationW(hSta, UOI_NAME, sb, (uint)(sb.Capacity * 2), out needed)) {
+            return "WinSta0";
+        }
+        string name = sb.ToString();
+        return string.IsNullOrEmpty(name) ? "WinSta0" : name;
+    }
+
+    public static IntPtr CreateHiddenDesktop(string desktopName) {
+        IntPtr handle = CreateDesktopW(desktopName, null, IntPtr.Zero, 0, DESKTOP_ALL_ACCESS, IntPtr.Zero);
+        if (handle == IntPtr.Zero) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return handle;
+    }
+
+    public static IntPtr OpenHiddenDesktop(string desktopName) {
+        return OpenDesktopW(desktopName, 0, false, DESKTOP_ALL_ACCESS);
+    }
+
+    public static bool CloseHiddenDesktop(IntPtr handle) {
+        if (handle == IntPtr.Zero) { return true; }
+        return CloseDesktop(handle);
+    }
+
+    public static string FormatDesktopPath(string desktopName) {
+        if (string.IsNullOrEmpty(desktopName)) { return null; }
+        if (desktopName.IndexOf('\\') >= 0) { return desktopName; }
+        return GetCurrentWindowStationName() + "\\" + desktopName;
+    }
+
+    private static Process StartProcessCore(
+        string filePath,
+        string argumentLine,
+        string workingDirectory,
+        string desktopName,
+        bool noWindow,
+        short showWindow,
+        IntPtr hStdIn,
+        IntPtr hStdOut,
+        IntPtr hStdErr) {
+        STARTUPINFO si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        si.lpDesktop = FormatDesktopPath(desktopName);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = showWindow;
+        bool inherit = false;
+        if (hStdIn != IntPtr.Zero || hStdOut != IntPtr.Zero || hStdErr != IntPtr.Zero) {
+            si.dwFlags |= STARTF_USESTDHANDLES;
+            si.hStdInput = (hStdIn != IntPtr.Zero) ? hStdIn : GetStdHandle(-10);
+            si.hStdOutput = (hStdOut != IntPtr.Zero) ? hStdOut : GetStdHandle(-11);
+            si.hStdError = (hStdErr != IntPtr.Zero) ? hStdErr : GetStdHandle(-12);
+            inherit = true;
+        }
+        StringBuilder cmd = new StringBuilder();
+        string trimmedPath = filePath.Trim();
+        string unquotedPath = (trimmedPath.Length >= 2 && trimmedPath.StartsWith("\"") && trimmedPath.EndsWith("\""))
+            ? trimmedPath.Substring(1, trimmedPath.Length - 2)
+            : trimmedPath;
+        if (trimmedPath.StartsWith("\"") && trimmedPath.EndsWith("\"")) {
+            cmd.Append(trimmedPath);
+        }
+        else {
+            cmd.Append('"').Append(trimmedPath).Append('"');
+        }
+        if (!string.IsNullOrEmpty(argumentLine)) {
+            cmd.Append(' ').Append(argumentLine);
+        }
+        string appName = (unquotedPath.IndexOf('\\') >= 0 || unquotedPath.IndexOf('/') >= 0) ? unquotedPath : null;
+        uint flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+        if (noWindow) {
+            flags |= CREATE_NO_WINDOW;
+        }
+        string cwd = string.IsNullOrEmpty(workingDirectory) ? null : workingDirectory;
+        PROCESS_INFORMATION pi;
+        if (!CreateProcessW(appName, cmd, IntPtr.Zero, IntPtr.Zero, inherit, flags, IntPtr.Zero, cwd, ref si, out pi)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        Process proc = null;
+        bool resumed = false;
+        try {
+            proc = Process.GetProcessById(unchecked((int)pi.dwProcessId));
+            IntPtr _ = proc.Handle;
+            if (ResumeThread(pi.hThread) == uint.MaxValue) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            resumed = true;
+            return proc;
+        }
+        catch {
+            if (!resumed && pi.hProcess != IntPtr.Zero) {
+                try { TerminateProcess(pi.hProcess, 1); } catch { }
+            }
+            if (proc != null) {
+                try { proc.Dispose(); } catch { }
+            }
+            throw;
+        }
+        finally {
+            if (pi.hThread != IntPtr.Zero) { CloseHandle(pi.hThread); }
+            if (pi.hProcess != IntPtr.Zero) { CloseHandle(pi.hProcess); }
+        }
+    }
+
+    public static Process StartProcess(
+        string filePath,
+        string argumentLine,
+        string workingDirectory,
+        string desktopName,
+        bool noWindow,
+        short showWindow) {
+        return StartProcessCore(filePath, argumentLine, workingDirectory, desktopName, noWindow, showWindow, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static GateStartedProcessInfo StartProcessWithStdout(
+        string filePath,
+        string argumentLine,
+        string workingDirectory,
+        string desktopName,
+        bool noWindow,
+        short showWindow) {
+        SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+        sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+        sa.bInheritHandle = 1;
+        IntPtr readPipe = IntPtr.Zero;
+        IntPtr writePipe = IntPtr.Zero;
+        if (!CreatePipe(out readPipe, out writePipe, ref sa, 0)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        try {
+            SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+            Process proc = StartProcessCore(filePath, argumentLine, workingDirectory, desktopName, noWindow, showWindow, IntPtr.Zero, writePipe, IntPtr.Zero);
+            CloseHandle(writePipe);
+            writePipe = IntPtr.Zero;
+            SafeFileHandle sfh = new SafeFileHandle(readPipe, true);
+            readPipe = IntPtr.Zero;
+            FileStream fs = new FileStream(sfh, FileAccess.Read, 4096, false);
+            StreamReader reader = new StreamReader(fs, Encoding.UTF8);
+            return new GateStartedProcessInfo { Process = proc, StandardOutput = reader };
+        }
+        finally {
+            if (writePipe != IntPtr.Zero) { CloseHandle(writePipe); }
+            if (readPipe != IntPtr.Zero) { CloseHandle(readPipe); }
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        ref SECURITY_ATTRIBUTES lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    public static Process StartProcessToFiles(
+        string filePath,
+        string argumentLine,
+        string workingDirectory,
+        string stdOutPath,
+        string stdErrPath,
+        bool noWindow) {
+        const uint GENERIC_WRITE = 0x40000000;
+        const uint FILE_SHARE_READ_WRITE = 0x00000003;
+        const uint CREATE_ALWAYS = 2;
+        const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+        SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+        sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+        sa.bInheritHandle = 1;
+        IntPtr hOut = IntPtr.Zero;
+        IntPtr hErr = IntPtr.Zero;
+        try {
+            if (!string.IsNullOrEmpty(stdOutPath)) {
+                hOut = CreateFileW(stdOutPath, GENERIC_WRITE, FILE_SHARE_READ_WRITE, ref sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                if (hOut == INVALID_HANDLE_VALUE) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            }
+            if (!string.IsNullOrEmpty(stdErrPath)) {
+                hErr = CreateFileW(stdErrPath, GENERIC_WRITE, FILE_SHARE_READ_WRITE, ref sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                if (hErr == INVALID_HANDLE_VALUE) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            }
+            return StartProcessCore(filePath, argumentLine, workingDirectory, "", noWindow, 0, IntPtr.Zero, hOut, hErr);
+        }
+        finally {
+            if (hOut != IntPtr.Zero && hOut != INVALID_HANDLE_VALUE) { CloseHandle(hOut); }
+            if (hErr != IntPtr.Zero && hErr != INVALID_HANDLE_VALUE) { CloseHandle(hErr); }
+        }
+    }
+
+    private static HashSet<int> GetProcessTreePids(int rootPid) {
+        HashSet<int> result = new HashSet<int>();
+        result.Add(rootPid);
+        Dictionary<int, List<int>> children = new Dictionary<int, List<int>>();
+        IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE || snap == IntPtr.Zero) { return result; }
+        try {
+            PROCESSENTRY32W entry = new PROCESSENTRY32W();
+            entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            if (Process32FirstW(snap, ref entry)) {
+                do {
+                    int parent = unchecked((int)entry.th32ParentProcessID);
+                    int pid = unchecked((int)entry.th32ProcessID);
+                    List<int> list;
+                    if (!children.TryGetValue(parent, out list)) {
+                        list = new List<int>();
+                        children[parent] = list;
+                    }
+                    list.Add(pid);
+                } while (Process32NextW(snap, ref entry));
+            }
+        }
+        finally {
+            CloseHandle(snap);
+        }
+        Queue<int> queue = new Queue<int>();
+        queue.Enqueue(rootPid);
+        while (queue.Count > 0) {
+            int cur = queue.Dequeue();
+            List<int> kids;
+            if (!children.TryGetValue(cur, out kids)) { continue; }
+            foreach (int kid in kids) {
+                if (result.Add(kid)) { queue.Enqueue(kid); }
+            }
+        }
+        return result;
+    }
+
+    private static bool IsDialogButtonLabel(string text) {
+        if (string.IsNullOrWhiteSpace(text)) { return false; }
+        string clean = text.Replace("&", "").Trim().ToLowerInvariant();
+        return clean == "ok" || clean == "ок" || clean == "да" || clean == "нет" ||
+               clean == "отмена" || clean == "закрыть" || clean == "повтор" ||
+               clean == "повторить" || clean == "yes" || clean == "no" ||
+               clean == "cancel" || clean == "close" || clean == "retry";
+    }
+
+    public static GateModalWindowInfo[] EnumDesktopModalWindows(IntPtr hDesktop, int rootPid) {
+        if (hDesktop == IntPtr.Zero || rootPid <= 0) { return new GateModalWindowInfo[0]; }
+        HashSet<int> pids = GetProcessTreePids(rootPid);
+        List<GateModalWindowInfo> found = new List<GateModalWindowInfo>();
+        EnumWindowsProc cb = delegate(IntPtr hWnd, IntPtr lParam) {
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (!pids.Contains(unchecked((int)pid)) || !IsWindowVisible(hWnd)) { return true; }
+            StringBuilder clsSb = new StringBuilder(256);
+            GetClassNameW(hWnd, clsSb, clsSb.Capacity);
+            string cls = clsSb.ToString();
+            if (cls == "tooltips_class32" || cls == "IME" || cls == "MSCTFIME UI" || cls == "ConsoleWindowClass") {
+                return true;
+            }
+            StringBuilder titleSb = new StringBuilder(512);
+            GetWindowTextW(hWnd, titleSb, titleSb.Capacity);
+            string title = titleSb.ToString().Trim();
+            long style = GetWindowStyle(hWnd);
+            if ((style & WS_MINIMIZE) != 0) { return true; }
+
+            bool hasDialogButton = false;
+            StringBuilder textSb = new StringBuilder();
+            EnumWindowsProc childCb = delegate(IntPtr ch, IntPtr cl) {
+                if (!IsWindowVisible(ch)) { return true; }
+                StringBuilder cClsSb = new StringBuilder(128);
+                GetClassNameW(ch, cClsSb, cClsSb.Capacity);
+                string cCls = cClsSb.ToString();
+                StringBuilder cTxtSb = new StringBuilder(512);
+                GetWindowTextW(ch, cTxtSb, cTxtSb.Capacity);
+                string cTxt = cTxtSb.ToString().Trim();
+                if (cCls.Equals("Button", StringComparison.OrdinalIgnoreCase) && IsDialogButtonLabel(cTxt)) {
+                    hasDialogButton = true;
+                }
+                else if (cTxt.Length > 0 && textSb.Length < 400) {
+                    if (textSb.Length > 0) { textSb.Append(" | "); }
+                    textSb.Append(cTxt);
+                }
+                return true;
+            };
+            EnumChildWindows(hWnd, childCb, IntPtr.Zero);
+            GC.KeepAlive(childCb);
+
+            bool isModalClass = (cls == "#32770");
+            bool isDialogStyle = ((style & DS_MODALFRAME) != 0) || (((style & WS_POPUP) != 0) && hasDialogButton);
+            if (!isModalClass && !isDialogStyle && !hasDialogButton) { return true; }
+
+            string body = textSb.ToString();
+            if (body.Length > 400) { body = body.Substring(0, 400); }
+            found.Add(new GateModalWindowInfo {
+                Hwnd = hWnd,
+                Pid = unchecked((int)pid),
+                ClassName = cls,
+                Title = title,
+                Text = body
+            });
+            return true;
+        };
+        EnumDesktopWindows(hDesktop, cb, IntPtr.Zero);
+        GC.KeepAlive(cb);
+        return found.ToArray();
+    }
+}
+'@ -ErrorAction Stop
+}
+
+function Test-GateShowWindows {
+    $flagVar = Get-Variable -Name GateShowWindows -Scope Script -ErrorAction SilentlyContinue
+    if ($flagVar -and [bool]$flagVar.Value) { return $true }
+    if ($env:CI_SHOW_WINDOWS -and ($env:CI_SHOW_WINDOWS.Trim().ToLowerInvariant() -in @('1', 'true', 'yes'))) {
+        return $true
+    }
+    $cfgVar = Get-Variable -Name cfg -Scope Script -ErrorAction SilentlyContinue
+    if ($cfgVar -and $cfgVar.Value -is [hashtable]) {
+        if ([bool](Get-Setting $cfgVar.Value 'ShowPlatformWindows' $false)) { return $true }
+    }
+    return $false
+}
+
+function Initialize-GateBackgroundDesktop {
+    if (Test-GateShowWindows) { return $null }
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return $null }
+    $existing = Get-Variable -Name GateBgDesktop -Scope Script -ErrorAction SilentlyContinue
+    if ($existing -and $null -ne $existing.Value -and $existing.Value.Handle -ne [IntPtr]::Zero) {
+        return $existing.Value
+    }
+    Initialize-GateBackgroundHost
+    $envName = [string]$env:CI_GATE_DESKTOP
+    if ($envName) {
+        $opened = [GateBackgroundHost]::OpenHiddenDesktop($envName)
+        if ($opened -ne [IntPtr]::Zero) {
+            $state = [pscustomobject]@{ Name = $envName; Handle = $opened; Owned = $false }
+            Set-Variable -Name GateBgDesktop -Scope Script -Value $state
+            return $state
+        }
+    }
+    $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $name = 'GateBg_{0}_{1}' -f $PID, $suffix
+    $handle = [GateBackgroundHost]::CreateHiddenDesktop($name)
+    $state = [pscustomobject]@{ Name = $name; Handle = $handle; Owned = $true }
+    Set-Variable -Name GateBgDesktop -Scope Script -Value $state
+    $env:CI_GATE_DESKTOP = $name
+    return $state
+}
+
+function Close-GateBackgroundDesktop {
+    $existing = Get-Variable -Name GateBgDesktop -Scope Script -ErrorAction SilentlyContinue
+    if (-not $existing -or $null -eq $existing.Value) { return }
+    $state = $existing.Value
+    try {
+        if ($state.Handle -ne [IntPtr]::Zero -and ('GateBackgroundHost' -as [type])) {
+            $null = [GateBackgroundHost]::CloseHiddenDesktop($state.Handle)
+        }
+    }
+    catch { }
+    if ($state.Owned -and $env:CI_GATE_DESKTOP -eq $state.Name) {
+        Remove-Item Env:CI_GATE_DESKTOP -ErrorAction SilentlyContinue
+    }
+    Set-Variable -Name GateBgDesktop -Scope Script -Value $null
+}
+
+function Start-GateProcess {
+    param(
+        [string]$FilePath,
+        [string]$ArgumentLine = '',
+        [string]$WorkingDirectory = '',
+        [switch]$Console,
+        [switch]$NoWindow,
+        [switch]$Visible,
+        [string]$StdOutPath = '',
+        [string]$StdErrPath = '',
+        [Diagnostics.ProcessStartInfo]$StartInfo = $null
+    )
+    $show = $Visible -or (Test-GateShowWindows)
+    if ($null -ne $StartInfo) {
+        if (-not $show) {
+            $StartInfo.UseShellExecute = $false
+            $StartInfo.CreateNoWindow = $true
+            $StartInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+        }
+        return [Diagnostics.Process]::Start($StartInfo)
+    }
+    if ($StdOutPath -or $StdErrPath) {
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            Initialize-GateBackgroundHost
+            return [GateBackgroundHost]::StartProcessToFiles($FilePath, $ArgumentLine, $WorkingDirectory, $StdOutPath, $StdErrPath, (-not $show))
+        }
+    }
+    if ($show) {
+        $params = @{ FilePath = $FilePath; PassThru = $true; ErrorAction = 'Stop' }
+        if ($ArgumentLine) { $params['ArgumentList'] = $ArgumentLine }
+        if ($WorkingDirectory) { $params['WorkingDirectory'] = $WorkingDirectory }
+        return (Start-Process @params)
+    }
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        $params = @{ FilePath = $FilePath; PassThru = $true; ErrorAction = 'Stop' }
+        if ($ArgumentLine) { $params['ArgumentList'] = $ArgumentLine }
+        if ($WorkingDirectory) { $params['WorkingDirectory'] = $WorkingDirectory }
+        return (Start-Process @params)
+    }
+    Initialize-GateBackgroundHost
+    if ($Console -or $NoWindow) {
+        return [GateBackgroundHost]::StartProcess($FilePath, $ArgumentLine, $WorkingDirectory, '', $true, 0)
+    }
+    $desk = Initialize-GateBackgroundDesktop
+    $deskName = if ($desk) { [string]$desk.Name } else { '' }
+    return [GateBackgroundHost]::StartProcess($FilePath, $ArgumentLine, $WorkingDirectory, $deskName, $false, 4)
+}
+
+function Start-GateProcessWithStdout {
+    param(
+        [string]$FilePath,
+        [string]$ArgumentLine = '',
+        [string]$WorkingDirectory = '',
+        [switch]$Console,
+        [switch]$Visible
+    )
+    $show = $Visible -or (Test-GateShowWindows)
+    if ($show -or [Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo($FilePath, $ArgumentLine)
+        if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+        $psi.UseShellExecute = $false
+        if (-not $show) { $psi.CreateNoWindow = $true }
+        $psi.RedirectStandardOutput = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $proc = [Diagnostics.Process]::Start($psi)
+        return [pscustomobject]@{ Process = $proc; StandardOutput = $proc.StandardOutput }
+    }
+    Initialize-GateBackgroundHost
+    if ($Console) {
+        $res = [GateBackgroundHost]::StartProcessWithStdout($FilePath, $ArgumentLine, $WorkingDirectory, '', $true, 0)
+    }
+    else {
+        $desk = Initialize-GateBackgroundDesktop
+        $deskName = if ($desk) { [string]$desk.Name } else { '' }
+        $res = [GateBackgroundHost]::StartProcessWithStdout($FilePath, $ArgumentLine, $WorkingDirectory, $deskName, $false, 4)
+    }
+    return [pscustomobject]@{ Process = $res.Process; StandardOutput = $res.StandardOutput }
+}
+
+function Stop-GateProcessTree {
+    param(
+        $Process = $null,
+        [int]$ProcessId = 0,
+        [int]$WaitMs = 3000
+    )
+    $targetPid = $ProcessId
+    if ($null -ne $Process) {
+        try { if ($Process.HasExited) { return } } catch { }
+        try { if ($targetPid -le 0) { $targetPid = [int]$Process.Id } } catch { }
+    }
+    if ($targetPid -le 0) { return }
+    try {
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $taskkill
+            $psi.Arguments = '/PID {0} /T /F' -f $targetPid
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $kp = [Diagnostics.Process]::Start($psi)
+            if ($null -ne $kp) {
+                $null = $kp.WaitForExit(5000)
+                if (-not $kp.HasExited) { try { $kp.Kill() } catch { } }
+                $kp.Dispose()
+            }
+        }
+    }
+    catch { }
+    if ($null -ne $Process) {
+        try { if (-not $Process.HasExited) { $Process.Kill() } } catch { }
+        try { $null = $Process.WaitForExit($WaitMs) } catch { }
+    }
+    else {
+        try {
+            $found = [Diagnostics.Process]::GetProcessById($targetPid)
+            if (-not $found.HasExited) { $found.Kill() }
+            $null = $found.WaitForExit($WaitMs)
+            $found.Dispose()
+        }
+        catch { }
+    }
+}
+
+function Get-GateModalBlocker {
+    param($Process, [int]$ProcessId = 0)
+    $targetPid = $ProcessId
+    if ($null -ne $Process) {
+        try { if ($Process.HasExited) { return $null } } catch { return $null }
+        try { if ($targetPid -le 0) { $targetPid = [int]$Process.Id } } catch { return $null }
+    }
+    if ($targetPid -le 0) { return $null }
+    $existing = Get-Variable -Name GateBgDesktop -Scope Script -ErrorAction SilentlyContinue
+    if (-not $existing -or $null -eq $existing.Value -or $existing.Value.Handle -eq [IntPtr]::Zero) { return $null }
+    if (-not ('GateBackgroundHost' -as [type])) { return $null }
+    try {
+        $items = @([GateBackgroundHost]::EnumDesktopModalWindows($existing.Value.Handle, $targetPid))
+        if ($items.Count -eq 0) { return $null }
+        $first = $items[0]
+        $rawTitle = [string]$first.Title
+        $rawText = [string]$first.Text
+        if (Get-Command Get-MaskedLine -CommandType Function -ErrorAction SilentlyContinue) {
+            try { $rawTitle = Get-MaskedLine $rawTitle; $rawText = Get-MaskedLine $rawText } catch { }
+        }
+        $summary = ('окно «{0}» ({1})' -f $rawTitle, $first.ClassName)
+        if ($rawText) { $summary += ': ' + $rawText }
+        return [pscustomobject]@{
+            Signature = '{0}|{1}|{2}' -f $first.Hwnd.ToInt64(), $first.Pid, $rawTitle
+            Pid       = [int]$first.Pid
+            ClassName = [string]$first.ClassName
+            Title     = $rawTitle
+            Text      = $rawText
+            Summary   = $summary
+            Count     = $items.Count
+        }
+    }
+    catch {
+        return $null
+    }
+}
+
+#endregion

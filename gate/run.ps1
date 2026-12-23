@@ -87,6 +87,10 @@ param(
     [Parameter(ParameterSetName = 'Run')]
     [switch]$FreshBefore,
 
+    # Ручной диагностический режим: открывать окна платформы 1С на текущем рабочем столе.
+    [Parameter(ParameterSetName = 'Run')]
+    [switch]$ShowWindows,
+
     # ** Хлебников С.Ю. 20261202 Принудительная полная проверка всех расширений (-AllExtensions), даже если задан CheckOnly.
     [Parameter(ParameterSetName = 'Run')]
     [switch]$FullCheckConfig,
@@ -311,11 +315,15 @@ trap {
         if ($reason -eq 'остановлено из интерфейса ci.exe' -or $reason -like 'Продолжение отменено:*') { $outcome = 'cancelled' }
         Complete-GateOperation -Context $script:ResumeReport -Outcome $outcome -Text $reason
     }
+    if (Get-Command Close-GateBackgroundDesktop -CommandType Function -ErrorAction SilentlyContinue) {
+        try { Close-GateBackgroundDesktop } catch { }
+    }
     exit 1
 }
 
 $Root = $PSScriptRoot
 . (Join-Path $Root 'common.ps1')
+$script:GateShowWindows = [bool]$ShowWindows
 . (Join-Path $Root 'meta-ib.ps1')
 . (Join-Path $Root 'cluster-target.ps1')
 . (Join-Path $Root 'operation-report.ps1')
@@ -325,7 +333,7 @@ function Start-RunTelemetry {
     param([string]$Name)
     $script:RunTelemetry = Start-GateOperation $cfg $configPath $Name $ParentOperationId
     $script:GateOperation = $script:RunTelemetry
-    $script:UiOperation = $script:RunTelemetry
+    Set-UiOperation $script:RunTelemetry
     Write-OperationEvent $script:RunTelemetry 'step' @{stage='prepare';title='Подготовка прогона'}
 }
 
@@ -352,7 +360,7 @@ function Complete-RunTelemetry {
     Write-OperationEvent $script:RunTelemetry 'finish' $fields
     $script:RunTelemetry = $null
     $script:GateOperation = $null
-    $script:UiOperation = $null
+    Set-UiOperation $null
 }
 # Версия гейта - из заголовка этого файла (её ставит сборщик); показывается в меню у «Обновить гейт».
 $script:GateVersion = 'неизвестна'
@@ -460,8 +468,8 @@ function Start-RunPlatformProcess {
     param([string]$Exe, [string]$ArgumentLine, [string]$Title, [Diagnostics.ProcessStartInfo]$StartInfo)
     Test-UiStop
     try {
-        if ($null -ne $StartInfo) { $process = [Diagnostics.Process]::Start($StartInfo) }
-        else { $process = Start-Process -FilePath $Exe -ArgumentList $ArgumentLine -PassThru -ErrorAction Stop }
+        if ($null -ne $StartInfo) { $process = Start-GateProcess -FilePath $Exe -StartInfo $StartInfo }
+        else { $process = Start-GateProcess -FilePath $Exe -ArgumentLine $ArgumentLine }
     }
     catch { throw ("Не удалось запустить {0} для шага «{1}». Проверь путь V8Bin и право запуска программы. Причина: {2}" -f $Exe, $Title, (Get-MaskedLine $_.Exception.Message)) }
     Register-UiProcess $process
@@ -492,7 +500,16 @@ function Invoke-V8 {
         $exitCode = $process.ExitCode
     }
     else {
-        try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+        $modalText = ''
+        if (Get-Variable -Name UiLastModalBlocker -Scope Script -ErrorAction SilentlyContinue) {
+            $modalText = [string]$script:UiLastModalBlocker
+        }
+        if (-not $modalText -and (Get-Command Get-GateModalBlocker -CommandType Function -ErrorAction SilentlyContinue)) {
+            $mb = Get-GateModalBlocker -Process $process
+            if ($null -ne $mb) { $modalText = [string]$mb.Summary }
+        }
+        if ($modalText) { Write-RunLog ('  Таймаут, обнаружен модальный диалог: ' + $modalText) }
+        Stop-GateProcessTree -Process $process -WaitMs 3000
     }
     $watch.Stop()
 
@@ -865,6 +882,13 @@ function Save-ProcessWindows {
             catch { }
             if ($shotName) { $description = "{0} снимок {1}" -f $description, $shotName }
             $descriptions.Add($description)
+        }
+        if ($number -eq 0 -and (Get-Command Get-GateModalBlocker -CommandType Function -ErrorAction SilentlyContinue)) {
+            $hiddenModal = Get-GateModalBlocker -ProcessId $ProcessId
+            if ($null -ne $hiddenModal) {
+                $number++
+                $descriptions.Add([string]$hiddenModal.Summary)
+            }
         }
         if ($number -eq 0) { $descriptions.Add('видимых окон у клиента нет') }
     }
@@ -4460,7 +4484,7 @@ function Read-MenuResumeRequest {
         $script:ResumeReport = $null
         Complete-RunTelemetry 'failed' 1
         $script:GateOperation = $sourceOperation
-        $script:UiOperation = $sourceOperation
+        Set-UiOperation $sourceOperation
         Write-Host ('  ' + $reason) -ForegroundColor Yellow
         Wait-UiAcknowledge
         return $null
@@ -4471,7 +4495,7 @@ function Read-MenuResumeRequest {
         $script:ResumeReport = $null
         Complete-RunTelemetry 'cancelled' 0
         $script:GateOperation = $sourceOperation
-        $script:UiOperation = $sourceOperation
+        Set-UiOperation $sourceOperation
     }
     return $request
 }
@@ -5162,14 +5186,10 @@ function Invoke-UtSession {
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $consoleRead = $null
     if ($interactiveLog) {
-        $info = New-Object System.Diagnostics.ProcessStartInfo($v8c, $argLine)
-        $info.WorkingDirectory = (Get-Location).ProviderPath
-        $info.UseShellExecute = $false
-        $info.CreateNoWindow = $true
-        $info.RedirectStandardOutput = $true
-        $info.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-        $process = Start-RunPlatformProcess -Exe $v8c -StartInfo $info -Title $Title
-        $reader = $process.StandardOutput
+        $startedProc = Start-GateProcessWithStdout -FilePath $v8c -ArgumentLine $argLine -WorkingDirectory ((Get-Location).ProviderPath)
+        $process = $startedProc.Process
+        Register-UiProcess $process
+        $reader = $startedProc.StandardOutput
         $consoleRead = @{ Reader = $reader; Next = $reader.ReadLineAsync() }
         Send-UiEvent @{kind = 'test-log'; title = 'YAxUnit · вывод клиента'}
     } else {
@@ -5212,15 +5232,15 @@ function Invoke-UtSession {
             # Код возврата записан, отчёт - перед ним; клиент закрывается сам.
             $exitWait = [System.Diagnostics.Stopwatch]::StartNew()
             while (-not $process.WaitForExit(250) -and $exitWait.Elapsed.TotalSeconds -lt 60) { Test-UiStop; Receive-UtConsole $consoleRead }
-            if (-not $process.HasExited) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+            if (-not $process.HasExited) { Stop-GateProcessTree -Process $process -WaitMs 3000 }
         }
         elseif ($state -eq 'junit') {
             Write-RunLog '  YAxUnit: отчёт jUnit есть, кода возврата нет - итог по отчёту'
-            if (-not $process.HasExited) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+            if (-not $process.HasExited) { Stop-GateProcessTree -Process $process -WaitMs 3000 }
         }
         elseif (-not $process.HasExited) {
             $windows = @(Save-ProcessWindows -ProcessId $process.Id -FilePrefix (Join-Path $OutDir 'client'))
-            try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+            Stop-GateProcessTree -Process $process -WaitMs 3000
         }
     } finally {
         if ($consoleRead) { $consoleRead.Reader.Dispose() }
@@ -5414,7 +5434,7 @@ function Invoke-UtParallelSessions {
                     if ($newState -eq 'done' -or $newState -eq 'junit') {
                         if ($newState -eq 'junit') {
                             Write-RunLog ("  YAxUnit w{0}/{1}: отчёт jUnit есть, кода возврата нет - итог по отчёту" -f $w.Index, $workerCount)
-                            if (-not $w.Process.HasExited) { try { Stop-Process -Id $w.Process.Id -Force -ErrorAction Stop } catch { } }
+                            if (-not $w.Process.HasExited) { Stop-GateProcessTree -Process $w.Process -WaitMs 3000 }
                         }
                         $doneCount++
                         $activeCount--
@@ -5438,13 +5458,13 @@ function Invoke-UtParallelSessions {
             if ($w.State -eq 'done') {
                 $exitWait = [System.Diagnostics.Stopwatch]::StartNew()
                 while (-not $w.Process.WaitForExit(250) -and $exitWait.Elapsed.TotalSeconds -lt 60) { Test-UiStop }
-                if (-not $w.Process.HasExited) { try { Stop-Process -Id $w.Process.Id -Force -ErrorAction Stop } catch { } }
+                if (-not $w.Process.HasExited) { Stop-GateProcessTree -Process $w.Process -WaitMs 3000 }
             }
             elseif (-not $w.Process.HasExited) {
                 if ($null -ne $fatalWorker -and $w.Index -eq $fatalWorker.Index) {
                     $w.Windows = @(Save-ProcessWindows -ProcessId $w.Process.Id -FilePrefix (Join-Path $w.Dir 'client'))
                 }
-                try { Stop-Process -Id $w.Process.Id -Force -ErrorAction Stop } catch { }
+                Stop-GateProcessTree -Process $w.Process -WaitMs 3000
             }
             if ($w.Process.HasExited -and $w.ExitCode -eq '') { $w.ExitCode = $w.Process.ExitCode }
             if (Test-Path -LiteralPath $w.ExitFile) {
@@ -5455,7 +5475,7 @@ function Invoke-UtParallelSessions {
     finally {
         foreach ($w in $workers) {
             if ($null -ne $w.Process -and -not $w.Process.HasExited) {
-                try { Stop-Process -Id $w.Process.Id -Force -ErrorAction Stop } catch { }
+                Stop-GateProcessTree -Process $w.Process -WaitMs 3000
             }
         }
     }
@@ -6384,7 +6404,7 @@ if ($showMainMenu) {
         if ($choice -in @('accept','stats','tests','runs')) {
             $menuOperation = Start-GateOperation $cfg $configPath $choice
             $script:GateOperation = $menuOperation
-            $script:UiOperation = $menuOperation
+            Set-UiOperation $menuOperation
         }
         try {
         # ** Хлебников С.Ю. 20261124 конец
@@ -6566,10 +6586,10 @@ if ($showMainMenu) {
             }
             if ($script:RunTelemetry) {
                 $script:GateOperation = $script:RunTelemetry
-                $script:UiOperation = $script:RunTelemetry
+                Set-UiOperation $script:RunTelemetry
             } else {
                 $script:GateOperation = $previousOperation
-                $script:UiOperation = $previousOperation
+                Set-UiOperation $previousOperation
             }
         }
         # ** Хлебников С.Ю. 20261124 конец
@@ -7351,8 +7371,13 @@ finally {
             Start-Sleep -Milliseconds 200
         }
         if (-not $proc.HasExited) {
-            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
-            try { [void]$proc.WaitForExit(2000) } catch { }
+            if (Get-Command Stop-GateProcessTree -CommandType Function -ErrorAction SilentlyContinue) {
+                Stop-GateProcessTree -Process $proc -WaitMs 2000
+            }
+            else {
+                try { $proc.Kill() } catch { }
+                try { $null = $proc.WaitForExit(2000) } catch { }
+            }
             return [pscustomobject]@{ Ok = $false; TimedOut = $true; Done = $null; Error = ("таймаут {0} с" -f $limitSec) }
         }
         $proc.WaitForExit()
@@ -7380,7 +7405,7 @@ finally {
         }
         if ($null -ne $proc) {
             if (-not $proc.HasExited) {
-                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+                Stop-GateProcessTree -Process $proc -WaitMs 2000
             }
             $proc.Dispose()
         }
@@ -7672,7 +7697,7 @@ function Complete-CanaryStepResult {
         $windows = @()
         if ($null -ne $Process) {
             $windows = @(Save-ProcessWindows -ProcessId $Process.Id -FilePrefix (Join-Path $RunDir ("canary_{0}" -f $UserNumber)))
-            try { Stop-Process -Id $Process.Id -Force -ErrorAction Stop } catch { }
+            Stop-GateProcessTree -Process $Process -WaitMs 3000
             [System.IO.File]::WriteAllLines((Join-Path $RunDir ("canary_{0}_windows.txt" -f $UserNumber)), [string[]]$windows, $Utf8Bom)
         }
         if (Test-Path -LiteralPath ($OutFile + '.started')) {
@@ -7748,7 +7773,7 @@ function Invoke-GateActionsStep {
     if ($fused) {
         $canaryAppeared = (Test-Path -LiteralPath $canaryOutFile)
         if ($appeared -or $canaryAppeared) {
-            if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+            if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { Stop-GateProcessTree -Process $process -WaitMs 3000 }
         }
         $phaseBeforeCanary = $script:StepPhase
         $script:StepPhase = 'canary'
@@ -7767,7 +7792,7 @@ function Invoke-GateActionsStep {
         $exitedBeforeStop = $process.HasExited
         if (-not $exitedBeforeStop) {
             # PrintWindow ждёт ответа окна. Снимок зависшего клиента мог остановить обработку тайм-аута.
-            try { Stop-Process -Id $process.Id -Force -ErrorAction Stop }
+            try { Stop-GateProcessTree -Process $process -WaitMs 3000 }
             catch { Write-RunLog ('Не удалось остановить клиент действий (PID {0}): {1}' -f $process.Id, $_.Exception.Message) }
         }
         $stage = 'нет отметки об открытии обработки. Проверь вход в базу и запуск обработки по журналу регистрации 1С'
@@ -7783,7 +7808,7 @@ function Invoke-GateActionsStep {
         Add-StepResult -Name $stepName -Status 'FAIL' -Detail ('за {0} с итога нет: {1}' -f $seconds, $stage) -Log $paramsFile -Seconds $seconds -Diagnostic $actFailDiag
         return
     }
-    if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+    if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { Stop-GateProcessTree -Process $process -WaitMs 3000 }
     $result = @([System.IO.File]::ReadAllLines($outFile, [System.Text.Encoding]::UTF8) | ForEach-Object { $_.TrimStart([char]0xFEFF) })
     $value = { param([string]$Key) $row = @($result | Where-Object { $_.StartsWith($Key + '=') } | Select-Object -Last 1); if ($row.Count -eq 0) { return '' }; return $row[0].Substring($Key.Length + 1) }
     $status = & $value 'status'
@@ -7937,7 +7962,7 @@ function Complete-CurrentBackgroundCheck {
     $finished = Wait-UiProcess -Process $background.Process -Watch $background.Watch -TimeoutSec $background.TimeoutSec -Title $background.Title -Expected $background.Expected
     $exitCode = $null
     if ($finished) { $background.Process.WaitForExit(); $exitCode = $background.Process.ExitCode }
-    else { try { Stop-Process -Id $background.Process.Id -Force -ErrorAction Stop } catch { } }
+    else { Stop-GateProcessTree -Process $background.Process -WaitMs 3000 }
     $background.Watch.Stop()
     $waitWatch.Stop()
     $seconds = [int]$background.Watch.Elapsed.TotalSeconds
@@ -8605,13 +8630,13 @@ function Complete-SelfCheckSession {
     if ($state -eq 'result') {
         # После записи итога обработка закрывает 1С сама.
         if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) {
-            try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+            Stop-GateProcessTree -Process $process -WaitMs 3000
         }
     }
     elseif ($state -ne 'exited') {
         # Сначала снимаем окна клиента, потом закрываем его.
         $windows = @(Save-ProcessWindows -ProcessId $process.Id -FilePrefix (Join-Path $OutDir 'client'))
-        try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+        Stop-GateProcessTree -Process $process -WaitMs 3000
         [System.IO.File]::WriteAllLines((Join-Path $OutDir 'client_windows.txt'), [string[]]$windows, $Utf8Bom)
     }
     $Session.Watch.Stop()
@@ -10139,11 +10164,11 @@ function Get-BlockingSessions {
     }
     Complete-UiProgress
     if (-not (Test-Path -LiteralPath $outFile)) {
-        try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+        Stop-GateProcessTree -Process $process -WaitMs 3000
         $lines.Add(("кто мешает, узнать не получилось: вход в базу за {0} с не удался" -f [int]$watch.Elapsed.TotalSeconds))
         return $lines.ToArray()
     }
-    if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+    if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { Stop-GateProcessTree -Process $process -WaitMs 3000 }
 
     $content = @(Get-Content -LiteralPath $outFile -Encoding UTF8)
     $sessions = @($content | Where-Object { $_ -like 'session=*' })
@@ -10307,7 +10332,7 @@ function Start-CheckedStateSnapshot {
     if ($Config) { $snapshotArgs += @('-Config', ('"{0}"' -f $Config)) }
     try {
         Test-UiStop
-        $snapshotProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList ($snapshotArgs -join ' ') -NoNewWindow -PassThru -RedirectStandardOutput $snapshotLog -RedirectStandardError ($snapshotLog + '.err')
+        $snapshotProcess = Start-GateProcess -FilePath 'powershell.exe' -ArgumentLine ($snapshotArgs -join ' ') -Console -StdOutPath $snapshotLog -StdErrPath ($snapshotLog + '.err')
         Register-UiProcess $snapshotProcess
         $script:CheckedStateTask = [pscustomobject]@{
             Process     = $snapshotProcess
@@ -10595,12 +10620,12 @@ function Invoke-ProcessingSession {
 
     $windows = @()
     if ($state -eq 'result') {
-        # Итог записан; клиент закрывается сам, файл дописан, когда процесс вышел.
-        if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+        # После записи итога обработка закрывает 1С сама, файл дописан, когда процесс вышел.
+        if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { Stop-GateProcessTree -Process $process -WaitMs 3000 }
     }
     elseif (-not $process.HasExited) {
         $windows = @(Save-ProcessWindows -ProcessId $process.Id -FilePrefix (Join-Path $OutDir 'client'))
-        try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+        Stop-GateProcessTree -Process $process -WaitMs 3000
     }
 
     $values = @{}
@@ -10725,11 +10750,11 @@ function Invoke-ProcessingBatchSession {
 
     $windows = @()
     if ($state -eq 'done') {
-        if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { } }
+        if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) { Stop-GateProcessTree -Process $process -WaitMs 3000 }
     }
     elseif (-not $process.HasExited) {
         $windows = @(Save-ProcessWindows -ProcessId $process.Id -FilePrefix (Join-Path $BatchDir 'client'))
-        try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+        Stop-GateProcessTree -Process $process -WaitMs 3000
     }
     $startedVer = [string](Get-Setting (Read-KeyValueFile $startedFile) 'started' '')
     $exitCode = $(if ($process.HasExited) { $process.ExitCode } else { '' })
@@ -12222,7 +12247,7 @@ else {
         if (-not $fileAppeared -and (Test-Path -LiteralPath $outFile)) { $fileAppeared = $true }
         if ($fileAppeared) {
             if (-not (Wait-UiProcess -Process $process -TimeoutSec 60)) {
-                try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch { }
+                Stop-GateProcessTree -Process $process -WaitMs 3000
             }
         }
         $null = Complete-CanaryStepResult -User $user -UserNumber $userNumber -OutFile $outFile -Process $process `
@@ -13081,7 +13106,7 @@ if ($decision -ne 'rolledBack' -and $decision -ne 'rollbackFailed') {
 finally {
     try { Exit-TestWriteWindow }
     finally {
-        try { Stop-ProcessingBuild } finally { try { Stop-CheckedStateSnapshot } finally { Clear-TestBaseLocks } }
+        try { Stop-ProcessingBuild } finally { try { Stop-CheckedStateSnapshot } finally { try { Clear-TestBaseLocks } finally { Close-GateBackgroundDesktop } } }
     }
 }
 if ($useIbcmdMetaIb -and (Get-Command Start-GateMetaIbBackgroundSync -ErrorAction SilentlyContinue)) {

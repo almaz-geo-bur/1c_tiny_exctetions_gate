@@ -5,13 +5,26 @@ function Invoke-WorkerDesigner {
     $argList = @('DESIGNER', ('/S"{0}\{1}"' -f $Profile.Server,$Profile.Base),
         ('/N"{0}"' -f $Profile.User), ('/P"{0}"' -f $Profile.Password),
         '/DisableStartupDialogs', '/DisableStartupMessages') + $Command + @('/Out', ('"{0}"' -f $Log))
-    try { $proc = Start-Process -FilePath $Profile.Designer -ArgumentList $argList -WindowStyle Hidden -PassThru -ErrorAction Stop }
+    $argLine = $argList -join ' '
+    try {
+        if (Get-Command Start-GateProcess -CommandType Function -ErrorAction SilentlyContinue) {
+            $proc = Start-GateProcess -FilePath $Profile.Designer -ArgumentLine $argLine
+        }
+        else {
+            $proc = Start-Process -FilePath $Profile.Designer -ArgumentList $argList -WindowStyle Hidden -PassThru -ErrorAction Stop
+        }
+    }
     catch { throw ("Конфигуратор не запустился для {0}. Проверьте наличие {1} и право запуска под пользователем исполнителя. {2}" -f $Command[0], $Profile.Designer, $_.Exception.GetBaseException().Message) }
     try {
         $null = $proc.Handle
         if (-not $proc.WaitForExit(1200000)) {
-            $proc.Kill()
-            $proc.WaitForExit()
+            if (Get-Command Stop-GateProcessTree -CommandType Function -ErrorAction SilentlyContinue) {
+                Stop-GateProcessTree -Process $proc -WaitMs 3000
+            }
+            else {
+                $proc.Kill()
+                $proc.WaitForExit()
+            }
             throw ("Операция Конфигуратора {0} заняла больше 20 минут. Проверьте блокировки тестовой базы и последние записи в {1}, прежде чем повторять задание." -f $Command[0], $Log)
         }
         if (-not [IO.File]::Exists($Log)) {

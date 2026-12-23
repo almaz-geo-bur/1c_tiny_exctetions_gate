@@ -971,14 +971,25 @@ function Watch-RunProgress {
                     }
                     $gh = $candidate
                 }
-                $head = Get-GhHead -Gh $gh -Branch $branch
-                if ($head.Empty) { throw 'Репозиторий пуст' }
                 $change = [pscustomobject]@{ Path = "live/$id.txt"; Bytes = $Utf8NoBom.GetBytes($content) }
-                $commit = New-GhCommit -Gh $gh -Parent $head.Sha -Changes @($change) -Message ("Ход прогона {0}" -f $id)
-                if ($head.Sha) { Set-GhBranch -Gh $gh -Branch $branch -Sha $commit }
-                else { Set-GhBranch -Gh $gh -Branch $branch -Sha $commit -Create }
-                $previous = $content
-                $failed = $false
+                for ($try = 1; $try -le 6; $try++) {
+                    $head = Get-GhHead -Gh $gh -Branch $branch
+                    if ($head.Empty) { throw 'Репозиторий пуст' }
+                    $commit = New-GhCommit -Gh $gh -Parent $head.Sha -Changes @($change) -Message ("Ход прогона {0}" -f $id)
+                    try {
+                        if ($head.Sha) { Set-GhBranch -Gh $gh -Branch $branch -Sha $commit }
+                        else { Set-GhBranch -Gh $gh -Branch $branch -Sha $commit -Create }
+                        $previous = $content
+                        $failed = $false
+                        break
+                    }
+                    catch {
+                        $errText = $_.Exception.Message
+                        $isRace = ($errText -match '422|fast.?forward|не перематывается вперёд|Reference cannot be updated|already exists')
+                        if (-not $isRace -or $try -ge 6) { throw }
+                        if (-not $gh.FakeDir) { Start-Sleep -Milliseconds (300 * $try) }
+                    }
+                }
             }
         } catch {
             if (-not $failed) { Write-PublishLog $Dir 'Промежуточный журнал не отправлен. При следующем опросе будет повтор.' }

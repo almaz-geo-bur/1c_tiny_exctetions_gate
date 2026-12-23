@@ -46,8 +46,6 @@ func findBaseDir(explicit string) (string, error) {
 	return "", fmt.Errorf("не нашёл run.ps1: ci.exe должен лежать в папке гейта (C:\\ci)")
 }
 
-func hideChildWindow(cmd *exec.Cmd) {}
-
 // restartTarget - какой ci.exe запускать при перезапуске после обновления гейта: тот, что лежит в папке гейта
 // (работающий установщик переименовал в ci.exe.old, новый положил рядом); нет его - тот же файл, что работает.
 func restartTarget(baseDir, self string) string {
@@ -99,10 +97,15 @@ func defaultFontSize() int {
 }
 
 func main() {
+	if os.Getenv("CI_BG_SUPERVISOR") == "1" {
+		os.Exit(runBackgroundSupervisor())
+	}
 	dirFlag := flag.String("dir", "", "папка гейта (по умолчанию - папка ci.exe)")
 	deploy := flag.Bool("deploy", false, "сразу обновление рабочей базы (deploy.ps1)")
 	status := flag.Bool("status", false, "deploy.ps1 -StatusOnly: итог гейта и сравнение temp и рабочей")
 	settings := flag.Bool("settings", false, "настройки (settings.ps1)")
+	attach := flag.Bool("attach", false, "подключиться к активной фоновой операции без запуска новой")
+	showWindows := flag.Bool("show-windows", false, "открывать окна платформы 1С на текущем рабочем столе")
 	showVersion := flag.Bool("version", false, "версия")
 	fontSize := flag.Int("font", defaultFontSize(), "высота шрифта консоли, 0 - не менять (или переменная CI_FONT)")
 	flag.Parse()
@@ -126,12 +129,29 @@ func main() {
 	if *settings {
 		script = "settings.ps1"
 	}
+	if *showWindows && script != "settings.ps1" {
+		extra = append(extra, "-ShowWindows")
+	}
 
 	// Тёмный фон задаём сами: иначе lipgloss спрашивает цвет фона у терминала и ждёт ответа до 5 секунд.
 	lipgloss.SetHasDarkBackground(true)
 	restoreFont := enlargeConsoleFont(*fontSize)
 	defer restoreFont()
 	m := newModel(baseDir, script, extra)
+	if *attach {
+		meta, err := loadActiveSession(baseDir)
+		if err != nil {
+			restoreFont()
+			fmt.Fprintln(os.Stderr, "ci:", err)
+			os.Exit(1)
+		}
+		if meta == nil {
+			restoreFont()
+			fmt.Fprintln(os.Stderr, "Активная фоновая операция не найдена.")
+			os.Exit(1)
+		}
+		m.attachOnly = true
+	}
 	program = tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	final, err := program.Run()
 	if err != nil {
@@ -139,11 +159,16 @@ func main() {
 		os.Exit(1)
 	}
 	if fm, ok := final.(model); ok {
-		if fm.running && fm.eng != nil {
-			// Вышли, пока скрипт работает (не должно быть: q при работе - остановка). Просим остановиться.
-			_ = fm.eng.requestStop()
-		}
 		restoreFont()
+		if fm.running && fm.eng != nil && !fm.stopSent {
+			// Нажата клавиша b, закрыто окно или оборван RDP: процесс продолжает работу в фоне.
+			if opID := fm.eng.getOperationID(); opID != "" {
+				fmt.Fprintf(os.Stderr, "Операция %s продолжается в фоне. Для возврата: ci -attach\n", opID)
+			} else {
+				fmt.Fprintln(os.Stderr, "Операция продолжается в фоне. Для возврата: ci -attach")
+			}
+			os.Exit(0)
+		}
 		if fm.restartAfter && !fm.running && fm.exitCode == 0 {
 			// Гейт обновлён, человек выбрал «Перезапустить ci»: шрифт консоли уже возвращён, новый ci поставит свой.
 			os.Exit(restartSelf(baseDir, os.Args[1:]))

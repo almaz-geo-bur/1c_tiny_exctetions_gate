@@ -396,6 +396,7 @@ function Show-Canary {
     # demo: канарейка посидит, «проверит» и случайно покажет успех или провал; сервер не зовёт, файл не пишет.
     $arguments.Add(('/C"canary;demo;out={0};wait=6"' -f $outFile))
     Test-UiStop
+    # Намеренно видимое демонстрационное окно канарейки по явному выбору оператора в настройках.
     $process = Start-Process -FilePath $client -ArgumentList ($arguments -join ' ') -PassThru
     Register-UiProcess $process
     # Ждём отметку «канарейка открылась» (файл .started): так видно, вошёл ли клиент в базу.

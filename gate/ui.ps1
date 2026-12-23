@@ -52,11 +52,56 @@ $script:UiTelemetryLast = $null
 $script:UiTelemetryLogOwner = $null
 $script:UiTelemetryLogCategory = ''
 $script:UiProgressSent = $null
+$script:UiLastModalBlocker = ''
+$script:UiPublishedOperationId = ''
 $script:UiKeys = @('1', '2', '3', '4', '5', '6', '7', '8', '9') + @([char[]]'abcdefghijklmnopqrstuvwxyz' | ForEach-Object { [string]$_ })
 
 function Set-UiOperation {
     param($Operation)
     $script:UiOperation = $Operation
+    if ($null -eq $Operation) {
+        $script:UiPublishedOperationId = ''
+        return
+    }
+    if ($script:UiChannelDir -and $Operation.PSObject.Properties['Dir'] -and $Operation.Dir) {
+        $opId = [IO.Path]::GetFileName([string]$Operation.Dir)
+        if ($opId -and $opId -cne $script:UiPublishedOperationId) {
+            try {
+                if (-not [IO.Directory]::Exists($script:UiChannelDir)) { $null = [IO.Directory]::CreateDirectory($script:UiChannelDir) }
+                $idPath = Join-Path $script:UiChannelDir 'operation.id'
+                $tmpPath = ('{0}.{1}.{2}.tmp' -f $idPath, $PID, [Guid]::NewGuid().ToString('N'))
+                [IO.File]::WriteAllText($tmpPath, $opId, (New-Object System.Text.UTF8Encoding($false)))
+                Move-Item -LiteralPath $tmpPath -Destination $idPath -Force
+            } catch { }
+            try { Send-UiEvent @{ kind = 'operation'; text = $opId } } catch { }
+            $script:UiPublishedOperationId = $opId
+        }
+    }
+}
+
+function Get-NextUiQuestionId {
+    if (-not $script:UiChannelDir) {
+        $script:UiQuestionId++
+        return $script:UiQuestionId
+    }
+    $persisted = 0
+    $qidPath = Join-Path $script:UiChannelDir 'qid.txt'
+    if ([IO.File]::Exists($qidPath)) {
+        $parsed = 0
+        try {
+            $raw = [IO.File]::ReadAllText($qidPath, (New-Object System.Text.UTF8Encoding($false))).Trim().TrimStart([char]0xFEFF)
+            if ([int]::TryParse($raw, [ref]$parsed) -and $parsed -gt 0) { $persisted = $parsed }
+        } catch { }
+    }
+    $next = [Math]::Max($script:UiQuestionId, $persisted) + 1
+    $script:UiQuestionId = $next
+    try {
+        if (-not [IO.Directory]::Exists($script:UiChannelDir)) { $null = [IO.Directory]::CreateDirectory($script:UiChannelDir) }
+        $tmpPath = ('{0}.{1}.{2}.tmp' -f $qidPath, $PID, [Guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($tmpPath, [string]$next, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmpPath -Destination $qidPath -Force
+    } catch { }
+    return $next
 }
 
 function Initialize-Ui {
@@ -70,6 +115,9 @@ function Initialize-Ui {
         }
         $script:UiAnimate = $false
         [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        if ($null -ne $script:UiOperation) {
+            Set-UiOperation $script:UiOperation
+        }
     }
 }
 
@@ -347,14 +395,19 @@ function Test-UiStop {
     if (-not $UiStopState.Path -or $UiStopState.Stopping -or -not [IO.File]::Exists($UiStopState.Path)) { return }
     foreach ($child in $UiStopState.Children) {
         if ($child.HasExited) { continue }
-        try {
-            # В Windows PowerShell 5.1 Kill() завершает только корень. У Git и запуска платформы бывают дочерние процессы.
-            $null = & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $child.Id /T /F 2>&1
-        } catch { }
-        try {
-            if (-not $child.HasExited) { $child.Kill() }
-            if (-not $child.WaitForExit(3000)) { Write-Warning ("Процесс {0} не подтвердил завершение." -f $child.Id) }
-        } catch { if (-not $child.HasExited) { Write-Warning ("Не удалось завершить процесс {0}: {1}" -f $child.Id, $_.Exception.Message) } }
+        if (Get-Command Stop-GateProcessTree -CommandType Function -ErrorAction SilentlyContinue) {
+            Stop-GateProcessTree -Process $child -WaitMs 3000
+        }
+        else {
+            try {
+                # В Windows PowerShell 5.1 Kill() завершает только корень. У Git и запуска платформы бывают дочерние процессы.
+                $null = & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $child.Id /T /F 2>&1
+            } catch { }
+            try {
+                if (-not $child.HasExited) { $child.Kill() }
+                if (-not $child.WaitForExit(3000)) { Write-Warning ("Процесс {0} не подтвердил завершение." -f $child.Id) }
+            } catch { if (-not $child.HasExited) { Write-Warning ("Не удалось завершить процесс {0}: {1}" -f $child.Id, $_.Exception.Message) } }
+        }
     }
     if ($UiStopState.Boundary) {
         # Выход из рабочего блока проходит через finally. Обычный catch шага не сможет принять q за сбой и повторить запись.
@@ -494,8 +547,7 @@ function Request-UiAnswer {
     # ответ - объект с полем polled.
     param([hashtable]$Question, [scriptblock]$Poll = $null, [scriptblock]$OnIdle = $null)
     Test-UiStop
-    $script:UiQuestionId++
-    $id = $script:UiQuestionId
+    $id = Get-NextUiQuestionId
     $Question['id'] = $id
     $Question['poll'] = ($null -ne $Poll)
     $answerFile = Join-Path $script:UiChannelDir ("a-{0}.json" -f $id)
@@ -514,6 +566,8 @@ function Request-UiAnswer {
                 if ($env:CI_FAST_POLL -ne '1') { Start-Sleep -Milliseconds 50 }
                 $text = [System.IO.File]::ReadAllText($answerFile, [System.Text.Encoding]::UTF8)
                 Remove-Item -LiteralPath $answerFile -Force -ErrorAction SilentlyContinue
+                # Маркер завершения вопроса без содержимого ответа (секреты не попадают в журнал).
+                try { Send-UiEvent @{ kind = 'answered'; id = $id } } catch { }
                 $answer = $text | ConvertFrom-Json -ErrorAction Stop
                 if ([bool](Get-UiField $answer 'cancel' $false)) { $askLog.Outcome = 'cancelled' }
                 elseif ($kind -eq 'view') { $askLog.Outcome = 'closed' }
@@ -1127,11 +1181,57 @@ function Complete-UiProgress {
 
 function Wait-UiProcess {
     # Ждёт процесс до $TimeoutSec, рисуя строку хода. Возвращает $true, если процесс завершился сам.
-    param($Process, [System.Diagnostics.Stopwatch]$Watch = [Diagnostics.Stopwatch]::StartNew(), [int]$TimeoutSec, [string]$Title, [double]$Expected = 0)
+    param($Process, [System.Diagnostics.Stopwatch]$Watch = [Diagnostics.Stopwatch]::StartNew(), [int]$TimeoutSec, [string]$Title, [double]$Expected = 0, [int]$ModalWarnSec = 10)
+    $warnSec = $ModalWarnSec
+    $cfgVar = Get-Variable -Name cfg -Scope Script -ErrorAction SilentlyContinue
+    if ($cfgVar -and $cfgVar.Value -is [hashtable] -and $cfgVar.Value.ContainsKey('ModalBlockerWarnSec')) {
+        $cfgWarn = 0
+        if ([int]::TryParse([string]$cfgVar.Value['ModalBlockerWarnSec'], [ref]$cfgWarn) -and $cfgWarn -gt 0) { $warnSec = $cfgWarn }
+    }
+    $nextModalCheck = 2.0
+    $modalSignature = ''
+    $modalFirstAt = 0.0
+    $modalWarned = $false
+    $hasModalFn = [bool](Get-Command Get-GateModalBlocker -CommandType Function -ErrorAction SilentlyContinue)
+    $script:UiLastModalBlocker = ''
     while ($true) {
         Test-UiStop
         if ($Process.WaitForExit(250)) { Test-UiStop; Complete-UiProgress; return $true }
-        if ($Watch.Elapsed.TotalSeconds -ge $TimeoutSec) { Complete-UiProgress; return $false }
-        if ($Title) { Write-UiProgress -Title $Title -Elapsed $Watch.Elapsed.TotalSeconds -Expected $Expected }
+        $elapsed = $Watch.Elapsed.TotalSeconds
+        if ($hasModalFn -and $elapsed -ge $nextModalCheck) {
+            $nextModalCheck = $elapsed + 2.0
+            $blocker = Get-GateModalBlocker -Process $Process
+            if ($null -ne $blocker) {
+                if ($blocker.Signature -ne $modalSignature) {
+                    $modalSignature = $blocker.Signature
+                    $modalFirstAt = $elapsed
+                    $modalWarned = $false
+                }
+                elseif (-not $modalWarned -and ($elapsed - $modalFirstAt) -ge $warnSec) {
+                    $modalWarned = $true
+                    $script:UiLastModalBlocker = [string]$blocker.Summary
+                    $msg = ('Модальный диалог на скрытом рабочем столе ({0}, {1} с): {2}' -f $Title, [int]($elapsed - $modalFirstAt), $blocker.Summary)
+                    if (Get-Command Write-RunLog -CommandType Function -ErrorAction SilentlyContinue) {
+                        try { Write-RunLog ('[WARN] ' + $msg) } catch { }
+                    }
+                    Write-Warning $msg
+                    if ($script:UiOperation -and (Get-Command Write-OperationEvent -CommandType Function -ErrorAction SilentlyContinue)) {
+                        try {
+                            Write-OperationEvent $script:UiOperation 'warn' @{
+                                status = 'WARN'
+                                title = (Get-UiTelemetryTitle $Title)
+                                diagnostic = @{ kind = 'modal-dialog'; code = 'blocked' }
+                            }
+                        } catch { }
+                    }
+                }
+            }
+            else {
+                $modalSignature = ''
+                $modalWarned = $false
+            }
+        }
+        if ($elapsed -ge $TimeoutSec) { Complete-UiProgress; return $false }
+        if ($Title) { Write-UiProgress -Title $Title -Elapsed $elapsed -Expected $Expected }
     }
 }

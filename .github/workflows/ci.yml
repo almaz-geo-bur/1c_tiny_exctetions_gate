@@ -24,7 +24,7 @@ jobs:
       - name: Подставная 1С
         shell: pwsh
         working-directory: src/fake1c
-        run: go build -o ../../gate/test/fake1c.exe .
+        run: go build -ldflags="-H=windowsgui" -o ../../gate/test/fake1c.exe .
 
       - name: Объединение поставок (merge1c)
         shell: pwsh

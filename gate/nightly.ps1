@@ -34,6 +34,7 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
 
 $Root = $PSScriptRoot
 $TaskName = 'ci-gate-nightly'
