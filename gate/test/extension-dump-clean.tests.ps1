@@ -1031,36 +1031,54 @@ foreach ($defect in @('state', 'stamp')) {
         Check ((Get-Calls $r @('selfcheck', 'exch=')).Count -eq 0) 'ограничение выборки применено в 1С'
     }
 }
-@{
-    Name = 'gate-snapshot-version-accept-empty'
-    Text = 'при подтверждённо пустой выборке новая контрольная сумма не должна удостоверять старые файлы'
-    Run = {
-        param($Name)
-        $sb = New-Sandbox $Name
-        $root = Join-Path $sb 'baseline\erp_temp_test'
-        $tasks = New-ExchangeResultTasks 'ok'
-        $tasks[1].snapshots[('обмен|Бухгалтерия|Документ.СписаниеДС|' + $exchangeUid)] = 'Количество=1'
-        $first = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
-            selfcheck = @(@{ tasks = $tasks; fingerprint = 'исходный' })
-        }
-        Check-Common $first
-        Check-Verdict $first 'GREEN' 0
-        Reset-FakeState $sb
-        $tasks[1].snapshots = @{}
-        $tasks[1].lines = @('[ВНИМАНИЕ] Пустая выборка для проверки')
-        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
-            selfcheck = @(@{ tasks = $tasks; fingerprint = 'новый' })
-        }
-        Check-Common $r
-        Check-Verdict $r 'YELLOW' 2
-        foreach ($kind in @('snapshots','exchange')) {
-            Check (Test-Path -LiteralPath (Join-Path $root "selfcheck.$kind.txt")) 'отсутствует исходный эталон'
-            Check (-not (Test-Path -LiteralPath (Join-Path $r.RunDir "selfcheck-after.$kind.txt"))) 'выборка должна быть пустой'
-        }
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
-        Check ($LASTEXITCODE -eq 0) 'отказ в принятии целого журнала'
-        foreach ($kind in @('snapshots','exchange')) {
-            Check (-not (Test-Path -LiteralPath (Join-Path $root "selfcheck.$kind.txt"))) ("в новый эталон попал старый файл {0}" -f $kind)
+foreach ($scope in @('empty', 'legacy')) {
+    @{
+        Name = "gate-snapshot-version-accept-$scope"
+        Text = 'при подтверждённо пустой выборке новая контрольная сумма не должна удостоверять старые файлы'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $root = Join-Path $sb 'baseline\erp_temp_test'
+            $tasks = New-ExchangeResultTasks 'ok'
+            $tasks[1].snapshots[('обмен|Бухгалтерия|Документ.СписаниеДС|' + $exchangeUid)] = 'Количество=1'
+            $first = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                selfcheck = @(@{ tasks = $tasks; fingerprint = 'исходный' })
+            }
+            Check-Common $first
+            Check-Verdict $first 'GREEN' 0
+            Reset-FakeState $sb
+            $tasks[1].snapshots = @{}
+            $tasks[1].lines = @('[ВНИМАНИЕ] Пустая выборка для проверки')
+            $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                selfcheck = @(@{ tasks = $tasks; fingerprint = 'новый' })
+            }
+            Check-Common $r
+            Check-Verdict $r 'YELLOW' 2
+            foreach ($kind in @('snapshots','exchange')) {
+                Check (Test-Path -LiteralPath (Join-Path $root "selfcheck.$kind.txt")) 'отсутствует исходный эталон'
+                Check (-not (Test-Path -LiteralPath (Join-Path $r.RunDir "selfcheck-after.$kind.txt"))) 'выборка должна быть пустой'
+            }
+            if ($Name.EndsWith('-legacy')) {
+                $resume = Join-Path $r.RunDir 'resume.json'
+                $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
+                $state.version = 1
+                foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'beforeComplete', 'referenceStamp', 'acceptedSample')) { $state.PSObject.Properties.Remove($key) }
+                [IO.File]::WriteAllText($resume, (ConvertTo-Json $state -Depth 10), $utf8Bom)
+                $verdictPath = Join-Path $r.RunDir 'verdict.json'
+                $oldVerdict = [IO.File]::ReadAllText($verdictPath, $utf8) | ConvertFrom-Json
+                $oldVerdict.PSObject.Properties.Remove('sampleStamps')
+                [IO.File]::WriteAllText($verdictPath, (ConvertTo-Json $oldVerdict -Depth 10), $utf8Bom)
+            }
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+            Check ($LASTEXITCODE -eq 0) 'отказ в принятии целого журнала'
+            if ($Name.EndsWith('-legacy')) {
+                $info = [IO.File]::ReadAllText((Join-Path $root 'selfcheck.info.txt'), $utf8)
+                Check (-not $info.Contains('sampleStamp=')) 'неподтверждённое сочетание старых файлов получило контрольную сумму'
+                return
+            }
+            foreach ($kind in @('snapshots','exchange')) {
+                Check (-not (Test-Path -LiteralPath (Join-Path $root "selfcheck.$kind.txt"))) ("в новый эталон попал старый файл {0}" -f $kind)
+            }
         }
     }
 }
@@ -1173,7 +1191,7 @@ foreach ($fault in @('truncated','missingcounts')) {
             Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'неполный журнал принят вручную'
         }
 }
-foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis', 'beforecopy')) {
+foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis', 'beforecopy', 'acceptedlost', 'emptymarker')) {
     @{
         Name = "gate-snapshot-version-cached-$fault"
         Text = 'защита исходного набора обменов в продолжении проверки по сохранённому отпечатку'
@@ -1192,6 +1210,23 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
             Check-Common $init
             Check-Verdict $init 'GREEN' 0
             Reset-FakeState $sb
+            if ($Name.EndsWith('-emptymarker')) {
+                $file = Join-Path $sb 'run.ps1'
+                $code = [IO.File]::ReadAllText($file, $utf8)
+                $where = $code.IndexOf('# Журнал и записи собираются из частей всех сеансов.')
+                Check ($where -ge 0) 'не найдено место итогового чтения журнала'
+                $alter = '$last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; $text = [IO.File]::ReadAllText($last.FullName); [IO.File]::WriteAllText($last.FullName, $text.Substring(0,$text.IndexOf("@@snap ")), $Utf8Bom)'
+                [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+                $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ tasks = $after; fingerprint = 'после' })
+                }
+                Check-Common $r
+                Check-Verdict $r 'YELLOW' 2
+                Check-Step $r 'Самопроверка' 'WARN'
+                $saved = Join-Path $root 'selfcheck.snapshots.txt'
+                Check ((Test-Path -LiteralPath $saved) -and [IO.File]::ReadAllText($saved, $utf8).Contains('Количество=1')) 'обрыв после маркера стёр прежний снимок'
+                return
+            }
             if ($Name.EndsWith('-asis')) {
                 $saved = Join-Path $root 'selfcheck.snapshots.txt'
                 Rename-Item -LiteralPath $saved -NewName 'sample-missing.txt'
@@ -1257,7 +1292,7 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
             Check-Common $r
             Check-Verdict $r 'YELLOW' 2
             Check ((Get-Step $r 'Самопроверка до загрузки').detail -match 'не запускалась') 'прежний отпечаток не был использован'
-            if ($Name.EndsWith('-missing')) {
+            if ($Name -match '-(missing|acceptedlost)$') {
                 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir | Out-Null
                 Check ($LASTEXITCODE -eq 0) 'корректный результат не принят'
             }
@@ -1275,7 +1310,11 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
                 Check ($exch.Contains($exchangeUid) -and -not $exch.Contains('bbbbbbbb-1111-2222-3333-444444444444')) 'список обменов получен из изменённого файла'
                 return
             }
-            if ($Name.EndsWith('kind')) {
+            if ($Name.EndsWith('-acceptedlost')) {
+                Rename-Item -LiteralPath (Join-Path $root 'selfcheck.snapshots.txt') -NewName 'sample-missing.txt'
+                $after = $before
+            }
+            elseif ($Name.EndsWith('kind')) {
                 $resume = Join-Path $r.RunDir 'resume.json'
                 $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
                 Check ($state.exchangeBefore -eq 'baseline') 'ожидалась копия эталона'
@@ -1294,6 +1333,12 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
             Reset-FakeState $sb
             $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
                 selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
+            }
+            if ($Name.EndsWith('-acceptedlost')) {
+                Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'принятый эталон') ("нет отказа после потери принятого эталона, код {0}" -f $repeat.ExitCode)
+                Check (-not (Test-Path -LiteralPath (Join-Path $root 'selfcheck.snapshots.txt'))) 'исходный снимок восстановлен вместо принятого'
+                Check ((Get-Calls $repeat @('selfcheck')).Count -eq 0) 'повтор начат при потере принятого эталона'
+                return
             }
             Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'сведения полного замера') ("использована повреждённая копия исходного набора, код {0}" -f $repeat.ExitCode)
             Check ((Get-Calls $repeat @('selfcheck', 'exch=')).Count -eq 0) 'повреждённый набор обменов передан в проверку'
