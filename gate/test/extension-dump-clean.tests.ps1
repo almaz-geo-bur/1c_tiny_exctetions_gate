@@ -478,3 +478,84 @@ foreach ($mode in @('fresh', 'cached')) {
     }
 }
 # ** Хлебников С.Ю. 20261223 конец
+
+# ** Хлебников С.Ю. 20261223 Самопроверка могла иметь эталон записей и обменов без снимков.
+@{
+    Name = 'gate-snapshot-version-reference-without-snapshots'
+    Text = 'нестабильный вход после установки сохраняет прежние записи и обмены, даже если у них не было снимков'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        [void][IO.Directory]::CreateDirectory($root)
+        $saved = @{
+            'selfcheck.norm.txt' = '[ОК] эталон'
+            'selfcheck.info.txt' = 'run=previous'
+            'selfcheck.exchange.txt' = "ok`tУзел|Документ.Тест|11111111-2222-3333-4444-555555555555`t"
+        }
+        foreach ($item in $saved.GetEnumerator()) { [IO.File]::WriteAllText((Join-Path $root $item.Key), $item.Value, $utf8Bom) }
+        $afterTasks = New-ExchangeTasks ''
+        $afterTasks[1].snapshots = @{ 'печать|Образец|v=!error' = 'Форма' }
+        $fake = @{ selfcheck = @(@{}, @{ tasks = $afterTasks; fingerprint = 'после' }) }
+        $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        Check-Step $r 'Самопроверка после загрузки' 'WARN'
+        foreach ($path in @($root, (Join-Path $r.RunDir 'before-selfcheck'))) {
+            foreach ($item in $saved.GetEnumerator()) {
+                $file = Join-Path $path $item.Key
+                Check ((Test-Path -LiteralPath $file) -and [IO.File]::ReadAllText($file, $utf8) -ceq $item.Value) ("изменился файл {0}" -f $file)
+            }
+            Check (-not (Test-Path -LiteralPath (Join-Path $path 'selfcheck.snapshots.txt'))) 'появился недостоверный эталон снимков'
+        }
+    }
+}
+
+@{
+    Name = 'gate-snapshot-version-accept'
+    Text = 'ручное принятие недостоверного снимка запрещено до записи любого файла, исправная повторная проверка проходит'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        [void][IO.Directory]::CreateDirectory($root)
+        $key = 'движения|Документ.Тест|11111111-2222-3333-4444-555555555555'
+        $wire = $key + '|v=0000000000000001'
+        $norm = Join-Path $root 'selfcheck.norm.txt'
+        $snap = Join-Path $root 'selfcheck.snapshots.txt'
+        $unit = Join-Path $root 'unittests.txt'
+        [IO.File]::WriteAllText($norm, '[ОК] эталон', $utf8Bom)
+        [IO.File]::WriteAllText($unit, 'прежние тесты', $utf8Bom)
+        [IO.File]::WriteAllLines($snap, [string[]]@(('@@snap ' + $wire), '|Количество=1', '@@snap-end'), $utf8Bom)
+        $original = [IO.File]::ReadAllText($snap, $utf8)
+        $tasks = New-ExchangeTasks ''
+        $tasks[1].snapshots = @{ ($key + '|v=!error') = 'Количество=1' }
+        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ selfcheck = @(@{ tasks = $tasks }) }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        $runSnap = Join-Path $r.RunDir 'selfcheck-after.snapshots.txt'
+        [IO.File]::WriteAllText((Join-Path $r.RunDir 'unittests.txt'), 'тесты прогона', $utf8Bom)
+        foreach ($kind in @('error', 'changed', 'lost', 'duplicate')) {
+            if ($kind -eq 'changed') { [IO.File]::WriteAllText($runSnap, $original.Replace('|v=0000000000000001', '|v=!changed'), $utf8Bom) }
+            if ($kind -eq 'lost') { [IO.File]::WriteAllText($runSnap, $original.Replace($wire, $key), $utf8Bom) }
+            if ($kind -eq 'duplicate') { [IO.File]::WriteAllText($runSnap, ($original + $original.Replace('|v=0000000000000001', '|v=0000000000000002')), $utf8Bom) }
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+            Check ($LASTEXITCODE -ne 0) ("недостоверный снимок принят вручную, случай {0}" -f $kind)
+            Check ([IO.File]::ReadAllText($snap, $utf8) -ceq $original -and [IO.File]::ReadAllText($norm, $utf8) -ceq '[ОК] эталон') 'изменён эталон самопроверки при отказе'
+            Check ([IO.File]::ReadAllText($unit, $utf8) -ceq 'прежние тесты') 'до проверки снимка запись других эталонов запрещена'
+        }
+        Reset-FakeState $sb
+        $tasks[1].snapshots = @{ $wire = 'Количество=1' }
+        $repeat = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ selfcheck = @(@{ tasks = $tasks }) }
+        Check-Common $repeat
+        Check-Verdict $repeat 'GREEN' 0
+        $tasks[1].snapshots = @{ $wire = 'Количество=2' }
+        Reset-FakeState $sb
+        $valid = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ selfcheck = @(@{ tasks = $tasks }) }
+        Check-Common $valid
+        Check-Verdict $valid 'YELLOW' 2
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $valid.RunDir | Out-Null
+        Check ($LASTEXITCODE -eq 0 -and [IO.File]::ReadAllText($snap, $utf8).Contains('Количество=2')) 'подтверждённое изменение содержимого должно приниматься вручную'
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец

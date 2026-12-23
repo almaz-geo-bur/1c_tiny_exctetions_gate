@@ -2793,6 +2793,35 @@ function Write-AcceptResult {
     Add-GateOperationLine -Context $Report -Text $Text
 }
 
+# ** Хлебников С.Ю. 20261223 Ручное принятие допустимо только для достоверных снимков.
+function Assert-AcceptedSnapshotVersions {
+    param([string]$RunPath, [string]$Baseline)
+    $invalid = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $versioned = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    # Отсутствие версии проверяем и относительно эталона на момент прогона, и относительно текущего.
+    # Старые метки сбоя не мешают вручную заменить испорченный эталон исправным после повторной проверки.
+    foreach ($directory in @($Baseline, (Join-Path $RunPath 'before-selfcheck'), (Join-Path $RunPath 'reference'))) {
+        $prior = Read-SelfCheckSnapshots (Join-Path $directory 'selfcheck.snapshots.txt')
+        $index = Get-SelfCheckSnapshotIndex -Snapshots $prior -Invalid $invalid
+        foreach ($key in $index.Keys) {
+            if ($index[$key].Version) { [void]$versioned.Add($key) }
+        }
+    }
+    $invalid.Clear()
+    foreach ($phase in @('before', 'after')) {
+        $snapshots = Read-SelfCheckSnapshots (Join-Path $RunPath ("selfcheck-{0}.snapshots.txt" -f $phase))
+        $index = Get-SelfCheckSnapshotIndex -Snapshots $snapshots -Invalid $invalid
+        foreach ($key in $index.Keys) {
+            if ($index[$key].Version) { [void]$versioned.Add($key) }
+            elseif ($versioned.Contains($key)) { [void]$invalid.Add($key) }
+        }
+    }
+    if ($invalid.Count -gt 0) {
+        throw 'Нельзя принять недостоверные снимки. Повторите самопроверку на стабильных данных. Эталоны не изменены.'
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец
+
 function Set-AcceptedBaseline {
     # Принять замечания прогона как известные: записать их в эталон базы. Зовут ключ -AcceptBaseline
     # и пункт меню «Принять новое последнего прогона в эталон». Ошибка - исключением.
@@ -2809,6 +2838,7 @@ function Set-AcceptedBaseline {
         throw "Комплект прогона $($acceptMeta.runId) откатывали: его замечания принять как известные нельзя, в базе стоит не он."
     }
     $baselineTarget = Join-Path (Join-Path $Root 'baseline') $acceptMeta.baseKey
+    Assert-AcceptedSnapshotVersions -RunPath $acceptDir -Baseline $baselineTarget
     if (-not (Test-Path -LiteralPath $baselineTarget)) {
         New-Item -ItemType Directory -Path $baselineTarget | Out-Null
     }
@@ -11175,7 +11205,10 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
         if ($beforeCheck.Changed.Count -gt 0) {
             $before.Problems += ('Снимки отличались уже до загрузки. Разница в selfcheck-before.snapshots.diff.txt. Требуется повтор на одинаковых данных.')
         }
-        $saveBefore = -not $beforeCheck.HasReference -and $before.Problems.Count -eq 0 -and $before.State -eq 'done'
+        # Набор записей и обменов мог быть сохранён без единого снимка. Не заменяем его до проверки «после».
+        $hasBeforeReference = $beforeCheck.HasReference -or (Test-Path -LiteralPath $selfCheckReferenceFile) -or
+            (Test-Path -LiteralPath $selfCheckReferenceInfoFile) -or (Test-Path -LiteralPath $selfCheckExchangeFile)
+        $saveBefore = -not $hasBeforeReference -and $before.Problems.Count -eq 0 -and $before.State -eq 'done'
         if ($saveBefore) {
             Save-SelfCheckReference -Records $before.Records -Label 'before' -Fingerprint $before.Fingerprint -Snapshots $before.Snapshots -Exchange $before.Exchange
         }
