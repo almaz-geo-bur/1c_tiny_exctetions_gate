@@ -26,15 +26,18 @@ function Start-OperationSender {
         $scriptFile = Join-Path $PSScriptRoot 'publish.ps1'
         $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -WatchOperations -Config "{1}"' -f $scriptFile, $ConfigPath
         if ($InstalledRoot) { $arguments += ' -InstalledRoot "{0}"' -f (Resolve-Path -LiteralPath $InstalledRoot).Path }
-        if (Get-Command Start-GateProcess -CommandType Function -ErrorAction SilentlyContinue) {
-            $null = Start-GateProcess -FilePath 'powershell.exe' -ArgumentLine $arguments -Console
+        if (Get-Command Initialize-GateBackgroundHost -CommandType Function -ErrorAction SilentlyContinue) {
+            Initialize-GateBackgroundHost
+            $started = [GateBackgroundHost]::StartProcess('powershell.exe', $arguments, '', '', $true, 0)
+            if ($null -ne $started) { $started.Dispose() }
         }
         else {
             $psi = New-Object System.Diagnostics.ProcessStartInfo('powershell.exe', $arguments)
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
-            $null = [Diagnostics.Process]::Start($psi)
+            $started = [Diagnostics.Process]::Start($psi)
+            if ($null -ne $started) { $started.Dispose() }
         }
     } catch { Write-Warning ("Не удалось запустить отправку журнала операций с профилем {0}. Проверьте доступность powershell.exe и publish.ps1 и повторите publish.ps1 -Pending с этим профилем." -f $ConfigPath) }
 }

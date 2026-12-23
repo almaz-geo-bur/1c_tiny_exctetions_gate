@@ -234,4 +234,189 @@ if (-not [bool]$ans.yes) { throw 'не прочитан ответ вложен�
             }
         }
     }
+    @{
+        Name = 'bg-report-process-no-pipe-inherit'
+        Text = 'Фоновый процесс отчётов не наследует перенаправленные stdout/stderr родителя, а Set-GhBranch и Watch-RunProgress безопасно переживают параллельные обновления ветки.'
+        Run = {
+            param($Name)
+            if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+            $dir = Join-Path $workRoot $Name
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            foreach ($f in @('common.ps1', 'operation-report.ps1')) {
+                Copy-Item -LiteralPath (Join-Path $ciRoot $f) -Destination (Join-Path $dir $f) -Force
+            }
+            $childPidFile = Join-Path $dir 'child.pid'
+            $stubPublish = @'
+[IO.File]::WriteAllText('__PID__', [string]$PID)
+Start-Sleep -Seconds 12
+Write-Output 'leaked-from-detached-child'
+'@.Replace('__PID__', $childPidFile.Replace("'", "''"))
+            [IO.File]::WriteAllText((Join-Path $dir 'publish.ps1'), $stubPublish, $utf8Bom)
+            $cfgPath = Join-Path $dir 'config.psd1'
+            [IO.File]::WriteAllText($cfgPath, "@{ RunReportRepo = 'owner/repo'; RunFilesRepo = 'owner/ext' }`r`n", $utf8Bom)
+
+            $parentScript = Join-Path $dir 'parent.ps1'
+            $parentCode = @'
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+. '__COMMON__'
+. '__REPORT__'
+$script:GateShowWindows = $true
+Start-GateReportProcess -Config '__CFG__' -Mode Pending
+$watch = [Diagnostics.Stopwatch]::StartNew()
+while (-not [IO.File]::Exists('__PID__') -and $watch.Elapsed.TotalSeconds -lt 5) {
+    Start-Sleep -Milliseconds 50
+}
+Write-Output 'parent-done'
+'@.Replace('__COMMON__', (Join-Path $dir 'common.ps1').Replace("'", "''")).Replace('__REPORT__', (Join-Path $dir 'operation-report.ps1').Replace("'", "''")).Replace('__CFG__', $cfgPath.Replace("'", "''")).Replace('__PID__', $childPidFile.Replace("'", "''"))
+            [IO.File]::WriteAllText($parentScript, $parentCode, $utf8Bom)
+
+            $detachedPid = 0
+            $parentProc = $null
+            try {
+                $psi = New-Object System.Diagnostics.ProcessStartInfo('powershell.exe', ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $parentScript))
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.StandardOutputEncoding = $utf8
+                $psi.StandardErrorEncoding = $utf8
+                $parentProc = [Diagnostics.Process]::Start($psi)
+                $outTask = $parentProc.StandardOutput.ReadToEndAsync()
+                $errTask = $parentProc.StandardError.ReadToEndAsync()
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $eofDone = $outTask.Wait(6000)
+                $parentExited = $parentProc.WaitForExit(2000)
+                $elapsed = $sw.Elapsed.TotalSeconds
+                if (Test-Path -LiteralPath $childPidFile) {
+                    [void][int]::TryParse(([IO.File]::ReadAllText($childPidFile, $utf8)).Trim(), [ref]$detachedPid)
+                }
+                Check ($detachedPid -gt 0) 'Фоновый процесс publish.ps1 не стартовал'
+                Check $parentExited 'Родительский процесс не завершился вовремя'
+                Check $eofDone ("stdout родителя удерживался открытым дольше 6 с (прошло {0:N1} с) — дочерний процесс унаследовал канал" -f $elapsed)
+                if ($eofDone) {
+                    $stdout = $outTask.Result
+                    Check ($stdout.Contains('parent-done')) 'Родитель не вывел маркер завершения'
+                    Check (-not $stdout.Contains('leaked-from-detached-child')) 'Вывод фонового процесса утёк в stdout родителя'
+                }
+                $null = $errTask.Wait(1000)
+            }
+            finally {
+                if ($detachedPid -gt 0) {
+                    try { Stop-Process -Id $detachedPid -Force -ErrorAction SilentlyContinue } catch { }
+                }
+                if ($null -ne $parentProc) {
+                    if (-not $parentProc.HasExited) { try { $parentProc.Kill() } catch { } }
+                    $parentProc.Dispose()
+                }
+            }
+
+            # Проверка блокировки refs.lock и повтора fast-forward в Watch-RunProgress
+            $ghDir = Join-Path $dir 'fake-github'
+            New-Item -ItemType Directory -Path $ghDir -Force | Out-Null
+            $pubDir = Join-Path $dir 'pub'
+            New-Item -ItemType Directory -Path $pubDir -Force | Out-Null
+            foreach ($f in @('common.ps1', 'github.ps1', 'operation-report.ps1', 'publish.ps1')) {
+                Copy-Item -LiteralPath (Join-Path $ciRoot $f) -Destination (Join-Path $pubDir $f) -Force
+            }
+            $emptyCfg = Join-Path $pubDir 'config.psd1'
+            [IO.File]::WriteAllText($emptyCfg, "@{ RunReportRepo = '' }`r`n", $utf8Bom)
+            $prevGh = $env:CI_FAKE_GITHUB
+            $env:CI_FAKE_GITHUB = $ghDir
+            try {
+                . (Join-Path $pubDir 'github.ps1')
+                $gh = New-GhContext -Repo 'owner/ext' -Token ''
+                $seed = New-GhCommit -Gh $gh -Parent '' -Changes @([pscustomobject]@{ Path = 'README.md'; Bytes = $utf8.GetBytes('seed') }) -Message 'seed'
+                Set-GhBranch -Gh $gh -Branch 'main' -Sha $seed -Create
+                $initRuns = New-GhCommit -Gh $gh -Parent '' -Changes @([pscustomobject]@{ Path = 'init.txt'; Bytes = $utf8.GetBytes('ok') }) -Message 'init'
+                Set-GhBranch -Gh $gh -Branch 'gate-runs' -Sha $initRuns -Create
+
+                $jobs = @()
+                foreach ($prefix in @('a', 'b')) {
+                    $jobs += Start-Job -ArgumentList $pubDir, $ghDir, $prefix -ScriptBlock {
+                        param($pDir, $fakeDir, $pref)
+                        $env:CI_FAKE_GITHUB = $fakeDir
+                        $enc = New-Object System.Text.UTF8Encoding($false)
+                        . (Join-Path $pDir 'github.ps1')
+                        $ctx = New-GhContext -Repo 'owner/ext' -Token ''
+                        for ($i = 1; $i -le 4; $i++) {
+                            $chg = [pscustomobject]@{ Path = ('{0}/{1}.txt' -f $pref, $i); Bytes = $enc.GetBytes("$pref-$i") }
+                            $ok = $false
+                            for ($t = 1; $t -le 30; $t++) {
+                                $h = Get-GhHead -Gh $ctx -Branch 'gate-runs'
+                                $c = New-GhCommit -Gh $ctx -Parent $h.Sha -Changes @($chg) -Message "$pref-$i"
+                                try {
+                                    Set-GhBranch -Gh $ctx -Branch 'gate-runs' -Sha $c
+                                    $ok = $true
+                                    break
+                                }
+                                catch {
+                                    if ($_.Exception.Message -notmatch 'не перематывается вперёд') { throw }
+                                }
+                            }
+                            if (-not $ok) { throw "Не удалось записать $pref/$i.txt после 30 попыток" }
+                        }
+                    }
+                }
+                Wait-Job -Job $jobs -Timeout 30 | Out-Null
+                foreach ($j in $jobs) {
+                    Check ($j.State -eq 'Completed') ("Параллельная запись в fake-github завершилась со статусом {0}" -f $j.State)
+                    $null = Receive-Job -Job $j -ErrorAction Stop
+                }
+                Remove-Job -Job $jobs -Force
+                $finalHead = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+                $finalFiles = (Read-GhFakeCommit $gh $finalHead).Files
+                foreach ($prefix in @('a', 'b')) {
+                    for ($i = 1; $i -le 4; $i++) {
+                        $k = '{0}/{1}.txt' -f $prefix, $i
+                        Check ($finalFiles.ContainsKey($k)) ("Потерян конкурентный коммит {0}" -f $k)
+                    }
+                }
+
+                # Watch-RunProgress переживает гонку fast-forward и сохраняет и runs/<id>/report.txt, и live/<id>.txt
+                $watchId = '20261223-120000'
+                $watchDir = Join-Path $dir ('runs\' + $watchId)
+                New-Item -ItemType Directory -Path $watchDir -Force | Out-Null
+                [IO.File]::WriteAllText((Join-Path $watchDir 'operation-route.txt'), 'owner/ext|gate-runs', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $watchDir 'pid.txt'), ('{0}|{1}' -f $PID, (Get-Process -Id $PID).StartTime.ToString('o')), $utf8Bom)
+                [IO.File]::WriteAllLines((Join-Path $watchDir 'run.log'), @('12:00:00 Началась проверка'), $utf8Bom)
+                $watchScript = Join-Path $dir 'watch-race.ps1'
+                $watchCode = @'
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+$env:CI_FAKE_GITHUB = '__GH__'
+. '__PUB__' -Config '__CFG__'
+function Get-PublishToken { param([string]$PassFile) return '' }
+$script:RealSetGhBranch = (Get-Command Set-GhBranch -CommandType Function).ScriptBlock
+$script:WatchRaceLeft = 2
+function Set-GhBranch {
+    param($Gh, [string]$Branch, [string]$Sha, [switch]$Create, [switch]$Force)
+    if ($Branch -eq 'gate-runs' -and -not $Create -and $script:WatchRaceLeft -gt 0) {
+        $script:WatchRaceLeft--
+        $cur = (Get-GhHead -Gh $Gh -Branch 'gate-runs').Sha
+        $other = New-GhCommit -Gh $Gh -Parent $cur -Changes @([pscustomobject]@{ Path = ('runs/__ID__/report.txt'); Bytes = [Text.Encoding]::UTF8.GetBytes('report-' + $script:WatchRaceLeft) }) -Message 'race'
+        & $script:RealSetGhBranch -Gh $Gh -Branch 'gate-runs' -Sha $other
+        throw 'подставной GitHub: gate-runs не перематывается вперёд'
+    }
+    & $script:RealSetGhBranch -Gh $Gh -Branch $Branch -Sha $Sha -Create:$Create -Force:$Force
+}
+function Start-Sleep { param([int]$Seconds = 0, [int]$Milliseconds = 0) if ($Seconds -ge 60) { throw 'stop-watch-loop' } }
+try { Watch-RunProgress -Dir '__WDIR__' -Settings @{ RunFilesRepo = 'owner/ext'; RunFilesBranch = 'gate-runs' } }
+catch { if ($_.Exception.Message -ne 'stop-watch-loop') { throw } }
+if ($script:WatchRaceLeft -ne 0) { throw ('Не сработала проверка гонки: осталось ' + $script:WatchRaceLeft) }
+'@.Replace('__GH__', $ghDir.Replace("'", "''")).Replace('__PUB__', (Join-Path $pubDir 'publish.ps1').Replace("'", "''")).Replace('__CFG__', $emptyCfg.Replace("'", "''")).Replace('__ID__', $watchId).Replace('__WDIR__', $watchDir.Replace("'", "''"))
+                [IO.File]::WriteAllText($watchScript, $watchCode, $utf8Bom)
+                $watchOut = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $watchScript)
+                Check ($LASTEXITCODE -eq 0) ("watch-race завершился с кодом {0}: {1}" -f $LASTEXITCODE, ($watchOut -join ' | '))
+                $afterHead = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+                $afterFiles = (Read-GhFakeCommit $gh $afterHead).Files
+                Check ($afterFiles.ContainsKey('runs/' + $watchId + '/report.txt')) 'Ветка потеряла runs/<id>/report.txt после гонки с Watch-RunProgress'
+                Check ($afterFiles.ContainsKey('live/' + $watchId + '.txt')) 'Watch-RunProgress не дослал live/<id>.txt после повтора fast-forward'
+            }
+            finally {
+                if ($null -eq $prevGh) { Remove-Item Env:CI_FAKE_GITHUB -ErrorAction SilentlyContinue }
+                else { $env:CI_FAKE_GITHUB = $prevGh }
+            }
+        }
+    }
 )
