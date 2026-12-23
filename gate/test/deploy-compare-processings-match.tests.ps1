@@ -345,6 +345,23 @@
                 Check ([string]$checked2.processings.'ОтчётЦен'.hash -eq $activeHash) ("снимок 2: processings['ОтчётЦен'] должен указывать на действующую карточку ({0}), получили {1}" -f $activeHash, [string]$checked2.processings.'ОтчётЦен'.hash)
             }
 
+            # Снимок с разным регистром имён дублей: processings не должен содержать два ключа и обязан сохранить действующую карточку.
+            $tempCaseDisabled = @{ objName = 'отчётцен'; title = 'Отчёт цен'; version = '1.0'; kind = 'Дополнительный отчет'; content = $printOld; deleted = $false; use = 'Отключена'; ref = $refDisabled }
+            $sbSnapCase = New-Sandbox ($Name + '-snap-case') -Config $deployConfig
+            $comSnapCase = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($tempCaseDisabled, (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $snapFileCase = Join-Path $sbSnapCase 'snapshot-case.json'
+            $snapCase = Invoke-Script -Sandbox $sbSnapCase -Script 'deploy.ps1' -Arguments ('-SnapshotTemp "{0}"' -f $snapFileCase) -Com $comSnapCase
+            Check ($snapCase.ExitCode -eq 0 -and (Test-Path -LiteralPath $snapFileCase)) 'снимок дублей с разным регистром имён не снялся'
+            if (Test-Path -LiteralPath $snapFileCase) {
+                $checkedCaseSnap = $null
+                try { $checkedCaseSnap = [IO.File]::ReadAllText($snapFileCase, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json } catch { $checkedCaseSnap = $null }
+                Check ($null -ne $checkedCaseSnap -and [bool]$checkedCaseSnap.ok) 'снимок с разным регистром имён должен разбираться JSON и иметь ok=true'
+                if ($null -ne $checkedCaseSnap) {
+                    Check (@($checkedCaseSnap.processings.PSObject.Properties).Count -eq 1) 'снимок с разным регистром имён не должен дублировать ключ в processings'
+                    Check ([string]$checkedCaseSnap.processings.'ОтчётЦен'.hash -eq $activeHash) 'снимок с разным регистром имён должен оставлять в processings действующую карточку'
+                }
+            }
+
             if ($null -eq $checked1) { return }
 
             # Сценарий 1: отключённый дубль первым в temp — выкладка должна пройти по checked1.
@@ -417,6 +434,22 @@
             Check ($out4c -match 'нет ссылок карточек при нескольких одноимённых карточках' -and $out4c -match 'Изменился проверенный комплект') 'сценарий 4в: нет ожидаемого сообщения'
             $prodCard4c = @($r4c.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
             Check ($prodCard4c.Count -eq 1 -and [string]$prodCard4c[0].content -ceq 'prod-old') 'сценарий 4в: рабочая карточка не должна была перезаписаться'
+
+            # Сценарий 4г: старый снимок без processingCards, где processings содержит хеш отключённого дубля, но kitProcessings подтверждает действующую карточку -> проходит.
+            $checkedLegacyDisabled = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $checkedLegacyDisabled.PSObject.Properties.Remove('processingCards')
+            $checkedLegacyDisabled.processings.'ОтчётЦен'.hash = $disabledHash
+            $kitProofActive = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $refActive; loadedSha256 = $activeHash.Replace('-', '').ToLowerInvariant(); registeredCard = '{"use":"Используется"}' })
+            $sb4d = New-Sandbox ($Name + '-s4d') -Config $deployConfig
+            & $writeVerdict $sb4d $checkedLegacyDisabled $kitProofActive
+            $com4d = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com4d.useRegistrationReceipt = $true
+            $r4d = Invoke-Script -Sandbox $sb4d -Script 'deploy.ps1' -Com $com4d -Fake $deployFake -Answers $deployAnswers
+            Check ($r4d.ExitCode -eq 0 -and $r4d.Unexpected.Count -eq 0) ("сценарий 4г: старый снимок без processingCards с валидным kitProcessings для действующей карточки завершился с кодом {0}, unexpected: {1}" -f $r4d.ExitCode, ($r4d.Unexpected -join ', '))
+            $rec4d = Get-DeployRecord $sb4d
+            Check ($null -ne $rec4d -and $rec4d.outcome -eq 'updated') 'сценарий 4г: нет итога updated'
+            $prodCard4d = @($r4d.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
+            Check ($prodCard4d.Count -eq 1 -and [string]$prodCard4d[0].content -ceq $printNew) 'сценарий 4г: рабочая карточка не получила файл действующей карточки'
 
             # Сценарий 5: перестановка статусов двух существующих карточек при неизменных ссылках и файлах.
             $swappedA = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.0'; kind = 'Дополнительный отчет'; content = $printOld; deleted = $false; use = 'Используется'; ref = $refDisabled }
@@ -536,13 +569,35 @@
             $prodCard6f = @($r6f.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
             Check ($prodCard6f.Count -eq 1 -and [string]$prodCard6f[0].content -ceq 'prod-old') 'сценарий 6е: рабочая карточка не должна была перезаписаться'
 
+            # Сценарий 6ж: старый снимок без use и без checkedExtensionNames с дублями, различающимися только регистром имени -> обязательная остановка.
+            $checkedCaseDiff = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            foreach ($prop in $checkedCaseDiff.processingCards.PSObject.Properties) {
+                $prop.Value.PSObject.Properties.Remove('use')
+            }
+            $checkedCaseDiff.processingCards.$refDisabled.name = 'отчётцен'
+            $checkedCaseDiff.processings.'ОтчётЦен'.hash = $disabledHash
+            $swappedCaseA = @{ objName = 'отчётцен'; title = 'Отчёт цен'; version = '1.0'; kind = 'Дополнительный отчет'; content = $printOld; deleted = $false; use = 'Используется'; ref = $refDisabled }
+            $swappedCaseB = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '2.0'; kind = 'Дополнительный отчет'; content = $printNew; deleted = $false; use = 'Отключена'; ref = $refActive }
+            $sb6g = New-Sandbox ($Name + '-s6g') -Config $deployConfig
+            & $writeVerdict $sb6g $checkedCaseDiff @() $false
+            $com6g = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($swappedCaseA, $swappedCaseB) -ProdProcessings @((& $newProdActive))
+            $com6g.useRegistrationReceipt = $true
+            $r6g = Invoke-Script -Sandbox $sb6g -Script 'deploy.ps1' -Com $com6g -Fake $deployFake -Answers ($deployAnswers + @($deployRiskAnswer))
+            $out6g = $r6g.Output -join "`n"
+            Check ($r6g.ExitCode -ne 0) 'сценарий 6ж: дубли с разным регистром имени на старом снимке без use обязаны останавливать выкладку'
+            Check ($out6g -match 'несколько карточек без признака публикации' -and $out6g -match 'Изменился проверенный комплект') 'сценарий 6ж: нет ожидаемого сообщения'
+            $prodCard6g = @($r6g.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
+            Check ($prodCard6g.Count -eq 1 -and [string]$prodCard6g[0].content -ceq 'prod-old') 'сценарий 6ж: рабочая карточка не должна была перезаписаться'
+
             # Модульная проверка общей функции Resolve-CheckedProcessingCard (PSCustomObject, как из ConvertFrom-Json).
             $module = New-ContractDeployModule
             $modResult = & $module {
                 param($CheckedNew, $CheckedOld, $RefDisabled, $RefActive, $DisabledHash, $ActiveHash)
                 $toObj = { param($Data) (ConvertTo-Json -InputObject $Data -Depth 8) | ConvertFrom-Json }
                 $nowAct = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefActive; Use = 'Используется'; Deleted = $false; Hash = $ActiveHash }
+                $nowActTampered = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefActive; Use = 'Используется'; Deleted = $false; Hash = '00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00' }
                 $nowDisSwapped = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefDisabled; Use = 'Используется'; Deleted = $false; Hash = $DisabledHash }
+                $checkedNoCards = & $toObj @{ ok = $true; processings = @{ 'ОтчётЦен' = @{ version = '1.0'; hash = $DisabledHash } } }
                 $vEmpty = & $toObj @{ kitProcessings = @() }
                 $vNoSha = & $toObj @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefActive }) }
                 $vKitDis = & $toObj @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefDisabled; loadedSha256 = $DisabledHash.Replace('-', '').ToLowerInvariant(); registeredCard = '{"use":"Отключена"}' }) }
@@ -552,13 +607,19 @@
                 $rOldKitNoSha = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vNoSha -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowAct
                 $rOldKitDisabled = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vKitDis -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
                 $rOldKitActive = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowAct
-                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitNoSha = $rOldKitNoSha; OldKitDis = $rOldKitDisabled; OldKitAct = $rOldKitActive }
+                $rNoCardsAct = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowAct
+                $rNoCardsSwap = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
+                $rNoCardsTamper = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowActTampered) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowActTampered
+                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitNoSha = $rOldKitNoSha; OldKitDis = $rOldKitDisabled; OldKitAct = $rOldKitActive; NoCardsAct = $rNoCardsAct; NoCardsSwap = $rNoCardsSwap; NoCardsTamper = $rNoCardsTamper }
             } $checked1 $checkedNoUseDisabled $refDisabled $refActive $disabledHash $activeHash
             Check ($null -eq $modResult.NewDis.Item -and [bool]$modResult.NewDis.HardStop -and $modResult.NewDis.Reason -match 'отключена') 'модульная проверка: use=Отключена должна отклоняться с HardStop'
             Check ($null -eq $modResult.OldDis.Item -and [bool]$modResult.OldDis.HardStop -and $modResult.OldDis.Reason -match 'несколько карточек без признака публикации') 'модульная проверка: старый снимок без use с хешем отключённой должен отклоняться с HardStop'
             Check ($null -eq $modResult.OldKitNoSha.Item -and [bool]$modResult.OldKitNoSha.HardStop) 'модульная проверка: kitProcessings без loadedSha256 должен отклоняться с HardStop'
             Check ($null -eq $modResult.OldKitDis.Item -and [bool]$modResult.OldKitDis.HardStop) 'модульная проверка: kitProcessings с registeredCard.use=Отключена должен отклоняться с HardStop'
             Check ($null -ne $modResult.OldKitAct.Item -and [string]$modResult.OldKitAct.Item.hash -eq $activeHash -and -not [bool]$modResult.OldKitAct.HardStop) 'модульная проверка: kitProcessings с валидным loadedSha256 и registeredCard.use=Используется должен подтверждать карточку'
+            Check ($null -ne $modResult.NoCardsAct.Item -and [string]$modResult.NoCardsAct.Item.hash -eq $activeHash -and -not [bool]$modResult.NoCardsAct.HardStop) 'модульная проверка: без processingCards валидный kitProcessings должен подтверждать действующий NowItem'
+            Check ($null -eq $modResult.NoCardsSwap.Item -and [bool]$modResult.NoCardsSwap.HardStop) 'модульная проверка: без processingCards подменённый дубль должен отклоняться с HardStop'
+            Check ($null -eq $modResult.NoCardsTamper.Item -and [bool]$modResult.NoCardsTamper.HardStop) 'модульная проверка: без processingCards изменённый файл действующей карточки должен отклоняться с HardStop'
         }
     }
 )

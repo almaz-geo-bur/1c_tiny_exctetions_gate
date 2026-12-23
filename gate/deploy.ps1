@@ -3260,10 +3260,12 @@ function Resolve-CheckedProcessingCard {
     $testKitProof = {
         param($CandidateItem)
         if ($null -eq $Verdict -or -not $TempRef -or $null -eq $CandidateItem) { return $false }
+        $candRef = [string](Get-JsonValue $CandidateItem 'Ref' '')
+        if ($candRef -and $candRef -ine $TempRef) { return $false }
         $itemSha = ([string](Get-JsonValue $CandidateItem 'hash' '')).Replace('-', '').ToLowerInvariant()
         if ($itemSha -notmatch '^[0-9a-f]{64}$') { return $false }
         foreach ($kp in @(Get-JsonValue $Verdict 'kitProcessings' @() | Where-Object { $_ })) {
-            if ([string](Get-JsonValue $kp 'objectName' '') -cne $ObjName) { continue }
+            if ([string](Get-JsonValue $kp 'objectName' '') -ne $ObjName) { continue }
             if (-not [bool](Get-JsonValue $kp 'loaded' $false)) { continue }
             $kpRef = [string](Get-JsonValue $kp 'targetRef' '')
             if (-not $kpRef) { $kpRef = [string](Get-JsonValue $kp 'ref' '') }
@@ -3284,13 +3286,13 @@ function Resolve-CheckedProcessingCard {
     }
 
     if ($null -ne $checkedCards -and $TempRef) {
-        $sameNameCards = @($checkedCards.PSObject.Properties | Where-Object { [string](Get-JsonValue $_.Value 'name' '') -ceq $ObjName })
+        $sameNameCards = @($checkedCards.PSObject.Properties | Where-Object { [string](Get-JsonValue $_.Value 'name' '') -eq $ObjName })
         $distinctHashes = @($sameNameCards | ForEach-Object { ([string](Get-JsonValue $_.Value 'hash' '')).Replace('-', '').ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique)
         $anyEmptyHash = @($sameNameCards | Where-Object { -not [string](Get-JsonValue $_.Value 'hash' '') }).Count -gt 0
         $anyMissingUse = @($sameNameCards | Where-Object { -not [string](Get-JsonValue $_.Value 'use' '') }).Count -gt 0
         $legacyAmbiguous = ($sameNameCards.Count -gt 1 -and $anyMissingUse -and ($anyEmptyHash -or $distinctHashes.Count -gt 1))
         $card = Get-JsonValue $checkedCards $TempRef $null
-        if ($null -eq $card -or [string](Get-JsonValue $card 'name' '') -cne $ObjName) {
+        if ($null -eq $card -or [string](Get-JsonValue $card 'name' '') -ne $ObjName) {
             if ($legacyAmbiguous) {
                 return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона несколько карточек без признака публикации — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
             }
@@ -3334,7 +3336,17 @@ function Resolve-CheckedProcessingCard {
     if ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem)) {
         return [pscustomobject]@{ Item = $null; Reason = ("{0}: карточка отключена или помечена на удаление после прогона" -f $ObjName); HardStop = $true }
     }
-    if ($tempAmbiguous -and -not (& $testKitProof $thenItem)) {
+    if ($tempAmbiguous) {
+        if (& $testKitProof $NowItem) {
+            return [pscustomobject]@{
+                Item = [pscustomobject]@{
+                    hash = [string](Get-JsonValue $NowItem 'Hash' '')
+                    version = [string](Get-JsonValue $NowItem 'Version' '')
+                }
+                Reason = ''
+                HardStop = $false
+            }
+        }
         return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
     }
     return [pscustomobject]@{ Item = $thenItem; Reason = ''; HardStop = $false }
@@ -4767,13 +4779,19 @@ if ($SnapshotTemp) {
             $snapshot.extensions[[string]$snapName] = [ordered]@{ version = [string]$snapItem.Version; hash = [string]$snapItem.Hash }
         }
         $snapProcActiveSet = @{}
+        $snapProcKeyByName = @{}
         foreach ($snapProc in @($snapData.Processings | Sort-Object ObjName, Ref)) {
             $snapObjName = [string]$snapProc.ObjName
             $snapUse = [string](Get-JsonValue $snapProc 'Use' '')
             $snapshot.processingCards[[string]$snapProc.Ref] = [ordered]@{ name = $snapObjName; version = [string]$snapProc.Version; hash = [string]$snapProc.Hash; use = $snapUse }
             $snapActive = ($snapUse -ne 'Отключена')
-            if (-not $snapshot.processings.Contains($snapObjName) -or ($snapActive -and -not $snapProcActiveSet.ContainsKey($snapObjName))) {
+            $existingKey = if ($snapProcKeyByName.ContainsKey($snapObjName)) { [string]$snapProcKeyByName[$snapObjName] } else { '' }
+            if (-not $existingKey -or ($snapActive -and -not $snapProcActiveSet.ContainsKey($snapObjName))) {
+                if ($existingKey -and $existingKey -cne $snapObjName) {
+                    $snapshot.processings.Remove($existingKey)
+                }
                 $snapshot.processings[$snapObjName] = [ordered]@{ version = [string]$snapProc.Version; hash = [string]$snapProc.Hash }
+                $snapProcKeyByName[$snapObjName] = $snapObjName
                 if ($snapActive) { $snapProcActiveSet[$snapObjName] = $true }
             }
         }
