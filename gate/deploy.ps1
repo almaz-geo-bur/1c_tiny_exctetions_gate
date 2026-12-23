@@ -270,7 +270,7 @@ function Set-DeployReportResult {
         Write-OperationEvent $script:GateOperation 'result' @{status=$Outcome}
         if ($Outcome -eq 'cancelled') { $script:GateOperation.FinalStatus = 'cancelled' }
         elseif ($Outcome -in @('partial','blocked','conflict','pending','moved','rolled-back')) { $script:GateOperation.FinalStatus = 'warning' }
-        elseif ($Outcome -in @('failed','nostart','noverdict')) { $script:GateOperation.FinalStatus = 'failed' }
+        elseif ($Outcome -in @('failed','nostart','noverdict','kept-after-failed-checks','actions-failed','rollback-failed')) { $script:GateOperation.FinalStatus = 'failed' }
     }
     if ($script:ShowDeployStages -and -not $script:DeployReportDeferred) { Close-DeployPipeline -Outcome $Outcome }
     if ($null -eq $script:DeployReport) { return }
@@ -13832,7 +13832,7 @@ $releaseOutcome = switch ($outcome) {
     default { 'failed' }
 }
 Set-DeployReportResult $releaseOutcome
-if ($outcome -eq 'updated') { exit 0 }
+if ($outcome -eq 'updated' -and $releaseOutcome -ne 'kept-after-failed-checks') { exit 0 }
 exit 1
 
 }
