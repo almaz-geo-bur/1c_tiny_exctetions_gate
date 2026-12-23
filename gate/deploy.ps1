@@ -11061,9 +11061,9 @@ else {
                     if ($cardUse -eq 'Отключена') {
                         $checkedFile = $null
                     }
-                    elseif (-not $cardUse -and $sameNameCount -gt 1 -and $null -ne $checkedProcs) {
-                        $byNameHash = [string](Get-JsonValue (Get-JsonValue $checkedProcs $proc.ObjName $null) 'hash' '')
-                        if (-not $byNameHash -or [string](Get-JsonValue $card 'hash' '') -eq $byNameHash) { $checkedFile = $card }
+                    elseif (-not $cardUse -and $sameNameCount -gt 1) {
+                        $byNameHash = if ($null -ne $checkedProcs) { [string](Get-JsonValue (Get-JsonValue $checkedProcs $proc.ObjName $null) 'hash' '') } else { '' }
+                        if ($byNameHash -and [string](Get-JsonValue $card 'hash' '') -eq $byNameHash) { $checkedFile = $card }
                     }
                     else {
                         $checkedFile = $card
@@ -11219,10 +11219,10 @@ else {
                     if ($thenUse -eq 'Отключена' -and (Test-ProcessingCardActive $nowItem[0])) {
                         $mismatch.Add(("{0}: карточка была отключена во время прогона" -f $checkProc.ObjName)); continue
                     }
-                    if (-not $thenUse -and $null -ne $checkedProc) {
+                    if (-not $thenUse) {
                         $sameNameCount = @($checkedCards.PSObject.Properties | Where-Object { [string](Get-JsonValue $_.Value 'name' '') -ceq [string]$checkProc.ObjName }).Count
                         if ($sameNameCount -gt 1) {
-                            $byNameHash = [string](Get-JsonValue (Get-JsonValue $checkedProc $checkProc.ObjName $null) 'hash' '')
+                            $byNameHash = if ($null -ne $checkedProc) { [string](Get-JsonValue (Get-JsonValue $checkedProc $checkProc.ObjName $null) 'hash' '') } else { '' }
                             if (-not $byNameHash -or [string](Get-JsonValue $thenItem 'hash' '') -ne $byNameHash) {
                                 $mismatch.Add(("{0}: в снимке прогона не подтверждено, что эта карточка действовала" -f $checkProc.ObjName)); continue
                             }
