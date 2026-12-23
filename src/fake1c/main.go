@@ -81,6 +81,8 @@ type selfcheck struct {
 	// only=, split= и worker= не знает, список plan.txt не пишет.
 	ExitAfterW2 int     `json:"exitAfterW2"`
 	NoPlan      bool    `json:"noPlan"`
+	WriteErrors int     `json:"writeErrors"`
+	OpenSnap    bool    `json:"openSnap"`
 	Sleep       float64 `json:"sleep"`
 }
 
@@ -873,7 +875,9 @@ func selfcheckRun(s selfcheck, dir, known string, start int, p map[string]string
 			for _, l := range strings.Split(m[k], "\n") {
 				out = append(out, "|"+l)
 			}
-			out = append(out, "@@snap-end")
+			if !s.OpenSnap {
+				out = append(out, "@@snap-end")
+			}
 		}
 		return strings.Join(out, "\n")
 	}
@@ -977,8 +981,8 @@ func selfcheckRun(s selfcheck, dir, known string, start int, p map[string]string
 	if status == "" {
 		status = "done"
 	}
-	writeUTF8(dir+"result.txt", fmt.Sprintf("status=%s\nversion=20261117.999999\nfingerprint=%s\npieces=%d\nwriteerrors=0\nok=%d\nerrors=%d\nwarnings=%d\nskipped=%d",
-		status, fingerprint, pieces, ok, errs, warns, skips))
+	writeUTF8(dir+"result.txt", fmt.Sprintf("status=%s\nversion=20261117.999999\nfingerprint=%s\npieces=%d\nwriteerrors=%d\nok=%d\nerrors=%d\nwarnings=%d\nskipped=%d",
+		status, fingerprint, pieces, s.WriteErrors, ok, errs, warns, skips))
 }
 
 // actionsRun1 - как обработка «Действия после обновления»: отметка запуска, при canaryout= сначала
