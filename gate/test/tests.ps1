@@ -5737,12 +5737,14 @@ exit 0
             Set-GhBranch -Gh $gh -Branch 'main' -Sha $seed -Create
 
             # Ещё нет вердикта. Проверяем отправку в отдельную ветку и отсев строки с паролем.
+            $modalLog = New-Object 'System.Collections.Generic.List[string]'
+            Invoke-TestModalProbe ($Name + '-modal') $modalLog
             $liveId = '20200101-010203'
             $liveDir = Join-Path $sb ('runs\' + $liveId)
             New-Item -ItemType Directory -Path $liveDir -Force | Out-Null
             [IO.File]::WriteAllText((Join-Path $liveDir 'operation-route.txt'), 'owner/ext|gate-runs', $utf8Bom)
             [IO.File]::WriteAllText((Join-Path $liveDir 'pid.txt'), ('{0}|{1}' -f $PID, (Get-Process -Id $PID).StartTime.ToString('o')), $utf8Bom)
-            [IO.File]::WriteAllLines((Join-Path $liveDir 'run.log'), @('12:00:00 Началась проверка', "12:00:01 значение $secret"), $utf8Bom)
+            [IO.File]::WriteAllLines((Join-Path $liveDir 'run.log'), @('12:00:00 Началась проверка', "12:00:01 значение $secret", ('12:00:02 ' + $modalLog[0])), $utf8Bom)
             $worker = Start-Job -ArgumentList $sb, $liveDir -ScriptBlock {
                 param($sandbox, $dir)
                 $env:CI_FAKE_GITHUB = Join-Path $sandbox 'fake-github'
@@ -5759,6 +5761,7 @@ exit 0
                     $liveFiles = (Read-GhFakeCommit $gh $liveHead).Files
                     $blob = $liveFiles['live/' + $liveId + '.txt']
                     $body = $utf8.GetString((Get-GhBlob $gh $blob))
+                    Check ($body.Contains('12:00:02 [WARN]') -and $body -notmatch 'PII-MODAL|BUSINESS-MODAL|PRIVATE-STEP') 'Неверная диагностика окна в промежуточной публикации'
                     Check ($body.Contains('Началась проверка') -and -not $body.Contains($secret)) 'нарушена фильтрация промежуточного журнала'
                     Check (-not $liveFiles.ContainsKey('runs/latest.txt')) 'промежуточный отчёт обновил указатель итогов'
                 }
@@ -5830,6 +5833,7 @@ exit 0
                 [System.IO.File]::WriteAllBytes((Join-Path $r.RunDir 'epf\old.txt'), [byte[]]@(65, 66))
                 [System.IO.File]::WriteAllBytes((Join-Path $r.RunDir 'saved.cfe'), [byte[]]@(0, 1, 2, 3))
             }
+            if ($r.RunDir) { [IO.File]::AppendAllText((Join-Path $r.RunDir 'run.log'), ($modalLog[0] + [Environment]::NewLine), $utf8) }
             Reset-FakeState $sb
             $next = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep'
             Check-Common $next
@@ -5838,6 +5842,8 @@ exit 0
             $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
             if ($head -and $id) {
                 $files = (Read-GhFakeCommit $gh $head).Files
+                $retryLog = $utf8.GetString((Get-GhBlob $gh $files[('runs/{0}/run.log' -f $id)]))
+                Check ($retryLog.Contains('modal-dialog/blocked') -and $retryLog -notmatch 'PII-MODAL|BUSINESS-MODAL|PRIVATE-STEP') 'Неверная диагностика окна при повторной отправке'
                 Check ($files.ContainsKey(('runs/{0}/extra.txt' -f $id))) 'файлы прогона, не ушедшие в прошлый раз, не досланы'
                 Check (-not $files.ContainsKey(('runs/{0}/leak.txt' -f $id))) 'выложен файл с токеном'
                 Check (-not $files.ContainsKey(('runs/{0}/designer.log' -f $id))) 'выложен журнал Windows-1251 с секретом'

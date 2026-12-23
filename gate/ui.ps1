@@ -1210,7 +1210,8 @@ function Wait-UiProcess {
                 elseif (-not $modalWarned -and ($elapsed - $modalFirstAt) -ge $warnSec) {
                     $modalWarned = $true
                     $script:UiLastModalBlocker = [string]$blocker.Summary
-                    $msg = ('Модальный диалог на скрытом рабочем столе ({0}, {1} с): {2}' -f $Title, [int]($elapsed - $modalFirstAt), $blocker.Summary)
+                    $stage = Get-UiTelemetryStage $Title
+                    $msg = ('Модальный диалог на скрытом рабочем столе ({0}, {1} с) {2}' -f $stage, [int]($elapsed - $modalFirstAt), $script:UiLastModalBlocker)
                     if (Get-Command Write-RunLog -CommandType Function -ErrorAction SilentlyContinue) {
                         try { Write-RunLog ('[WARN] ' + $msg) } catch { }
                     }
@@ -1219,7 +1220,7 @@ function Wait-UiProcess {
                         try {
                             Write-OperationEvent $script:UiOperation 'warn' @{
                                 status = 'WARN'
-                                title = (Get-UiTelemetryTitle $Title)
+                                title = $stage
                                 diagnostic = @{ kind = 'modal-dialog'; code = 'blocked' }
                             }
                         } catch { }
