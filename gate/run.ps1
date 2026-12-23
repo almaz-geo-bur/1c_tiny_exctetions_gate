@@ -2827,19 +2827,28 @@ function Get-ResumeFileStamp {
 
 # ** Хлебников С.Ю. 20261223 Пустая выборка и утрата файла различимы и в продолжении прогона.
 function Get-SelfCheckSampleStamp {
-    param([string]$RunPath, [string]$Label)
+    param([string]$RunPath, [string]$Label, [switch]$DataOnly)
     $prefix = if ($Label) { 'selfcheck-' + $Label } else { 'selfcheck' }
     $kinds = @('norm', 'snapshots', 'exchange')
-    if (-not $Label) { $kinds += @('info', 'last') }
+    if (-not $Label -and -not $DataOnly) { $kinds += @('info', 'last') }
     $stamps = foreach ($kind in $kinds) {
         Get-ResumeFileStamp (Join-Path $RunPath ("{0}.{1}.txt" -f $prefix, $kind))
     }
-    if (-not $Label) {
+    if (-not $Label -and -not $DataOnly) {
         foreach ($file in @('coverage.txt', 'unittests.txt', 'exchange-rules.state.txt', 'exchange-rules.findings.txt')) {
             $stamps += Get-ResumeFileStamp (Join-Path $RunPath $file)
         }
     }
     return ($stamps -join '|')
+}
+
+function Test-SelfCheckStoredSample {
+    # У старых эталонов нет контрольной суммы. Их можно использовать только для явного сравнения.
+    param([string]$Path, [switch]$RequireStamp)
+    $info = Read-KeyValueFile (Join-Path $Path 'selfcheck.info.txt')
+    $stored = [string](Get-Setting $info 'sampleStamp' '')
+    if (-not $stored) { return (-not $RequireStamp -and -not $info.ContainsKey('sampleStamp')) }
+    return ($stored -ceq (Get-SelfCheckSampleStamp $Path '' -DataOnly))
 }
 
 function Test-SelfCheckReferenceCopy {
@@ -3040,7 +3049,6 @@ function Set-AcceptedBaseline {
             'fingerprint=',
             ("time={0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
         )
-        [System.IO.File]::WriteAllLines((Join-Path $baselineTarget 'selfcheck.info.txt'), [string[]]$acceptInfo, $Utf8Bom)
         Write-AcceptResult $Report ("Принято как известное: самопроверка, записей {0}" -f $acceptRecords.Count)
         # Снимки того прогона (сообщения обмена) становятся эталонными.
         # Карта покрытия того прогона становится эталоном: её непокрытое больше не новое.
@@ -3060,6 +3068,9 @@ function Set-AcceptedBaseline {
             Copy-Item -LiteralPath $acceptExchange -Destination (Join-Path $baselineTarget 'selfcheck.exchange.txt') -Force
             Write-AcceptResult $Report 'Принято как известное: итоги выгрузки шага «Обмены»'
         }
+        # Даже после явного принятия контролируем файлы. Отпечаток остаётся пустым до нового замера.
+        $acceptInfo += ('sampleStamp={0}' -f (Get-SelfCheckSampleStamp $baselineTarget '' -DataOnly))
+        [System.IO.File]::WriteAllLines((Join-Path $baselineTarget 'selfcheck.info.txt'), [string[]]$acceptInfo, $Utf8Bom)
     }
     # Проверка правил обмена того прогона: перехваты и замечания R2 и R1 по выражению становятся известными (R1-ошибка эталоном не снимается).
     foreach ($acceptPair in @(@('exchange-rules.state.txt', 'exchange-rules.state.txt'), @('exchange-rules.findings.txt', 'exchange-rules.findings.txt'))) {
@@ -8184,6 +8195,7 @@ function Save-SelfCheckReference {
     $info = @(
         ("run={0}" -f $runId),
         ("label={0}" -f $Label),
+        ("sampleStamp={0}" -f (Get-SelfCheckSampleStamp $baselineDir '' -DataOnly)),
         ("fingerprint={0}" -f $Fingerprint),
         ("time={0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
     )
@@ -8952,13 +8964,20 @@ function Invoke-SelfCheck {
         $key = '(начало)'
         $worker = if ($session.Lane -gt 0) { 'w' + $session.Lane } else { 'w1' }
         $prevTask = $null
+        $pieceNumber = 0
         foreach ($file in @(Get-SelfCheckPieceFiles $session.Dir)) {
+            $pieceNumber++
             $piece = $null
             try { $piece = Read-SelfCheckPiece $file.FullName }
             catch {
                 $prevTask = $null
                 $problems.Add(("сеанс {0}: часть журнала {1} не прочитана: {2}. Проверь доступ к файлу." -f $number, $file.FullName, (Get-MaskedLine $_.Exception.Message)))
                 continue
+            }
+            # Имя части и фактическую полноту проверяем при итоговом чтении, а не только по числу файлов.
+            if (-not $piece.Complete -or $file.Name -ne ('p{0:d6}.txt' -f $pieceNumber) -or
+                ($piece.Header.ContainsKey('piece') -and [string]$piece.Header['piece'] -ne [string]$pieceNumber)) {
+                $problems.Add(("сеанс {0}: журнал записан не полностью, проверь часть {1}" -f $number, $file.Name))
             }
             if ($null -ne $prevTask) {
                 $ms = -1
@@ -9030,8 +9049,8 @@ function Invoke-SelfCheck {
         if ($session.State -eq 'result') {
             $writeErrors = [int](Get-Setting $session.Result 'writeerrors' 0)
             $declared = [int](Get-Setting $session.Result 'pieces' 0)
-            if ($writeErrors -gt 0 -or $declared -ne $session.PieceCount) {
-                $problems.Add(("сеанс {0}: журнал записан не полностью (частей по счёту обработки {1}, на диске {2}, ошибок записи {3})" -f $number, $declared, $session.PieceCount, $writeErrors))
+            if ($writeErrors -gt 0 -or $declared -ne $session.PieceCount -or $declared -ne $pieceNumber) {
+                $problems.Add(("сеанс {0}: журнал записан не полностью (частей по счёту обработки {1}, на диске {2}, ошибок записи {3})" -f $number, $declared, $pieceNumber, $writeErrors))
             }
         }
     }
@@ -11324,7 +11343,9 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
         $lastInfo = Read-KeyValueFile $selfCheckLastFile
         $referenceInfo = Read-KeyValueFile $selfCheckReferenceInfoFile
         $known = [string](Get-Setting $lastInfo 'fingerprint' '')
-        if ($known -notmatch '^[0-9a-f]{64}$' -or $known -ne (Get-Setting $referenceInfo 'fingerprint' '') -or
+        # Совпадение состава базы не подтверждает сохранность файлов с результатами.
+        if (-not (Test-SelfCheckStoredSample $baselineDir -RequireStamp) -or
+            $known -notmatch '^[0-9a-f]{64}$' -or $known -ne (Get-Setting $referenceInfo 'fingerprint' '') -or
             (Get-Setting $lastInfo 'run' '') -ne (Get-Setting $referenceInfo 'run' '')) { $known = '' }
     }
     $before = Invoke-SelfCheck -Label 'before' -Known $known -Title $stepName
@@ -12119,11 +12140,13 @@ $recordSource = $selfCheckReferenceFile
 # При State = same файл записей пуст. При полном замере он является источником даже без снимков.
 $beforeFilesInvalid = $false
 $historicalSource = $selfCheckSnapshotsFile
+$sampleDirectory = $baselineDir
 if ($kitItems.Count -gt 0) {
     $beforeFilesInvalid = -not (Test-SelfCheckReferenceCopy $referenceSnapshotDir $script:RunState.referenceStamp)
     $historicalSource = Join-Path $referenceSnapshotDir 'selfcheck.snapshots.txt'
     # Ранее принятые данные имеют приоритет. Во всех остальных случаях используем копию до загрузки.
     if (-not $script:RunState.accepted) {
+        $sampleDirectory = $referenceSnapshotDir
         $snapshotSource = $historicalSource
         $recordSource = Join-Path $referenceSnapshotDir 'selfcheck.norm.txt'
     }
@@ -12230,6 +12253,9 @@ else {
     $after = Invoke-SelfCheck -Label 'after' -Known '' -Title $afterName -ExchangeSetFile $exchangeSetFile
     $minutes = [int][Math]::Ceiling($after.Seconds / 60)
 
+    if (-not (Test-SelfCheckStoredSample $sampleDirectory)) {
+        $after.Problems += 'Не совпадает состав или содержимое сохранённого эталона. Восстановите его файлы и повторите замер.'
+    }
     # Между формированием списка обменов и сравнением может пройти несколько минут.
     if ($kitItems.Count -gt 0 -and (-not (Test-SelfCheckReferenceCopy $referenceSnapshotDir $script:RunState.referenceStamp) -or
         ($script:RunState.fullBefore -and $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')))) {

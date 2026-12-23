@@ -885,6 +885,7 @@ foreach ($defect in @('state', 'stamp')) {
         Check ($LASTEXITCODE -eq 0) 'не принято проверенное изменение'
         $info = Join-Path $sb 'baseline\erp_temp_test\selfcheck.info.txt'
         $accepted = [IO.File]::ReadAllText($info, $utf8)
+        Check ($accepted.Contains('sampleStamp=') -and $accepted -match '(?m)^fingerprint=\s*$') 'у принятого эталона должна остаться проверка файлов без разрешения пропустить замер'
         $sample = Join-Path $r.RunDir 'selfcheck-before.exchange.txt'
         Check ([IO.File]::ReadAllText($sample, $utf8).Contains($exchangeUid)) 'в выгрузке отсутствует объект проверки'
         [IO.File]::WriteAllText($sample, [IO.File]::ReadAllText($sample, $utf8).Replace($exchangeUid, 'bbbbbbbb-1111-2222-3333-444444444444'), $utf8Bom)
@@ -997,7 +998,32 @@ foreach ($defect in @('state', 'stamp')) {
         Check ($LASTEXITCODE -ne 0) 'разрешено принятие при неполном журнале до загрузки'
     }
 }
-foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot')) {
+@{
+    Name = 'gate-snapshot-version-piece'
+    Text = 'часть журнала без маркера не даёт принять неполный результат при совпадении числа файлов'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $file = Join-Path $sb 'run.ps1'
+        $code = [IO.File]::ReadAllText($file, $utf8)
+        $where = $code.IndexOf('# Журнал и записи собираются из частей всех сеансов.')
+        Check ($where -ge 0) 'не найдено место итогового чтения журнала'
+        $alter = '$last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; [IO.File]::WriteAllText($last.FullName, "@@n=1", $Utf8Bom)'
+        [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ tasks = (New-ExchangeTasks 'Количество=1') })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        Check-Step $r 'Самопроверка' 'WARN'
+        Check ((Get-Step $r 'Самопроверка').detail -match 'журнал записан не полностью') 'нет причины неполноты'
+        $info = Join-Path $sb 'baseline\erp_temp_test\selfcheck.info.txt'
+        Check (-not (Test-Path -LiteralPath $info)) 'неполный журнал принят автоматически'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+        Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'неполный журнал принят вручную'
+    }
+}
+foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis')) {
     @{
         Name = "gate-snapshot-version-cached-$fault"
         Text = 'защита исходного набора обменов в продолжении проверки по сохранённому отпечатку'
@@ -1016,6 +1042,34 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
             Check-Common $init
             Check-Verdict $init 'GREEN' 0
             Reset-FakeState $sb
+            if ($Name.EndsWith('-asis')) {
+                $saved = Join-Path $root 'selfcheck.snapshots.txt'
+                Rename-Item -LiteralPath $saved -NewName 'sample-missing.txt'
+                $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ tasks = $after; fingerprint = 'после' })
+                }
+                Check-Common $r
+                Check-Verdict $r 'YELLOW' 2
+                Check-Step $r 'Самопроверка' 'WARN'
+                Check (-not (Test-Path -LiteralPath $saved)) 'потерянный снимок заменён без исходных данных'
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+                Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $saved)) 'после утраты эталона принят несопоставимый замер'
+                return
+            }
+            if ($Name -match '-lost(snap|set|norm)$') {
+                $kind = if ($Name.EndsWith('snap')) { 'snapshots' } elseif ($Name.EndsWith('set')) { 'exchange' } else { 'norm' }
+                Rename-Item -LiteralPath (Join-Path $root ("selfcheck.{0}.txt" -f $kind)) -NewName 'sample-missing.txt'
+                $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+                    selfcheck = @(@{ tasks = $before; fingerprint = 'sample' }, @{ tasks = $after; fingerprint = 'после' })
+                }
+                Check-Common $r
+                Check-Verdict $r 'YELLOW' 2
+                Check ((Get-Step $r 'Самопроверка до загрузки').detail -notmatch 'не запускалась') 'пропущен замер при неполном составе эталона'
+                $set = Join-Path $r.RunDir 'exchange-set.txt'
+                Check ((Test-Path -LiteralPath $set) -and [IO.File]::ReadAllText($set, $utf8).Contains($exchangeUid)) 'исходный набор обменов утрачен'
+                Check (-not (Test-Path -LiteralPath (Join-Path $root ("selfcheck.{0}.txt" -f $kind)))) 'потерянный файл эталона автоматически заменён'
+                return
+            }
             if ($Name -match '-(current|snapshot)$') {
                 # Меняем действующий файл в песочнице сразу после сохранения копии эталона.
                 $file = Join-Path $sb 'run.ps1'
