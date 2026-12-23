@@ -415,6 +415,19 @@
             Check ($r5.ExitCode -ne 0) 'сценарий 5: переключение на отключённый дубль после прогона должно останавливать выкладку'
             Check ($out5 -match 'карточка была отключена во время прогона' -and $out5 -match 'Изменился проверенный комплект') 'сценарий 5: нет ожидаемого сообщения об отключённом дубле'
 
+            # Сценарий 5б: исчезновение действующей карточки A после снимка — остаётся отключённая B с той же ссылкой, что действующая карточка в prod.
+            $prodSameRef = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.5'; kind = 'Дополнительный отчет'; content = 'prod-old'; deleted = $false; use = 'Используется'; ref = $refDisabled }
+            $sb5b = New-Sandbox ($Name + '-s5b') -Config $deployConfig
+            & $writeVerdict $sb5b $checked1 @() $false
+            $com5b = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled)) -ProdProcessings @($prodSameRef)
+            $com5b.useRegistrationReceipt = $true
+            $r5b = Invoke-Script -Sandbox $sb5b -Script 'deploy.ps1' -Com $com5b -Fake $deployFake -Answers ($deployAnswers + @($deployRiskAnswer))
+            $out5b = $r5b.Output -join "`n"
+            Check ($r5b.ExitCode -ne 0) 'сценарий 5б: выпуск оставшейся отключённой карточки после исчезновения действующей обязан останавливаться'
+            Check ($out5b -match 'карточка была отключена во время прогона' -and $out5b -match 'Изменился проверенный комплект') 'сценарий 5б: нет ожидаемого сообщения об отключённой карточке'
+            $prodCard5b = @($r5b.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refDisabled })
+            Check ($prodCard5b.Count -eq 1 -and [string]$prodCard5b[0].content -ceq 'prod-old') 'сценарий 5б: рабочая карточка не должна была перезаписаться'
+
             # Сценарий 6а: старый снимок без use, где processings содержит хеш ОТКЛЮЧЁННОЙ карточки + перестановка статусов -> fail-closed.
             $checkedNoUseDisabled = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
             foreach ($prop in $checkedNoUseDisabled.processingCards.PSObject.Properties) {
@@ -473,6 +486,18 @@
             $out6e = $r6e.Output -join "`n"
             Check ($r6e.ExitCode -ne 0) 'сценарий 6д: kitProcessings без loadedSha256 не должен подтверждать дубль'
             Check ($out6e -match 'несколько карточек без признака публикации' -and $out6e -match 'Изменился проверенный комплект') 'сценарий 6д: нет ожидаемого сообщения'
+
+            # Сценарий 6е: старый снимок без use и без checkedExtensionNames + замена ссылки + согласие с риском -> обязательная остановка.
+            $sb6f = New-Sandbox ($Name + '-s6f') -Config $deployConfig
+            & $writeVerdict $sb6f $checkedNoUseDisabled @() $false
+            $com6f = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive -Ref $refActiveChanged)) -ProdProcessings @((& $newProdActive))
+            $com6f.useRegistrationReceipt = $true
+            $r6f = Invoke-Script -Sandbox $sb6f -Script 'deploy.ps1' -Com $com6f -Fake $deployFake -Answers ($deployAnswers + @($deployRiskAnswer))
+            $out6f = $r6f.Output -join "`n"
+            Check ($r6f.ExitCode -ne 0) 'сценарий 6е: замена ссылки на старом снимке с дублями без use и checkedExtensionNames обязана останавливать выкладку'
+            Check ($out6f -match 'несколько карточек без признака публикации' -and $out6f -match 'Изменился проверенный комплект') 'сценарий 6е: нет ожидаемого сообщения'
+            $prodCard6f = @($r6f.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
+            Check ($prodCard6f.Count -eq 1 -and [string]$prodCard6f[0].content -ceq 'prod-old') 'сценарий 6е: рабочая карточка не должна была перезаписаться'
 
             # Модульная проверка общей функции Resolve-CheckedProcessingCard (PSCustomObject, как из ConvertFrom-Json).
             $module = New-ContractDeployModule

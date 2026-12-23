@@ -3284,23 +3284,28 @@ function Resolve-CheckedProcessingCard {
     }
 
     if ($null -ne $checkedCards -and $TempRef) {
+        $sameNameCards = @($checkedCards.PSObject.Properties | Where-Object { [string](Get-JsonValue $_.Value 'name' '') -ceq $ObjName })
+        $distinctHashes = @($sameNameCards | ForEach-Object { ([string](Get-JsonValue $_.Value 'hash' '')).Replace('-', '').ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique)
+        $anyEmptyHash = @($sameNameCards | Where-Object { -not [string](Get-JsonValue $_.Value 'hash' '') }).Count -gt 0
+        $anyMissingUse = @($sameNameCards | Where-Object { -not [string](Get-JsonValue $_.Value 'use' '') }).Count -gt 0
+        $legacyAmbiguous = ($sameNameCards.Count -gt 1 -and $anyMissingUse -and ($anyEmptyHash -or $distinctHashes.Count -gt 1))
         $card = Get-JsonValue $checkedCards $TempRef $null
         if ($null -eq $card -or [string](Get-JsonValue $card 'name' '') -cne $ObjName) {
-            return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = $false }
+            if ($legacyAmbiguous) {
+                return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона несколько карточек без признака публикации — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
+            }
+            return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = ($sameNameCards.Count -gt 1) }
         }
         $cardUse = [string](Get-JsonValue $card 'use' '')
         if ($cardUse) {
-            if ($cardUse -eq 'Отключена' -and ($null -eq $NowItem -or (Test-ProcessingCardActive $NowItem))) {
+            if ($cardUse -eq 'Отключена') {
                 return [pscustomobject]@{ Item = $null; Reason = ("{0}: карточка была отключена во время прогона" -f $ObjName); HardStop = $true }
             }
             return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
-        $sameNameCards = @($checkedCards.PSObject.Properties | Where-Object { [string](Get-JsonValue $_.Value 'name' '') -ceq $ObjName })
         if ($sameNameCards.Count -le 1) {
             return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
-        $distinctHashes = @($sameNameCards | ForEach-Object { [string](Get-JsonValue $_.Value 'hash' '') } | Where-Object { $_ } | Sort-Object -Unique)
-        $anyEmptyHash = @($sameNameCards | Where-Object { -not [string](Get-JsonValue $_.Value 'hash' '') }).Count -gt 0
         if (-not $anyEmptyHash -and $distinctHashes.Count -eq 1) {
             return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
@@ -3316,7 +3321,7 @@ function Resolve-CheckedProcessingCard {
     }
     $sameTemp = @(if ($null -ne $TempExport) { $TempExport.Items | Where-Object { $_.ObjName -eq $ObjName } })
     if ($sameTemp.Count -gt 1) {
-        $distinctTempHashes = @($sameTemp | ForEach-Object { [string]$_.Hash } | Where-Object { $_ } | Sort-Object -Unique)
+        $distinctTempHashes = @($sameTemp | ForEach-Object { ([string]$_.Hash).Replace('-', '').ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique)
         $anyEmptyTempHash = @($sameTemp | Where-Object { -not [string]$_.Hash }).Count -gt 0
         if ($anyEmptyTempHash -or $distinctTempHashes.Count -gt 1) {
             if (-not (& $testKitProof $thenItem)) {
