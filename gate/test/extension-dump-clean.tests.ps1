@@ -674,13 +674,13 @@ foreach ($mode in @('fresh', 'cached', 'interrupted', 'lost')) {
     }
 }
 
-foreach ($defect in @('missing', 'incomplete', 'after', 'empty')) {
+foreach ($defect in @('missing', 'incomplete', 'after', 'empty', 'legacy', 'source')) {
     @{
         Name = "gate-snapshot-version-resume-$defect"
         Text = 'потерянный или повреждённый файл полного замера при продолжении не даёт перейти на старый эталон'
         Run = {
             param($Name)
-            $sb = if ($Name -match '-(after|empty)$') { New-Sandbox $Name -Config $unitConfig } else { New-Sandbox $Name }
+            $sb = if ($Name -match '-(after|empty|legacy|source)$') { New-Sandbox $Name -Config $unitConfig } else { New-Sandbox $Name }
             $root = Join-Path $sb 'baseline\erp_temp_test'
             [void][IO.Directory]::CreateDirectory($root)
             $norm = Join-Path $root 'selfcheck.norm.txt'
@@ -690,13 +690,45 @@ foreach ($defect in @('missing', 'incomplete', 'after', 'empty')) {
             $original = [IO.File]::ReadAllText($snap, $utf8)
             $before = New-ExchangeTasks 'Количество=1'
             $after = New-ExchangeTasks 'Количество=2'
-            if ($Name.EndsWith('-empty')) { $after = $before }
+            if ($Name -match '-(empty|legacy|source)$') { $after = $before }
             $fake = @{ selfcheck = @(@{ tasks = $before }, @{ tasks = $after; fingerprint = 'после' }) }
-            if ($Name -match '-(after|empty)$') { $fake.unittests = @($unitAllOk); $fake.absent = @('Тесты') }
+            if ($Name -match '-(after|empty|legacy|source)$') { $fake.unittests = @($unitAllOk); $fake.absent = @('Тесты') }
             $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
             Check-Common $r
             Check-Verdict $r 'YELLOW' 2
-            if ($Name.EndsWith('-empty')) { Check-Step $r 'Самопроверка после загрузки' 'OK' }
+            if ($Name -match '-(empty|legacy|source)$') { Check-Step $r 'Самопроверка после загрузки' 'OK' }
+            if ($Name -match '-(legacy|source)$') {
+                $known = @{}
+                foreach ($file in Get-ChildItem -LiteralPath $root -File -Filter 'selfcheck.*.txt') {
+                    $known[$file.Name] = [IO.File]::ReadAllText($file.FullName, $utf8)
+                }
+                Check ($known['selfcheck.info.txt'].Contains('label=after')) 'не обновился эталон после успешного замера'
+                if ($Name.EndsWith('-source')) {
+                    [IO.File]::WriteAllText((Join-Path $r.RunDir 'selfcheck-before.norm.txt'), 'повреждённый замер', $utf8Bom)
+                }
+                else {
+                    $resume = Join-Path $r.RunDir 'resume.json'
+                    $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
+                    $state.version = 1
+                    foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'referenceStamp')) { $state.PSObject.Properties.Remove($key) }
+                    [IO.File]::WriteAllText($resume, (ConvertTo-Json $state -Depth 10), $utf8Bom)
+                    $verdictPath = Join-Path $r.RunDir 'verdict.json'
+                    $oldVerdict = [IO.File]::ReadAllText($verdictPath, $utf8) | ConvertFrom-Json
+                    $oldVerdict.PSObject.Properties.Remove('sampleStamps')
+                    [IO.File]::WriteAllText($verdictPath, (ConvertTo-Json $oldVerdict -Depth 10), $utf8Bom)
+                }
+                Reset-FakeState $sb
+                $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
+                }
+                Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'нужен новый прогон') 'при недостоверном замере надо остановиться до восстановления эталона'
+                Check ((Get-Calls $repeat @('selfcheck')).Count -eq 0) 'проверка запущена вопреки потере замера'
+                foreach ($key in $known.Keys) {
+                    $file = Join-Path $root $key
+                    Check ((Test-Path -LiteralPath $file) -and [IO.File]::ReadAllText($file, $utf8) -ceq $known[$key]) ("изменился файл {0}" -f $key)
+                }
+                return
+            }
             if ($Name -match '-(after|empty)$') {
                 Rename-Item -LiteralPath (Join-Path $r.RunDir 'verdict.json') -NewName 'interrupted.json'
                 if ($Name.EndsWith('-empty')) {
@@ -739,10 +771,8 @@ foreach ($defect in @('missing', 'incomplete', 'after', 'empty')) {
             $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
                 selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
             }
-            Check-Common $repeat
-            Check-Verdict $repeat 'YELLOW' 2
-            Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
-            Check ((Get-Step $repeat 'Самопроверка после загрузки').detail -match 'полного замера') 'нет причины отказа от сравнения'
+            Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'полного замера') 'нет причины отказа от сравнения'
+            Check ((Get-Calls $repeat @('selfcheck')).Count -eq 0) 'неподтверждённый замер использован'
             Check ([IO.File]::ReadAllText($snap, $utf8) -ceq $original -and [IO.File]::ReadAllText($norm, $utf8) -ceq '[ОК] эталон') 'изменён прежний эталон'
         }
     }
@@ -815,13 +845,10 @@ foreach ($defect in @('state', 'stamp')) {
         $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
             selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
         }
-        Check-Common $repeat
-        Check-Verdict $repeat 'YELLOW' 2
-        Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
-        Check ((Get-Step $repeat 'Самопроверка после загрузки').detail -match 'полного замера') 'нет причины отказа от сравнения'
+        Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'полного замера') 'нет причины отказа от сравнения'
         Check ([IO.File]::ReadAllText($info, $utf8) -ceq $accepted) 'принятый эталон изменился'
         Check ((Get-Calls $repeat @('selfcheck', 'exch=')).Count -eq 0) 'повреждённый набор обменов передан в проверку'
-        Check (-not (Test-Path -LiteralPath (Join-Path $repeat.RunDir 'exchange-set.txt'))) 'сформирован набор объектов из повреждённого файла'
+        Check ((Get-Calls $repeat @('selfcheck')).Count -eq 0) 'повтор начат с повреждённым набором'
         Check ((Get-Calls $repeat @('selfcheck', 'caption=Самопроверка после загрузки комплекта')).Count -eq 0) 'запущена проверка с неполным входом'
     }
 }

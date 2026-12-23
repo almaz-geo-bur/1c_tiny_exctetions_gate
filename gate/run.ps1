@@ -4090,7 +4090,15 @@ function Get-ResumePlan {
     $plan.Record = $record
     $state = $record.State
     if ($null -eq $state) { $plan.Reason = 'прогон сделан версией гейта без продолжения (в папке нет resume.json): только новый прогон'; return $plan }
-    if (-not (Test-SelfCheckStampRecord $state $record.Verdict $Dir)) {
+    # Версию 1 без контрольных сумм нельзя безопасно перенести в новое состояние продолжения.
+    if ((Get-UiField $state 'version' 0) -ne 2) {
+        $plan.Reason = 'нет контрольных сумм полного замера: нужен новый прогон'
+        return $plan
+    }
+    # Проверяем исходные файлы ещё до восстановления эталона и запуска любых этапов.
+    if (-not (Test-SelfCheckStampRecord $state $record.Verdict $Dir) -or
+        ($state.beforeStamp -and $state.beforeStamp -cne (Get-SelfCheckSampleStamp $Dir 'before')) -or
+        ($state.afterStamp -and $state.afterStamp -cne (Get-SelfCheckSampleStamp $Dir 'after'))) {
         $plan.Reason = 'сведения полного замера утрачены или изменены: нужен новый прогон'
         return $plan
     }
@@ -4545,7 +4553,11 @@ function Restore-ChainReferences {
     # трогается: принятое важнее.
     if ($null -eq $script:ResumeRun -or [bool]$script:RunState.accepted) { return }
     $snapshot = [string]$script:RunState.referenceSnapshotDir
-    if (-not $snapshot -or -not (Test-Path -LiteralPath $snapshot)) { return }
+    if (-not $snapshot) { return }
+    if (-not (Test-Path -LiteralPath $snapshot -PathType Container) -or
+        $script:RunState.referenceStamp -cne (Get-SelfCheckSampleStamp $snapshot '')) {
+        throw 'Копия эталона утрачена или изменена. Нужен новый прогон.'
+    }
     $names = @()
     if (-not $script:ResumeRun.Reused.ContainsKey('dumps')) { $names += @('exchange-rules.state.txt', 'exchange-rules.findings.txt') }
     if (-not $script:ResumeRun.Reused.ContainsKey('selfcheck')) { $names += @('selfcheck.norm.txt', 'selfcheck.info.txt', 'selfcheck.last.txt', 'selfcheck.snapshots.txt', 'selfcheck.exchange.txt', 'coverage.txt') }
@@ -11268,6 +11280,10 @@ if ($null -ne $script:ResumeRun) { Invoke-ResumeBaseCheck }
 # Если база не менялась после прошлой самопроверки гейта, заново она не выполняется: эталон уже есть.
 $script:StepPhase = 'before'
 if (Restore-Phase 'before') {
+    # При ошибке копирования нельзя восстанавливать поверх действующего эталона более старый.
+    if ($script:RunState.fullBefore -and $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')) {
+        throw 'Не удалось перенести файлы полного замера. Нужен новый прогон.'
+    }
     # «До» - из первого прогона цепочки: итоги выгрузки обменов и замеры (если их ещё не записали в историю).
     $exchangeBeforeFile = Get-ResumeExchangeBefore
     $beforeMetrics = Get-ResumeBeforeMetrics
