@@ -3057,16 +3057,19 @@ function Set-AcceptedBaseline {
             Copy-Item -LiteralPath $acceptCoverage -Destination (Join-Path $baselineTarget 'coverage.txt') -Force
             Write-AcceptResult $Report 'Принято как известное: карта покрытия'
         }
-        $acceptSnapshots = Join-Path $acceptDir 'selfcheck-after.snapshots.txt'
-        if (Test-Path -LiteralPath $acceptSnapshots) {
-            Copy-Item -LiteralPath $acceptSnapshots -Destination (Join-Path $baselineTarget 'selfcheck.snapshots.txt') -Force
-            Write-AcceptResult $Report 'Принято как известное: снимки самопроверки'
-        }
-        # Итоги пробной выгрузки шага «Обмены» того прогона становятся эталонными.
-        $acceptExchange = Join-Path $acceptDir 'selfcheck-after.exchange.txt'
-        if (Test-Path -LiteralPath $acceptExchange) {
-            Copy-Item -LiteralPath $acceptExchange -Destination (Join-Path $baselineTarget 'selfcheck.exchange.txt') -Force
-            Write-AcceptResult $Report 'Принято как известное: итоги выгрузки шага «Обмены»'
+        # Отсутствие файла означает пустую выборку только у проверенного замера нового формата.
+        $verifiedSample = $null -ne $acceptMeta.PSObject.Properties['sampleStamps'] -and $acceptMeta.sampleStamps.afterStamp
+        foreach ($kind in @('snapshots', 'exchange')) {
+            $sampleFile = Join-Path $acceptDir ("selfcheck-after.{0}.txt" -f $kind)
+            $targetFile = Join-Path $baselineTarget ("selfcheck.{0}.txt" -f $kind)
+            if (Test-Path -LiteralPath $sampleFile -PathType Leaf) {
+                Copy-Item -LiteralPath $sampleFile -Destination $targetFile -Force
+                if ($kind -eq 'snapshots') { Write-AcceptResult $Report 'Принято как известное: снимки самопроверки' }
+                else { Write-AcceptResult $Report 'Принято как известное: итоги выгрузки шага «Обмены»' }
+            }
+            elseif ($verifiedSample -and (Test-Path -LiteralPath $targetFile -PathType Leaf)) {
+                Remove-Item -LiteralPath $targetFile -Force
+            }
         }
         # Даже после явного принятия контролируем файлы. Отпечаток остаётся пустым до нового замера.
         $acceptInfo += ('sampleStamp={0}' -f (Get-SelfCheckSampleStamp $baselineTarget '' -DataOnly))
@@ -12153,7 +12156,8 @@ if ($kitItems.Count -gt 0) {
 }
 if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore) {
     # Даже после принятия исходный файл обменов задаёт набор объектов для повторной выгрузки.
-    $beforeFilesInvalid = $beforeFilesInvalid -or $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')
+    $beforeFilesInvalid = $beforeFilesInvalid -or -not $script:RunState.beforeComplete -or
+        $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')
     if (-not $script:RunState.accepted) {
         $recordSource = Join-Path $RunDir 'selfcheck-before.norm.txt'
         $beforeSnapshots = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
@@ -12246,7 +12250,7 @@ elseif ($canaryFailed) {
 }
 elseif ($beforeFilesInvalid) {
     # Не передаём изменённый набор обменов в 1С и не сравниваем с повреждённым замером.
-    Add-StepResult -Name $afterName -Status 'WARN' -Detail 'Файлы полного замера до загрузки утрачены или изменены. Нужен новый замер.'
+    Add-StepResult -Name $afterName -Status 'WARN' -Detail 'Файлы полного замера до загрузки неполны, утрачены или изменены. Нужен новый замер.'
     $selfCheckState = 'skipped'
 }
 else {

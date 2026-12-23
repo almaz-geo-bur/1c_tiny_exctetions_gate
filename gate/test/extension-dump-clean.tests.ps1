@@ -502,7 +502,7 @@ foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted', 'accepted
 # ** Хлебников С.Ю. 20261223 конец
 
 # ** Хлебников С.Ю. 20261223 Возврат ошибки сверяем с полным «до» и при отсутствии снимков.
-foreach ($mode in @('fresh', 'cached', 'interrupted', 'lost')) {
+foreach ($mode in @('fresh', 'cached', 'unstamped', 'interrupted', 'lost')) {
     @{
         Name = "gate-snapshot-version-records-$mode"
         Text = 'выбор эталона записей при нуле снимков зависит от факта полного замера и сохраняется в продолжении'
@@ -520,15 +520,29 @@ foreach ($mode in @('fresh', 'cached', 'interrupted', 'lost')) {
             $oldSnapshot = [IO.File]::ReadAllText($reference, $utf8)
             $file = Add-InboxFile $sb $cfeName
             $fake = @{ selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $errorTasks; fingerprint = 'после' }) }
-            if ($Name.EndsWith('-cached')) {
+            if ($Name -match '-(cached|unstamped)$') {
                 $hash = [System.Security.Cryptography.SHA256]::Create()
-                try { $known = [BitConverter]::ToString($hash.ComputeHash($utf8.GetBytes('sample'))).Replace('-', '').ToLowerInvariant() }
+                try {
+                    $known = [BitConverter]::ToString($hash.ComputeHash($utf8.GetBytes('sample'))).Replace('-', '').ToLowerInvariant()
+                    $stamp = foreach ($part in @($norm, $reference)) {
+                        [BitConverter]::ToString($hash.ComputeHash([IO.File]::ReadAllBytes($part))).Replace('-', '').ToLowerInvariant()
+                    }
+                }
                 finally { $hash.Dispose() }
                 foreach ($namePart in @('last', 'info')) {
-                    [IO.File]::WriteAllLines((Join-Path $root ("selfcheck.{0}.txt" -f $namePart)), [string[]]@(('fingerprint=' + $known), 'run=sample'), $utf8Bom)
+                    $rows = @(('fingerprint=' + $known), 'run=sample')
+                    if ($namePart -eq 'info' -and $Name.EndsWith('-cached')) {
+                        $rows += ('sampleStamp=' + ($stamp -join '|') + '|нет файла')
+                    }
+                    [IO.File]::WriteAllLines((Join-Path $root ("selfcheck.{0}.txt" -f $namePart)), [string[]]$rows, $utf8Bom)
                 }
                 $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Fake $fake
                 Check-Common $r
+                if ($Name.EndsWith('-unstamped')) {
+                    Check-Verdict $r 'RED' 1
+                    Check ((Get-Step $r 'Самопроверка до загрузки').detail -notmatch 'не запускалась') 'старый эталон без контрольной суммы использован для пропуска замера'
+                    return
+                }
                 Check-Verdict $r 'GREEN' 0
                 Check ((Get-Step $r 'Самопроверка до загрузки').detail -match 'не запускалась') 'прежний отпечаток не был использован'
                 Check ((Get-Step $r 'Самопроверка после загрузки').detail -match 'известных ошибок: 1') 'при совпадении отпечатка ошибку из эталона нужно считать известной'
@@ -996,6 +1010,58 @@ foreach ($defect in @('state', 'stamp')) {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
         Check (-not (Test-Path -LiteralPath $file)) 'неполный журнал до загрузки позволил записать эталон вручную'
         Check ($LASTEXITCODE -ne 0) 'разрешено принятие при неполном журнале до загрузки'
+    }
+}
+@{
+    Name = 'gate-snapshot-version-incomplete-exchange'
+    Text = 'остаток списка объектов из неполного журнала не должен ограничивать повторную проверку'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $tasks = New-ExchangeResultTasks 'ok'
+        $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+            selfcheck = @(@{ tasks = $tasks; writeErrors = 1 }, @{ tasks = $tasks; fingerprint = 'после' })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        Check-Step $r 'Самопроверка до загрузки' 'WARN'
+        Check (Test-Path -LiteralPath (Join-Path $r.RunDir 'selfcheck-before.exchange.txt')) 'не воспроизведено частичное чтение списка'
+        Check (-not (Test-Path -LiteralPath (Join-Path $r.RunDir 'exchange-set.txt'))) 'частичный список передан на повторную выгрузку'
+        Check ((Get-Calls $r @('selfcheck')).Count -eq 1) 'при недостоверном списке начат повтор'
+        Check ((Get-Calls $r @('selfcheck', 'exch=')).Count -eq 0) 'ограничение выборки применено в 1С'
+    }
+}
+@{
+    Name = 'gate-snapshot-version-accept-empty'
+    Text = 'при подтверждённо пустой выборке новая контрольная сумма не должна удостоверять старые файлы'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        $tasks = New-ExchangeResultTasks 'ok'
+        $tasks[1].snapshots[('обмен|Бухгалтерия|Документ.СписаниеДС|' + $exchangeUid)] = 'Количество=1'
+        $first = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ tasks = $tasks; fingerprint = 'исходный' })
+        }
+        Check-Common $first
+        Check-Verdict $first 'GREEN' 0
+        Reset-FakeState $sb
+        $tasks[1].snapshots = @{}
+        $tasks[1].lines = @('[ВНИМАНИЕ] Пустая выборка для проверки')
+        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ tasks = $tasks; fingerprint = 'новый' })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        foreach ($kind in @('snapshots','exchange')) {
+            Check (Test-Path -LiteralPath (Join-Path $root "selfcheck.$kind.txt")) 'отсутствует исходный эталон'
+            Check (-not (Test-Path -LiteralPath (Join-Path $r.RunDir "selfcheck-after.$kind.txt"))) 'выборка должна быть пустой'
+        }
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+        Check ($LASTEXITCODE -eq 0) 'отказ в принятии целого журнала'
+        foreach ($kind in @('snapshots','exchange')) {
+            Check (-not (Test-Path -LiteralPath (Join-Path $root "selfcheck.$kind.txt"))) ("в новый эталон попал старый файл {0}" -f $kind)
+        }
     }
 }
 @{
