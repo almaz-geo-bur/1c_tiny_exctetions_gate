@@ -1,4 +1,69 @@
 ﻿#requires -Version 5.1
+function Invoke-TestModalProbe {
+    param([string]$Name, $Log, $Operation = $null)
+    . (Join-Path $ciRoot 'common.ps1')
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
+    $dir = Join-Path $workRoot $Name
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $scriptPath = Join-Path $dir ($Name + '-modal.ps1')
+    $modalCode = @'
+Add-Type -AssemblyName System.Windows.Forms
+[void][System.Windows.Forms.MessageBox]::Show('BUSINESS-MODAL-540', 'PII-MODAL-837')
+'@
+    [IO.File]::WriteAllText($scriptPath, $modalCode, $utf8Bom)
+    $script:GateShowWindows = $false
+    $modalProc = $null
+    $bystander = $null
+    try {
+        $bystander = Start-GateProcess -FilePath 'powershell.exe' -ArgumentLine '-NoProfile -Command "Start-Sleep -Seconds 30"' -Console
+        $modalProc = Start-GateProcess -FilePath 'powershell.exe' -ArgumentLine ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath)
+        $null = $modalProc.Handle
+        $found = $null
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while ($watch.Elapsed.TotalSeconds -lt 10) {
+            $found = Get-GateModalBlocker -Process $modalProc
+            if ($null -ne $found) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        Check ($null -ne $found) 'Модальный диалог на скрытом рабочем столе не распознан'
+        if ($null -ne $found) {
+            Check ($found.Summary -ceq 'modal-dialog/blocked') 'Требуется стабильный код диагностики'
+            $probe = Get-GateModalBlocker -ProcessId $modalProc.Id
+            Check ($probe.Signature -ceq $found.Signature) 'Проверка по PID потеряла окно'
+            Check (($probe | ConvertTo-Json -Compress) -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Текст диалога в объекте обнаружения'
+            . (Join-Path $ciRoot 'ui.ps1')
+            . (Join-Path $ciRoot 'operations.ps1')
+            function Write-RunLog { param($Line) $Log.Add([string]$Line) }
+            if ($null -eq $Operation) {
+                $Operation = [pscustomobject]@{Dir=$dir; Name='run'; Next=0; LastTitle=''; FinalStatus=''}
+            }
+            $script:UiOperation = $Operation
+            $result = @(Wait-UiProcess -Process $modalProc -TimeoutSec 6 -ModalWarnSec 1 -Title 'Самопроверка PRIVATE-STEP' 3>&1)
+            $warning = @($result | Where-Object { $_ -is [Management.Automation.WarningRecord] })
+            Check ($result[-1] -eq $false) 'Ожидался таймаут'
+            $events = @(Get-ChildItem -LiteralPath $Operation.Dir -Filter '*-warn.json' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) })
+            if ($events.Count -eq 1) {
+                $eventData = $events[0] | ConvertFrom-Json
+                Check ($eventData.PSObject.Properties['diagnostic'] -and $eventData.diagnostic.kind -ceq 'modal-dialog' -and $eventData.diagnostic.code -ceq 'blocked') 'Фильтр события потерял причину ожидания'
+            }
+            Check ($warning.Count -eq 1 -and $Log.Count -eq 1 -and $events.Count -eq 1) 'Ожидалось одно предупреждение в каждом канале'
+            Check ($script:UiLastModalBlocker -ceq 'modal-dialog/blocked') 'Таймаут потерял код блокировки'
+            $lines = @($warning) + $Log.ToArray() + $events + @($script:UiLastModalBlocker)
+            Check (($lines -join ' ') -notmatch 'PII-MODAL|BUSINESS-MODAL|PRIVATE-STEP') 'В журнал, предупреждение или событие попали закрытые данные'
+            Check (($Log -join ' ') -match 'modal-dialog/blocked') 'В журнале нет причины ожидания'
+        }
+        Stop-GateProcessTree -Process $modalProc -WaitMs 3000
+        Check $modalProc.HasExited 'Зависшее дерево с модальным окном не остановлено'
+        Check (-not $bystander.HasExited) 'Остановка дерева гейта затронула сторонний процесс'
+    }
+    finally {
+        if ($null -ne $modalProc) { Stop-GateProcessTree -Process $modalProc -WaitMs 3000; $modalProc.Dispose() }
+        if ($null -ne $bystander) { Stop-GateProcessTree -Process $bystander -WaitMs 3000; $bystander.Dispose() }
+        $script:UiOperation = $null
+        Close-GateBackgroundDesktop
+    }
+}
+
 @(
     @{
         Name = 'bg-hidden-desktop-no-focus-steal'
@@ -71,44 +136,8 @@ exit 17
         Text = 'Модальный диалог на скрытом рабочем столе распознаётся, таймаут снимает только своё дерево процессов и не трогает чужой процесс.'
         Run = {
             param($Name)
-            . (Join-Path $ciRoot 'common.ps1')
-            if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
-            $dir = Join-Path $workRoot $Name
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
-            $scriptPath = Join-Path $dir ($Name + '-modal.ps1')
-            $modalCode = @'
-Add-Type -AssemblyName System.Windows.Forms
-[void][System.Windows.Forms.MessageBox]::Show('ModalBlockerSampleText', 'ModalBlockerTitle')
-'@
-            [IO.File]::WriteAllText($scriptPath, $modalCode, $utf8Bom)
-            $script:GateShowWindows = $false
-            $modalProc = $null
-            $bystander = $null
-            try {
-                $bystander = Start-GateProcess -FilePath 'powershell.exe' -ArgumentLine '-NoProfile -Command "Start-Sleep -Seconds 30"' -Console
-                $modalProc = Start-GateProcess -FilePath 'powershell.exe' -ArgumentLine ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath)
-                $null = $modalProc.Handle
-                $found = $null
-                $watch = [Diagnostics.Stopwatch]::StartNew()
-                while ($watch.Elapsed.TotalSeconds -lt 10) {
-                    $found = Get-GateModalBlocker -Process $modalProc
-                    if ($null -ne $found) { break }
-                    Start-Sleep -Milliseconds 150
-                }
-                Check ($null -ne $found) 'Модальный диалог на скрытом рабочем столе не распознан'
-                if ($null -ne $found) {
-                    Check ($found.Title -match 'ModalBlockerTitle') ("Неожиданный заголовок модального окна: {0}" -f $found.Title)
-                    Check ($found.Text -match 'ModalBlockerSampleText') ("Неожиданный текст модального окна: {0}" -f $found.Text)
-                }
-                Stop-GateProcessTree -Process $modalProc -WaitMs 3000
-                Check $modalProc.HasExited 'Зависшее дерево с модальным окном не остановлено'
-                Check (-not $bystander.HasExited) 'Остановка дерева гейта затронула сторонний процесс'
-            }
-            finally {
-                if ($null -ne $modalProc) { Stop-GateProcessTree -Process $modalProc -WaitMs 3000; $modalProc.Dispose() }
-                if ($null -ne $bystander) { Stop-GateProcessTree -Process $bystander -WaitMs 3000; $bystander.Dispose() }
-                Close-GateBackgroundDesktop
-            }
+            $log = New-Object 'System.Collections.Generic.List[string]'
+            Invoke-TestModalProbe $Name $log
         }
     }
     @{

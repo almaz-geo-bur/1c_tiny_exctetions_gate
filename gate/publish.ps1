@@ -99,12 +99,12 @@ function Get-PublishState {
     # Что хотели отправить (wanted) и что ушло (sent): verdict, final, crash, broken; message - причина остановки.
     # filesWanted, filesSent, filesError - то же для файлов прогона в git (RunFilesRepo).
     param([string]$Dir)
-    $state = [ordered]@{ wanted = ''; sent = ''; message = ''; error = ''; time = ''; filesWanted = ''; filesSent = ''; filesError = ''; filesRoute = ''; sentPart = 0 }
+    $state = [ordered]@{ wanted = ''; sent = ''; message = ''; error = ''; time = ''; filesWanted = ''; filesSent = ''; filesError = ''; filesRoute = ''; sentPart = 0; shortReportKind = '' }
     $text = Read-TextFile (Join-Path $Dir 'publish.json')
     if ($text) {
         try {
             $read = $text | ConvertFrom-Json
-            foreach ($name in @('wanted', 'sent', 'message', 'error', 'time', 'filesWanted', 'filesSent', 'filesError', 'filesRoute', 'sentPart')) {
+            foreach ($name in @('wanted', 'sent', 'message', 'error', 'time', 'filesWanted', 'filesSent', 'filesError', 'filesRoute', 'sentPart', 'shortReportKind')) {
                 if ($null -ne $read.PSObject.Properties[$name]) { $state[$name] = [string]$read.$name }
             }
         }
@@ -362,6 +362,55 @@ function Read-RunFileText {
     try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
+function Test-LegacyModalContent {
+    # В старой версии диалог встречается в предупреждении, таймауте и списке окон.
+    # Маскирование могло заменить слово «окно» или поглотить закрывающую кавычку.
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    if ($Text.Contains('Модальный диалог на скрытом рабочем столе (')) { return $true }
+    if ($Text -match 'Таймаут, обнаружен модальный диалог: (?!modal-dialog/blocked)') { return $true }
+    # Список окон клиента имеет свой префикс. Признаки отсутствия окна и новый
+    # фиксированный код не должны захватывать следующую запись журнала тестов.
+    if ($Text -match 'окна клиента: (?!видимых окон у клиента нет|окна перечислить не удалось|modal-dialog/blocked)') { return $true }
+    # Describe видимых окон записывал заголовок в прямых кавычках и размеры.
+    # В старой очереди название клиента или часть подписи уже заменены маской.
+    if ($Text -match '(?:"|\\u0022|\*{3}) \[[^\r\n]{0,256}, -?\d+x-?\d+\]') { return $true }
+    if ($Text -match '(?:окна [а-я*]{0,12}\*{3}[а-я*]{0,12}|[а-я*]{0,8}\*{3}[а-я*]{0,8} клиента): ') { return $true }
+    if (-not ($Text.Contains('«') -or $Text.Contains('\u00') -or $Text.Contains('***'))) { return $false }
+    # Отдельный список окон или сохранённый пакет мог пройти маскирование
+    # раньше. В сомнительной записи с маской возле метки не разбираем заголовок.
+    $normalized = $Text -replace '\\u00ab','«' -replace '\\u00bb','»'
+    $label = '(?:окно|[окн]{0,3}(?:\*{3}[окн]{0,3}){1,4})'
+    if ($normalized -match '(?:окно[ \t]*\*{3}|\*{3}[окн]{0,3}[ \t]+«)') { return $true }
+    if ($normalized -notmatch ($label + '[ \t]+«')) { return $false }
+    if ($normalized -match ('\*{3}[^\r\n]{0,128}' + $label + '[ \t]+«')) { return $true }
+    # У обычного сообщения об окне после заголовка нет класса. В самом
+    # заголовке бывают вложенные кавычки, например название документа.
+    $class = '\((?!\d+(?:[.,]\d+)?[ \t]+(?:с|сек|мин|мс)\))[^\r\n()]{1,256}\)'
+    # Завершающая кавычка ограничивает запись. Внутренние пары относятся
+    # к названию, следующая самостоятельная цитата относится уже к другому полю.
+    $caption = '«(?:[^«»\r\n]|«[^«»\r\n]*»){0,4096}?'
+    return $normalized -match ($label + '[ \t]+' + $caption + '(?:» ' + $class + '|\*{3})')
+}
+
+function Get-ShortModalReport {
+    # В ответе остаются только сформированный гейтом заголовок и решение из verdict.json.
+    param([string]$Dir, [string]$Title)
+    $decision = ''
+    try {
+        $raw = Read-TextFile (Join-Path $Dir 'verdict.json')
+        if ($raw) { $decision = [string](($raw | ConvertFrom-Json).kitDecision) }
+    }
+    catch { $decision = '' }
+    $result = switch -CaseSensitive ($decision) {
+        'kept' { 'kept. Комплект оставлен в базе.' }
+        'rolledBack' { 'rolledBack. Комплект откачен.' }
+        'rollbackFailed' { 'rollbackFailed. **Откат не удался**. Состояние базы требует проверки.' }
+        default { 'Решение по комплекту не подтверждено.' }
+    }
+    return "$Title · $result Подробности об окнах оставлены в локальном отчёте."
+}
+
 function Get-RunFileList {
     # Что из папки прогона выкладывать: Files - путь в ветке (runs/<прогон>/...) и байты; Skipped - что не
     # выложено и почему (для README.md); Secrets - файлы, в которых нашёлся секрет; Other - сколько нетекстовых.
@@ -412,6 +461,14 @@ function Get-RunFileList {
         if ($leak) {
             $skipped.Add(('{0}: в тексте секрет (настройка {1}) - не выложен' -f $relative, $leak))
             $secretHits.Add(('{0} ({1})' -f $relative, $leak))
+            continue
+        }
+        # В файлах Save-ProcessWindows возможны также заголовки видимых окон.
+        # Оставляем локально всё, кроме известных безопасных одиночных сообщений.
+        $privateWindowList = $relative -match '_windows\.txt$' -and
+            $text.Trim() -cnotin @('modal-dialog/blocked','видимых окон у клиента нет','окна перечислить не удалось')
+        if ($privateWindowList -or (Test-LegacyModalContent $text) -or (Test-LegacyModalContent $ansiText)) {
+            $skipped.Add(('{0}: диагностика окна, файл оставлен локально' -f $relative))
             continue
         }
         $total += $file.Length
@@ -709,6 +766,9 @@ function New-PublishPacket {
     if ($isOperation) {
         $body = "### $title`n$($meta.started) · $user · гейт $($meta.gateVersion) · $duration с`n`n$body"
     }
+    # Проверяем до маскирования. В старом многострочном диалоге нельзя надёжно
+    # определить конец текста, поэтому вместо подробностей публикуем только итог.
+    if (Test-LegacyModalContent $body) { $body = Get-ShortModalReport $Dir $title }
     return [ordered]@{
         run = $id; stage = $Kind; verdict = $verdict; title = (Protect-GateReportText $title $Secrets)
         body = (Protect-GateReportText $body $Secrets); operation = $launch.operation; outcome = $outcome; launch = $meta
@@ -722,9 +782,24 @@ function Send-ReportParts {
     $path = Join-Path $outbox ($Kind + '.json')
     if (-not [IO.File]::Exists($path)) {
         $packet = New-PublishPacket $Dir $Kind $Reason $FilesLine $Secrets
+        # Маркер локального формата сохраняем атомарно вместе с проверенным текстом.
+        $packet['windowPolicy'] = 'summary-v1'
         Save-GateReportJson $path $packet
     }
     $packet = (Read-TextFile $path) | ConvertFrom-Json
+    # У прежнего пакета после маскирования могли исчезнуть все признаки
+    # диалога. Без метки не отправляем тело даже при отсутствии совпадений.
+    # Локальный оригинал остаётся неизменным. Внешняя схема не меняется.
+    $checked = (Get-JsonText $packet 'windowPolicy') -ceq 'summary-v1'
+    $packet.PSObject.Properties.Remove('windowPolicy')
+    if (-not $checked -or (Test-LegacyModalContent ([string]$packet.body))) {
+        # Номер части старой версии к новому одночастному итогу не относится.
+        if ($State['shortReportKind'] -ne $Kind) {
+            $State['sentPart'] = 0
+            $State['shortReportKind'] = $Kind
+        }
+        $packet.body = Get-ShortModalReport $Dir ([string]$packet.title)
+    }
     $body = [string]$packet.body
     # Один символ UTF-16 в JSON занимает не более 6 байт. Запас оставлен под метаданные.
     # Короткие отчёты сначала пробуем целиком; длинные части не разрывают суррогатную пару.

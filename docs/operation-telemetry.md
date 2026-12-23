@@ -35,6 +35,7 @@
 ## Диагностика шагов прогона
 
 События завершения шага (`step`) и отдельные события `warn` / `fail` (кроме `stage=DeployEstimateOverrun`) могут содержать объект `diagnostic` со строгим белым списком полей:
+- Для предупреждения о скрытом диалоге разрешена только пара `kind=modal-dialog` и `code=blocked`. Дополнительные поля отбрасываются. В отчёте отображается «ожидание скрытого диалога».
 - `kind` — вид шага: `selfcheck`, `exchange`, `coverage`, `exchange_rules`, `metrics`, `config_check`, `canary`, `actions`, `processing`, `extension`, `generic`.
 - `code` — фиксированный код исхода (например `passed`, `snapshot_changed`, `new_errors`, `new_warnings`, `new_skips`, `incomplete`, `multiple`, `new_uncovered`, `receive_unchecked`, `slow_operations`, `r1_errors`, `broken`, `still_broken`, `new_failed`, `not_checked`, `not_applied`, `timeout`, `designer_busy`).
 - `counts` — допустимые числовые счётчики шага (`records`, `newErrors`, `newWarnings`, `newSkips`, `snapshotsTotal`, `snapshotsChanged`, `exchangeTotal`, `exchangeOk`, `broken`, `total`, `covered`, `uncovered`, `newUncovered`, `measured`, `compared`, `slow`, `exitCode` и др.).

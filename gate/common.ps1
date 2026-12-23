@@ -887,9 +887,6 @@ using Microsoft.Win32.SafeHandles;
 public sealed class GateModalWindowInfo {
     public IntPtr Hwnd { get; set; }
     public int Pid { get; set; }
-    public string ClassName { get; set; }
-    public string Title { get; set; }
-    public string Text { get; set; }
 }
 
 public sealed class GateStartedProcessInfo {
@@ -1307,29 +1304,20 @@ public static class GateBackgroundHost {
             if (cls == "tooltips_class32" || cls == "IME" || cls == "MSCTFIME UI" || cls == "ConsoleWindowClass") {
                 return true;
             }
-            StringBuilder titleSb = new StringBuilder(512);
-            GetWindowTextW(hWnd, titleSb, titleSb.Capacity);
-            string title = titleSb.ToString().Trim();
             long style = GetWindowStyle(hWnd);
             if ((style & WS_MINIMIZE) != 0) { return true; }
 
             bool hasDialogButton = false;
-            StringBuilder textSb = new StringBuilder();
             EnumWindowsProc childCb = delegate(IntPtr ch, IntPtr cl) {
                 if (!IsWindowVisible(ch)) { return true; }
                 StringBuilder cClsSb = new StringBuilder(128);
                 GetClassNameW(ch, cClsSb, cClsSb.Capacity);
                 string cCls = cClsSb.ToString();
+                // Для распознавания нужны только подписи кнопок. Данные окна не собираем.
+                if (!cCls.Equals("Button", StringComparison.OrdinalIgnoreCase)) { return true; }
                 StringBuilder cTxtSb = new StringBuilder(512);
                 GetWindowTextW(ch, cTxtSb, cTxtSb.Capacity);
-                string cTxt = cTxtSb.ToString().Trim();
-                if (cCls.Equals("Button", StringComparison.OrdinalIgnoreCase) && IsDialogButtonLabel(cTxt)) {
-                    hasDialogButton = true;
-                }
-                else if (cTxt.Length > 0 && textSb.Length < 400) {
-                    if (textSb.Length > 0) { textSb.Append(" | "); }
-                    textSb.Append(cTxt);
-                }
+                if (IsDialogButtonLabel(cTxtSb.ToString().Trim())) { hasDialogButton = true; }
                 return true;
             };
             EnumChildWindows(hWnd, childCb, IntPtr.Zero);
@@ -1339,14 +1327,9 @@ public static class GateBackgroundHost {
             bool isDialogStyle = ((style & DS_MODALFRAME) != 0) || (((style & WS_POPUP) != 0) && hasDialogButton);
             if (!isModalClass && !isDialogStyle && !hasDialogButton) { return true; }
 
-            string body = textSb.ToString();
-            if (body.Length > 400) { body = body.Substring(0, 400); }
             found.Add(new GateModalWindowInfo {
                 Hwnd = hWnd,
-                Pid = unchecked((int)pid),
-                ClassName = cls,
-                Title = title,
-                Text = body
+                Pid = unchecked((int)pid)
             });
             return true;
         };
@@ -1553,20 +1536,11 @@ function Get-GateModalBlocker {
         $items = @([GateBackgroundHost]::EnumDesktopModalWindows($existing.Value.Handle, $targetPid))
         if ($items.Count -eq 0) { return $null }
         $first = $items[0]
-        $rawTitle = [string]$first.Title
-        $rawText = [string]$first.Text
-        if (Get-Command Get-MaskedLine -CommandType Function -ErrorAction SilentlyContinue) {
-            try { $rawTitle = Get-MaskedLine $rawTitle; $rawText = Get-MaskedLine $rawText } catch { }
-        }
-        $summary = ('окно «{0}» ({1})' -f $rawTitle, $first.ClassName)
-        if ($rawText) { $summary += ': ' + $rawText }
+        # Summary также попадает в журнал таймаута и отчёт при повторной отправке.
         return [pscustomobject]@{
-            Signature = '{0}|{1}|{2}' -f $first.Hwnd.ToInt64(), $first.Pid, $rawTitle
+            Signature = '{0}|{1}' -f $first.Hwnd.ToInt64(), $first.Pid
             Pid       = [int]$first.Pid
-            ClassName = [string]$first.ClassName
-            Title     = $rawTitle
-            Text      = $rawText
-            Summary   = $summary
+            Summary   = 'modal-dialog/blocked'
             Count     = $items.Count
         }
     }

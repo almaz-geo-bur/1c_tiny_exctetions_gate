@@ -5552,6 +5552,97 @@ exit 0
         }
     },
     @{
+        Name = 'gate-publish-legacy-modal-retry'
+        Text = 'После сокращения многочастного пакета отправляется безопасный итог, в том числе при повторе после обрыва.'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+            $dir = Join-Path $sb 'runs\20000102-010203'
+            $dispatch = New-Item -ItemType Directory -Path (Join-Path $dir 'dispatch') -Force
+            $http = New-Item -ItemType Directory -Path (Join-Path $sb 'fake-http') -Force
+            $saved = Join-Path $dispatch.FullName 'crash.json'
+            $title = Protect-GateReportText 'PII-MODAL ?token=abc'
+            $body = Protect-GateReportText ("окно «{0}» (#32770):`r`nBUSINESS-MODAL" -f $title)
+            Check (-not $body.Contains('»')) 'Не воспроизведено повторное маскирование'
+            $ordinary = 'Не удалось открыть окно «Печать»'
+            $ordinary += "`r`nЗадание «Проверка» (12 с)"
+            Check (-not (Test-LegacyModalContent $ordinary)) 'Пропущено обычное описание ошибки'
+            Check (-not (Test-LegacyModalContent 'Ошибка: окно «Печать» не найдено')) 'Упоминание окна после двоеточия принято за диалог'
+            Check (-not (Test-LegacyModalContent 'Окна клиента: видимых окон у клиента нет. Последнее в yaxunit.log: Тест «Проверка»')) 'Название теста принято за диалог'
+            Check (Test-LegacyModalContent 'Окна клиента: окно ***PII-MODAL» (#32770): BUSINESS-MODAL') 'Не учтена маскировка кавычки в записи канарейки'
+            Check (-not (Test-LegacyModalContent '******')) 'Разделитель из звёздочек принят за диалог'
+            Check (Test-LegacyModalContent 'Окна ***а: окно «Печать «PII-MODAL» повторно» (AppClass): BUSINESS-MODAL') 'Не учтены вложенные кавычки при маскировании префикса списка'
+            $singleLine = $ordinary.Replace([Environment]::NewLine, ' ')
+            Check (-not (Test-LegacyModalContent $singleLine)) 'Длительность задания принята за класс окна'
+            Check (Test-LegacyModalContent 'Окна клиента: "PII-MODAL" [#32770, 400x200]') 'Заголовок в описании окна не отфильтрован'
+            Check (Test-LegacyModalContent 'Окна ***а: "PII-MODAL" [#32770, 400x200]') 'Заголовок в описании окна прошёл после маскирования'
+            Check (Test-LegacyModalContent 'Окна ***: "PII-MODAL" [AppClass, 400x200]') 'Утерян префикс записи с размерами'
+            $otherTask = 'Не удалось открыть окно «Печать». Задание «Проверка» (код ошибки 5)'
+            Check (-not (Test-LegacyModalContent $otherTask)) 'Пояснение к другой записи принято за класс окна'
+            $maskedTitle = Protect-GateReportText 'Окна клиента: "PII-MODAL ?token=abc" [#32770, 400x200]' @(@{Name='UnlockCode'; Value='а'})
+            Check ($maskedTitle.Contains('Окн*** клиент***') -and $maskedTitle.Contains('token=*** [')) 'Не воспроизведено маскирование обоих слов и кавычки'
+            Check (Test-LegacyModalContent $maskedTitle) 'При двойной маске остался заголовок с размерами'
+            $legacy = @{ run='20000102-010203'; stage='crash'; title='ОСТАНОВЛЕН'; verdict='RED'; body=($maskedTitle + ('x' * 64000)) }
+            [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)
+            $masked = $body.Replace('окно', '***')
+            Check (Test-LegacyModalContent $masked) 'Маска в сообщении скрыла старый формат'
+            Check (Test-LegacyModalContent ('Таймаут, обнаружен модальный диалог: ' + $masked)) 'Не обнаружен текст в сообщении таймаута'
+            Check (Test-LegacyModalContent ('Модальный диалог на скрытом рабочем столе (шаг, 10 с): ' + $masked)) 'Не обнаружен текст в предупреждении'
+            [IO.File]::WriteAllText((Join-Path $dir 'run.log'), ('Таймаут, обнаружен модальный диалог: ' + $body), $utf8Bom)
+            $packet = New-PublishPacket $dir 'crash' 'отмена' '' @(@{Name='UnlockCode'; Value='окно'})
+            Check ($packet.body -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Диагностика попала в новый пакет до отправки'
+            $maskedPwd = Protect-GateReportText 'окно «PII-MODAL Pwd=» (#32770): BUSINESS-MODAL'
+            Check (Test-LegacyModalContent $maskedPwd) 'Не распознано замаскированное поле пароля'
+            Check (Test-LegacyModalContent (@{msg=$maskedPwd} | ConvertTo-Json -Compress)) 'Не распознано маскирование в JSON'
+            Check (Test-LegacyModalContent 'Окна клиента: ***но «PII-MODAL» (#32770): BUSINESS-MODAL') 'Не распознана частичная маска'
+            $verdictPath = Join-Path $dir 'verdict.json'
+            foreach ($decision in @('kept','rolledBack','rollbackFailed')) {
+                $verdict = @{ verdict='RED'; baseKey='sample'; kit='demo'; kitDecision=$decision }
+                $verdict['detail'] = $otherTask
+                [IO.File]::WriteAllText($verdictPath, ($verdict | ConvertTo-Json), $utf8Bom)
+                $list = Get-RunFileList $dir '20000102-010203' @()
+                Check (@($list.Files | Where-Object Path -like '*/verdict.json').Count -eq 1) 'Обычная ошибка не должна скрывать файл результата'
+                [IO.File]::WriteAllText((Join-Path $dir 'summary.txt'), $maskedPwd, $utf8Bom)
+                $short = New-PublishPacket $dir 'final' '' '' @()
+                Check ($short.body.Contains($decision) -and $short.body -notmatch 'PII-MODAL|BUSINESS-MODAL') 'В кратком отчёте нужно сохранить решение по комплекту без текста окна'
+            }
+            $state = Get-PublishState $dir
+            $state['sentPart'] = 1
+            $before = $env:CI_FAKE_HTTP
+            try {
+                $env:CI_FAKE_HTTP = $http.FullName
+                $offline = Join-Path $http.FullName 'dispatch-fail.txt'
+                [IO.File]::WriteAllText($offline, 'x')
+                $interrupted = $false
+                try { Send-ReportParts $dir 'crash' '' '' 'owner/repo' 'fake-token' @() $state }
+                catch { $interrupted = $true }
+                Check $interrupted 'Отправка без связи не должна считаться успешной'
+                Remove-Item -LiteralPath $offline -Force
+                Send-ReportParts $dir 'crash' '' '' 'owner/repo' 'fake-token' @() $state
+                # Возврат после сохранения номера части, но до отметки о завершении.
+                $reloaded = Get-PublishState $dir
+                Send-ReportParts $dir 'crash' '' '' 'owner/repo' 'fake-token' @() $reloaded
+                $sent = @(Get-ChildItem -LiteralPath $http.FullName -Filter 'dispatch-*.json')
+                Check ($sent.Count -eq 1) 'Ожидался один краткий итог'
+                foreach ($item in $sent) {
+                    $raw = [IO.File]::ReadAllText($item.FullName)
+                    $part = ($raw | ConvertFrom-Json).client_payload
+                    Check ($part.body.Contains('rollbackFailed')) 'Досылка не сообщает о неполном откате'
+                    Check ($part.part -eq 1 -and $part.parts -eq 1 -and $raw -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Утечка или нарушение нумерации частей'
+                }
+                # У проверенного нового формата сохраняются подробности сообщения.
+                [IO.File]::WriteAllText((Join-Path $dir 'summary.txt'), 'SAFE-DETAIL', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $dir 'run.log'), 'SAFE-DETAIL', $utf8Bom)
+                $state['sentPart'] = 0
+                Send-ReportParts $dir 'final' '' '' 'owner/repo' 'fake-token' @() $state
+                $newEvents = @(Get-ChildItem -LiteralPath $http.FullName -Filter 'dispatch-*.json' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) })
+                Check ($newEvents.Count -eq 2 -and ($newEvents -join '') -match 'SAFE-DETAIL') 'Нет подробностей нового пакета'
+                Check (($newEvents -join '') -notmatch 'windowPolicy') 'Метка локального формата попала в сообщение'
+            } finally { $env:CI_FAKE_HTTP = $before }
+        }
+    },
+    @{
         Name = 'gate-publish-crash-broken'
         Text = 'итог в GitHub при любом исходе: прогон остановлен (отмена на вопросе) - событие «crash» с причиной и шагами; прогон оборвался (процесса нет, итог не ушёл) - при следующем запуске событие «broken»'
         Run = {
@@ -5567,6 +5658,12 @@ exit 0
             [System.IO.File]::WriteAllText((Join-Path $broken 'pid.txt'), '999999|2000-01-01T00:00:00.0000000+03:00')
             [System.IO.File]::WriteAllText((Join-Path $broken 'publish.json'), '{"wanted":"verdict","sent":"verdict","message":""}')
             [System.IO.File]::WriteAllText((Join-Path $broken 'run.log'), "00:00:01 загрузка`r`n", $utf8Bom)
+            # В очереди старой версии мог остаться пакет с многострочным текстом окна.
+            $dispatch = New-Item -ItemType Directory -Path (Join-Path $broken 'dispatch')
+            $oldBody = 'PII-MODAL BUSINESS-MODAL без опознавательных признаков старого формата'
+            $legacy = @{ run='20000101-000000'; stage='broken'; title='ОБОРВАЛСЯ'; verdict='RED'; body=$oldBody }
+            $saved = Join-Path $dispatch.FullName 'broken.json'
+            [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)
             # Прогон без pid.txt (до включения отправки) - его не трогаем.
             New-Item -ItemType Directory -Path (Join-Path $sb 'runs\19990101-000000') -Force | Out-Null
             $file = Add-InboxFile $sb $cfeName
@@ -5579,6 +5676,8 @@ exit 0
             $events = @(Get-ChildItem -LiteralPath $http -Filter 'dispatch-*.json' | Sort-Object Name | ForEach-Object { ([System.IO.File]::ReadAllText($_.FullName, $utf8) | ConvertFrom-Json).client_payload })
             $brokenEvents = @($events | Where-Object { [string]$_.run -eq '20000101-000000' })
             Check ($brokenEvents.Count -eq 1 -and [string]$brokenEvents[0].stage -eq 'broken' -and ([string]$brokenEvents[0].body) -match 'ОБОРВАЛСЯ') 'оборвавшийся прогон не ушёл как «broken»'
+            Check (($events | ConvertTo-Json -Depth 8) -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Отправлено старое содержимое диалога из очереди'
+            Check ([IO.File]::ReadAllText($saved).Contains('PII-MODAL')) 'При отправке изменился локальный пакет'
             Check (@($events | Where-Object { [string]$_.run -eq '19990101-000000' }).Count -eq 0) 'ушёл прогон без pid.txt (до включения отправки)'
             $crashEvents = @($events | Where-Object { [string]$_.stage -eq 'crash' })
             Check ($crashEvents.Count -eq 1) ("событий crash {0}, ждали 1" -f $crashEvents.Count)
@@ -5737,12 +5836,14 @@ exit 0
             Set-GhBranch -Gh $gh -Branch 'main' -Sha $seed -Create
 
             # Ещё нет вердикта. Проверяем отправку в отдельную ветку и отсев строки с паролем.
+            $modalLog = New-Object 'System.Collections.Generic.List[string]'
+            Invoke-TestModalProbe ($Name + '-modal') $modalLog
             $liveId = '20200101-010203'
             $liveDir = Join-Path $sb ('runs\' + $liveId)
             New-Item -ItemType Directory -Path $liveDir -Force | Out-Null
             [IO.File]::WriteAllText((Join-Path $liveDir 'operation-route.txt'), 'owner/ext|gate-runs', $utf8Bom)
             [IO.File]::WriteAllText((Join-Path $liveDir 'pid.txt'), ('{0}|{1}' -f $PID, (Get-Process -Id $PID).StartTime.ToString('o')), $utf8Bom)
-            [IO.File]::WriteAllLines((Join-Path $liveDir 'run.log'), @('12:00:00 Началась проверка', "12:00:01 значение $secret"), $utf8Bom)
+            [IO.File]::WriteAllLines((Join-Path $liveDir 'run.log'), @('12:00:00 Началась проверка', "12:00:01 значение $secret", ('12:00:02 ' + $modalLog[0])), $utf8Bom)
             $worker = Start-Job -ArgumentList $sb, $liveDir -ScriptBlock {
                 param($sandbox, $dir)
                 $env:CI_FAKE_GITHUB = Join-Path $sandbox 'fake-github'
@@ -5759,6 +5860,7 @@ exit 0
                     $liveFiles = (Read-GhFakeCommit $gh $liveHead).Files
                     $blob = $liveFiles['live/' + $liveId + '.txt']
                     $body = $utf8.GetString((Get-GhBlob $gh $blob))
+                    Check ($body.Contains('12:00:02 [WARN]') -and $body -notmatch 'PII-MODAL|BUSINESS-MODAL|PRIVATE-STEP') 'Неверная диагностика окна в промежуточной публикации'
                     Check ($body.Contains('Началась проверка') -and -not $body.Contains($secret)) 'нарушена фильтрация промежуточного журнала'
                     Check (-not $liveFiles.ContainsKey('runs/latest.txt')) 'промежуточный отчёт обновил указатель итогов'
                 }
@@ -5830,14 +5932,40 @@ exit 0
                 [System.IO.File]::WriteAllBytes((Join-Path $r.RunDir 'epf\old.txt'), [byte[]]@(65, 66))
                 [System.IO.File]::WriteAllBytes((Join-Path $r.RunDir 'saved.cfe'), [byte[]]@(0, 1, 2, 3))
             }
+            if ($r.RunDir) {
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'client_windows.txt'), 'окно «Печать «PII-MODAL» повторно» (AppClass): BUSINESS-MODAL', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-list.log'), 'Окна ***а: окно «Печать «PII-MODAL» повторно» (AppClass): BUSINESS-MODAL', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'canary_1_windows.txt'), '"PII-MODAL" [#32770, 400x200]', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'canary_2_windows.txt'), 'modal-dialog/blocked', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'canary_3_windows.txt'), 'видимых окон у клиента нет', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'ordinary-line.txt'), 'Не удалось открыть окно «Печать» Задание «Проверка» (12 с)', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-visible.log'), 'Окна ***а: "PII-MODAL" [AppClass, 400x200]', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-pwd.txt'), 'окно «PII-MODAL Pwd="***" (#32770): BUSINESS-MODAL', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'ordinary-window.txt'), "******`r`n«Проверка» завершилась с ошибкой`r`nОшибка: окно «Печать» не найдено`r`nОкна клиента: видимых окон у клиента нет. Последнее в yaxunit.log: Тест «Проверка»`r`nНе удалось открыть окно «Печать»`r`nЗадание «Проверка» (12 с)", $utf8Bom)
+                $legacyText = "[WARN] Модальный диалог на скрытом рабочем столе (шаг, 10 с): окно «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-token.log'), ($legacyText + [Environment]::NewLine + $secret), $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-dialog.log'), $legacyText, $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-ansi.txt'), $legacyText.Replace('PII-MODAL»','PII-MODAL ?token=***'), $ansi)
+            }
+            if ($r.RunDir) { [IO.File]::AppendAllText((Join-Path $r.RunDir 'run.log'), ($modalLog[0] + [Environment]::NewLine), $utf8) }
             Reset-FakeState $sb
             $next = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep'
             Check-Common $next
             Check (@($next.Output | Where-Object { $_ -match [regex]::Escape($secret) }).Count -eq 0) 'токен в выводе'
+            Check (@($next.Output | Where-Object { $_ -match 'нашёлся секрет.*legacy-token\.log' }).Count -gt 0) 'Для журнала с диалогом не показано предупреждение о секрете'
             Check (@($next.Output | Where-Object { $_ -match 'нашёлся секрет' }).Count -gt 0) 'не сказано, что в файле прогона нашёлся секрет'
             $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
             if ($head -and $id) {
                 $files = (Read-GhFakeCommit $gh $head).Files
+                foreach ($safeName in @('canary_2_windows.txt','canary_3_windows.txt','ordinary-line.txt')) {
+                    Check ($files.ContainsKey(('runs/{0}/{1}' -f $id, $safeName))) ('Исключена безопасная запись ' + $safeName)
+                }
+                Check ($files.ContainsKey(('runs/{0}/ordinary-window.txt' -f $id))) 'Исключён обычный файл с упоминанием окна'
+                foreach ($oldName in @('legacy-dialog.log','legacy-ansi.txt','legacy-pwd.txt','client_windows.txt','legacy-list.log','legacy-token.log','canary_1_windows.txt','legacy-visible.log')) {
+                    Check (-not $files.ContainsKey(('runs/{0}/{1}' -f $id, $oldName))) 'Старый журнал с текстом окна попал в публикацию'
+                }
+                $retryLog = $utf8.GetString((Get-GhBlob $gh $files[('runs/{0}/run.log' -f $id)]))
+                Check ($retryLog.Contains('modal-dialog/blocked') -and $retryLog -notmatch 'PII-MODAL|BUSINESS-MODAL|PRIVATE-STEP') 'Неверная диагностика окна при повторной отправке'
                 Check ($files.ContainsKey(('runs/{0}/extra.txt' -f $id))) 'файлы прогона, не ушедшие в прошлый раз, не досланы'
                 Check (-not $files.ContainsKey(('runs/{0}/leak.txt' -f $id))) 'выложен файл с токеном'
                 Check (-not $files.ContainsKey(('runs/{0}/designer.log' -f $id))) 'выложен журнал Windows-1251 с секретом'
