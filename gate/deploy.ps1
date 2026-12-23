@@ -4632,7 +4632,7 @@ function Get-BaseSnapshotData {
                         $hash = [System.BitConverter]::ToString($sha.ComputeHash([System.IO.File]::ReadAllBytes($tmpFile)))
                         Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
                     }
-                    $procFound.Add([pscustomobject]@{ ObjName = $objName; Version = $version; Hash = $hash; Ref = $refId })
+                    $procFound.Add([pscustomobject]@{ ObjName = $objName; Version = $version; Hash = $hash; Ref = $refId; Use = [string]$selection.Get(6) })
                 }
             }
             finally { $sha.Dispose() }
@@ -4678,9 +4678,15 @@ if ($SnapshotTemp) {
             $snapItem = $snapData.Extensions[$snapName]
             $snapshot.extensions[[string]$snapName] = [ordered]@{ version = [string]$snapItem.Version; hash = [string]$snapItem.Hash }
         }
-        foreach ($snapProc in @($snapData.Processings | Sort-Object ObjName)) {
-            $snapshot.processingCards[[string]$snapProc.Ref] = [ordered]@{ name = $snapProc.ObjName; version = $snapProc.Version; hash = $snapProc.Hash }
-            $snapshot.processings[[string]$snapProc.ObjName] = [ordered]@{ version = [string]$snapProc.Version; hash = [string]$snapProc.Hash }
+        $snapProcActiveSet = @{}
+        foreach ($snapProc in @($snapData.Processings | Sort-Object ObjName, Ref)) {
+            $snapObjName = [string]$snapProc.ObjName
+            $snapshot.processingCards[[string]$snapProc.Ref] = [ordered]@{ name = $snapObjName; version = [string]$snapProc.Version; hash = [string]$snapProc.Hash }
+            $snapActive = ([string](Get-JsonValue $snapProc 'Use' '') -ne 'Отключена')
+            if (-not $snapshot.processings.Contains($snapObjName) -or ($snapActive -and -not $snapProcActiveSet.ContainsKey($snapObjName))) {
+                $snapshot.processings[$snapObjName] = [ordered]@{ version = [string]$snapProc.Version; hash = [string]$snapProc.Hash }
+                if ($snapActive) { $snapProcActiveSet[$snapObjName] = $true }
+            }
         }
         $snapshot.ok = $true
         if ($snapData.ConfigVersion) { $script:MetaIbConfigVersion = [string]$snapData.ConfigVersion }
@@ -11042,7 +11048,16 @@ else {
         # ** Хлебников С.Ю. 20261124 Проверенный файл поставщика переносится из temp побайтно.
         if ($vendorProcessings -contains $proc.ObjName) {
             $checked = Get-JsonValue $lastVerdict 'checkedState' $null
-            $checkedFile = Get-JsonValue (Get-JsonValue $checked 'processings' $null) $proc.ObjName $null
+            $checkedCards = Get-JsonValue $checked 'processingCards' $null
+            $tempRef = [string](Get-JsonValue $proc 'TempRef' '')
+            $checkedFile = $null
+            if ($null -ne $checkedCards -and $tempRef) {
+                $card = Get-JsonValue $checkedCards $tempRef $null
+                if ($null -ne $card -and [string](Get-JsonValue $card 'name' '') -ceq [string]$proc.ObjName) { $checkedFile = $card }
+            }
+            elseif ($null -ne $checked) {
+                $checkedFile = Get-JsonValue (Get-JsonValue $checked 'processings' $null) $proc.ObjName $null
+            }
             $wanted = ([string](Get-JsonValue $checkedFile 'hash' '')).Replace('-', '')
             if (-not (Get-JsonValue $checked 'ok' $false) -or $wanted -notmatch '^[0-9a-f]{64}$' -or
                 $wanted -ne ([string]$proc.TempHash).Replace('-', '') -or (Get-FileHash -LiteralPath $proc.TempFile -Algorithm SHA256).Hash -ne $wanted) {
@@ -11134,6 +11149,7 @@ else {
         else {
             $checkedExt = Get-JsonValue $checked 'extensions' $null
             $checkedProc = Get-JsonValue $checked 'processings' $null
+            $checkedCards = Get-JsonValue $checked 'processingCards' $null
             $fromSelfCheck = [bool](Get-JsonValue $checked 'fromSelfCheck' $false)
             $mismatch = New-Object System.Collections.Generic.List[string]
             $unconfirmed = New-Object System.Collections.Generic.List[string]
@@ -11155,9 +11171,29 @@ else {
             foreach ($checkProc in $selectedProcessings) {
                 # Сведения самопроверки обработок не содержат: совпадение не установлено, но и не расхождение.
                 if ($fromSelfCheck) { $unconfirmed.Add([string]$checkProc.ObjName); continue }
-                $nowItem = @($tempProcExport.Items | Where-Object { $_.ObjName -eq $checkProc.ObjName } | Select-Object -First 1)
+                $tempRef = [string](Get-JsonValue $checkProc 'TempRef' '')
+                $nowItem = @()
+                if ($tempRef) {
+                    $nowItem = @($tempProcExport.Items | Where-Object { $_.Ref -eq $tempRef -and $_.ObjName -eq $checkProc.ObjName } | Select-Object -First 1)
+                }
+                else {
+                    $byName = @($tempProcExport.Items | Where-Object { $_.ObjName -eq $checkProc.ObjName })
+                    if ($byName.Count -eq 1) { $nowItem = @($byName[0]) }
+                    elseif ($byName.Count -gt 1) {
+                        $activeByName = @($byName | Where-Object { Test-ProcessingCardActive $_ })
+                        if ($activeByName.Count -eq 1) { $nowItem = @($activeByName[0]) }
+                    }
+                }
                 $thenItem = $null
-                if ($null -ne $checkedProc) { $thenItem = Get-JsonValue $checkedProc $checkProc.ObjName $null }
+                if ($null -ne $checkedCards -and $tempRef) {
+                    $card = Get-JsonValue $checkedCards $tempRef $null
+                    if ($null -ne $card -and [string](Get-JsonValue $card 'name' '') -ceq [string]$checkProc.ObjName) {
+                        $thenItem = $card
+                    }
+                }
+                elseif ($null -ne $checkedProc) {
+                    $thenItem = Get-JsonValue $checkedProc $checkProc.ObjName $null
+                }
                 if ($null -eq $thenItem) { $mismatch.Add(("{0}: прогон эту обработку не проверял" -f $checkProc.ObjName)); continue }
                 if ($nowItem.Count -eq 0 -or -not [string]$nowItem[0].Hash) { $unconfirmed.Add([string]$checkProc.ObjName); continue }
                 if ([string]$nowItem[0].Hash -ne [string](Get-JsonValue $thenItem 'hash' '')) { $mismatch.Add(("{0}: в temp не та обработка, что проверял прогон" -f $checkProc.ObjName)) }

@@ -267,5 +267,127 @@
             $many10 = @($ui10 | Where-Object { $_.kind -eq 'many' -and ([string]$_.header) -match 'Какие внешние обработки записать' })
             Check ($many10.Count -eq 1 -and (@($many10[0].preselected) -contains 0)) 'при чистом ЖР рабочей за окно EventLogSince и свежем файле в temp галочка по умолчанию должна стоять'
         }
+    },
+    @{
+        Name = 'deploy-checked-state-duplicate-cards'
+        Text = 'сверка выбранных обработок с checkedState и снимок -SnapshotTemp корректно различают отключённый и действующий дубли по TempRef и processingCards'
+        Run = {
+            param($Name)
+            $sha256 = [Security.Cryptography.SHA256]::Create()
+            try {
+                $activeHash = [BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($printNew)))
+            }
+            finally {
+                $sha256.Dispose()
+            }
+            $refDisabled = '70000000-0000-0000-0000-000000000001'
+            $refActive = '70000000-0000-0000-0000-000000000002'
+            $refActiveChanged = '70000000-0000-0000-0000-000000000099'
+            $refProd = '80000000-0000-0000-0000-000000000009'
+
+            $newTempDisabled = { @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.0'; kind = 'Дополнительный отчет'; content = $printOld; deleted = $false; use = 'Отключена'; ref = $refDisabled } }
+            $newTempActive = { param($Ref = $refActive, $Content = $printNew) @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '2.0'; kind = 'Дополнительный отчет'; content = $Content; deleted = $false; use = 'Используется'; ref = $Ref } }
+            $newProdActive = { @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.5'; kind = 'Дополнительный отчет'; content = 'prod-old'; deleted = $false; use = 'Используется'; ref = $refProd } }
+
+            $writeVerdict = {
+                param([string]$Sandbox, $Checked)
+                $runDir = Join-Path $Sandbox 'runs\20261223-090000'
+                New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+                $verdict = @{
+                    baseKey = 'erp_temp_test'
+                    verdict = 'GREEN'
+                    runId = '20261223-090000'
+                    kit = ''
+                    steps = @()
+                    kitDecision = ''
+                    gateVersion = 'test'
+                    checkedExtensionNames = @('*')
+                    processingOnly = $false
+                    kitProcessings = @()
+                    checkedState = $Checked
+                }
+                [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 10), $utf8)
+            }
+
+            $deployAnswers = @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить все расширения' },
+                @{ Kind = 'many'; Header = 'Какие внешние обработки записать'; Indexes = @(0) },
+                $deployNameAnswer
+            )
+            $deployFake = @{ regepf = @(@{ status = 'done'; old = 'prod-old'; objversion = '2.0' }) }
+
+            # Снимки для обоих порядков карточек в temp: обе ссылки в processingCards, действующая в processings.
+            $sbSnap1 = New-Sandbox ($Name + '-snap1') -Config $deployConfig
+            $comOrder1 = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $snapFile1 = Join-Path $sbSnap1 'snapshot1.json'
+            $snap1 = Invoke-Script -Sandbox $sbSnap1 -Script 'deploy.ps1' -Arguments ('-SnapshotTemp "{0}"' -f $snapFile1) -Com $comOrder1
+            Check ($snap1.ExitCode -eq 0 -and (Test-Path -LiteralPath $snapFile1)) 'снимок порядка [отключённая, действующая] не снялся'
+            $checked1 = if (Test-Path -LiteralPath $snapFile1) { [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json } else { $null }
+            if ($null -ne $checked1) {
+                Check ([bool]$checked1.ok) 'снимок 1 должен иметь ok=true'
+                Check ($null -ne $checked1.processingCards.PSObject.Properties[$refDisabled] -and $null -ne $checked1.processingCards.PSObject.Properties[$refActive]) 'снимок 1 должен содержать обе ссылки в processingCards'
+                Check ([string]$checked1.processings.'ОтчётЦен'.hash -eq $activeHash) ("снимок 1: processings['ОтчётЦен'] должен указывать на действующую карточку ({0}), получили {1}" -f $activeHash, [string]$checked1.processings.'ОтчётЦен'.hash)
+            }
+
+            $sbSnap2 = New-Sandbox ($Name + '-snap2') -Config $deployConfig
+            $comOrder2 = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempActive), (& $newTempDisabled)) -ProdProcessings @((& $newProdActive))
+            $snapFile2 = Join-Path $sbSnap2 'snapshot2.json'
+            $snap2 = Invoke-Script -Sandbox $sbSnap2 -Script 'deploy.ps1' -Arguments ('-SnapshotTemp "{0}"' -f $snapFile2) -Com $comOrder2
+            Check ($snap2.ExitCode -eq 0 -and (Test-Path -LiteralPath $snapFile2)) 'снимок порядка [действующая, отключённая] не снялся'
+            $checked2 = if (Test-Path -LiteralPath $snapFile2) { [IO.File]::ReadAllText($snapFile2, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json } else { $null }
+            if ($null -ne $checked2) {
+                Check ([bool]$checked2.ok) 'снимок 2 должен иметь ok=true'
+                Check ($null -ne $checked2.processingCards.PSObject.Properties[$refDisabled] -and $null -ne $checked2.processingCards.PSObject.Properties[$refActive]) 'снимок 2 должен содержать обе ссылки в processingCards'
+                Check ([string]$checked2.processings.'ОтчётЦен'.hash -eq $activeHash) ("снимок 2: processings['ОтчётЦен'] должен указывать на действующую карточку ({0}), получили {1}" -f $activeHash, [string]$checked2.processings.'ОтчётЦен'.hash)
+            }
+
+            if ($null -eq $checked1) { return }
+
+            # Сценарий 1: отключённый дубль первым в temp — выкладка должна пройти по checked1.
+            $sb1 = New-Sandbox ($Name + '-s1') -Config $deployConfig
+            & $writeVerdict $sb1 $checked1
+            $com1 = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com1.useRegistrationReceipt = $true
+            $r1 = Invoke-Script -Sandbox $sb1 -Script 'deploy.ps1' -Com $com1 -Fake $deployFake -Answers $deployAnswers
+            $out1 = $r1.Output -join "`n"
+            Check ($r1.ExitCode -eq 0 -and $r1.Unexpected.Count -eq 0) ("сценарий 1: deploy завершился с кодом {0}, unexpected: {1}" -f $r1.ExitCode, ($r1.Unexpected -join ', '))
+            Check ($out1 -notmatch 'в temp не та обработка') 'сценарий 1: ложное сообщение о несовпадении обработки'
+            $rec1 = Get-DeployRecord $sb1
+            Check ($null -ne $rec1 -and $rec1.outcome -eq 'updated') 'сценарий 1: нет итога updated'
+            $prodCard1 = @($r1.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
+            Check ($prodCard1.Count -eq 1 -and [string]$prodCard1[0].content -ceq $printNew) 'сценарий 1: рабочая карточка не получила файл действующей карточки'
+
+            # Сценарий 2: контроль — реальная подмена файла действующей карточки после снимка.
+            $sb2 = New-Sandbox ($Name + '-s2') -Config $deployConfig
+            & $writeVerdict $sb2 $checked1
+            $com2 = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive -Content 'tampered-content')) -ProdProcessings @((& $newProdActive))
+            $com2.useRegistrationReceipt = $true
+            $r2 = Invoke-Script -Sandbox $sb2 -Script 'deploy.ps1' -Com $com2 -Fake $deployFake -Answers $deployAnswers
+            $out2 = $r2.Output -join "`n"
+            Check ($r2.ExitCode -ne 0) 'сценарий 2: подмена файла действующей карточки должна останавливать выкладку'
+            Check ($out2 -match 'в temp не та обработка, что проверял прогон' -and $out2 -match 'Изменился проверенный комплект') 'сценарий 2: нет ожидаемого сообщения о подмене файла'
+
+            # Сценарий 3: контроль — замена ссылки действующей карточки после снимка (даже при том же файле).
+            $sb3 = New-Sandbox ($Name + '-s3') -Config $deployConfig
+            & $writeVerdict $sb3 $checked1
+            $com3 = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive -Ref $refActiveChanged)) -ProdProcessings @((& $newProdActive))
+            $com3.useRegistrationReceipt = $true
+            $r3 = Invoke-Script -Sandbox $sb3 -Script 'deploy.ps1' -Com $com3 -Fake $deployFake -Answers $deployAnswers
+            $out3 = $r3.Output -join "`n"
+            Check ($r3.ExitCode -ne 0) 'сценарий 3: замена ссылки карточки должна останавливать выкладку'
+            Check ($out3 -match 'прогон эту обработку не проверял' -and $out3 -match 'Изменился проверенный комплект') 'сценарий 3: нет ожидаемого сообщения о непроверенной карточке'
+
+            # Сценарий 4: совместимость со старым снимком без processingCards.
+            $checkedLegacy = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $checkedLegacy.PSObject.Properties.Remove('processingCards')
+            $sb4 = New-Sandbox ($Name + '-s4') -Config $deployConfig
+            & $writeVerdict $sb4 $checkedLegacy
+            $com4 = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com4.useRegistrationReceipt = $true
+            $r4 = Invoke-Script -Sandbox $sb4 -Script 'deploy.ps1' -Com $com4 -Fake $deployFake -Answers $deployAnswers
+            Check ($r4.ExitCode -eq 0 -and $r4.Unexpected.Count -eq 0) ("сценарий 4: старый снимок без processingCards завершился с кодом {0}, unexpected: {1}" -f $r4.ExitCode, ($r4.Unexpected -join ', '))
+            $rec4 = Get-DeployRecord $sb4
+            Check ($null -ne $rec4 -and $rec4.outcome -eq 'updated') 'сценарий 4: нет итога updated'
+        }
     }
 )
