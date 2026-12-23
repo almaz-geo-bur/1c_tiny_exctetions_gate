@@ -909,7 +909,7 @@ function Read-SelfCheckPiece {
     $header = @{}
     $blocks = New-Object System.Collections.Generic.List[string]
     $body = New-Object System.Collections.Generic.List[string]
-    $snapshots = [ordered]@{}
+    $snapshots = New-Object 'System.Collections.Specialized.OrderedDictionary' ([System.StringComparer]::Ordinal)
     $inBody = $false
     $inSnapshots = $false
     $snapKey = $null
@@ -1173,7 +1173,7 @@ function Write-SelfCheckSnapshots {
 function Read-SelfCheckSnapshots {
     # Файл снимков -> таблица «ключ -> строки». Файла нет - таблица пустая.
     param([string]$Path)
-    $result = @{}
+    $result = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::Ordinal)
     if (-not (Test-Path -LiteralPath $Path)) { return $result }
     $key = $null
     $lines = $null
@@ -1231,6 +1231,8 @@ function Read-ExchangeSnapshotKeys {
         $clean = $line.TrimStart([char]0xFEFF)
         if ($clean.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
             $exchangeKey = $clean.Substring($prefix.Length).Trim()
+            # ** Хлебников С.Ю. 20261223 Убираем суффикс |v=... для сопоставления с ключами набора обмена.
+            $exchangeKey = $exchangeKey -replace '\|v=[^|]+$', ''
             if ($exchangeKey.Length -gt 0) { $keys[$exchangeKey] = $true }
         }
     }
@@ -2654,15 +2656,20 @@ function Compare-SelfCheckSnapshots {
     # (дата создания сообщения обмена, идентификаторы, которые 1С создаёт заново при каждом проведении).
     param($Current, [string]$ReferenceFile, [string]$DiffPath)
     $reference = Read-SelfCheckSnapshots $ReferenceFile
+    # ** Хлебников С.Ю. 20261223 Регистрочувствительная таблица Ordinal для совместимости со старыми Base64-ключами |v=.
+    $currentMap = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::Ordinal)
+    if ($null -ne $Current) {
+        foreach ($key in @($Current.Keys)) { $currentMap[[string]$key] = $Current[$key] }
+    }
     # По умолчанию - поля заголовка сообщения обмена: XML-снимок, который не разобрался (обрезан), ими не отличается.
     $masks = @(Get-Setting $cfg 'SnapshotMasks' @('(?<=<(?:\w+:)?(?:CreationDate|MessageNo|ReceivedNo|LastUpdate)>)[^<]*') | Where-Object { $_ })
     $changed = New-Object System.Collections.Generic.List[string]
     $added = New-Object System.Collections.Generic.List[string]
     $diff = New-Object System.Collections.Generic.List[string]
-    foreach ($key in @($Current.Keys | Sort-Object)) {
+    foreach ($key in @($currentMap.Keys | Sort-Object)) {
         if (-not $reference.ContainsKey($key)) { $added.Add($key); continue }
         $was = @(@($reference[$key]) | ForEach-Object { Get-MaskedSnapshotLine -Line ([string]$_) -Masks $masks })
-        $now = @(@($Current[$key]) | ForEach-Object { Get-MaskedSnapshotLine -Line ([string]$_) -Masks $masks })
+        $now = @(@($currentMap[$key]) | ForEach-Object { Get-MaskedSnapshotLine -Line ([string]$_) -Masks $masks })
         # ** Хлебников С.Ю. 20261210 Для снимков движений порядок однотипных строк регистров недетерминирован.
         if ($key.StartsWith('движения|')) {
             [string[]]$wasArr = @($was)
@@ -2686,7 +2693,7 @@ function Compare-SelfCheckSnapshots {
         $diff.Add('')
     }
     $gone = New-Object System.Collections.Generic.List[string]
-    foreach ($key in @($reference.Keys | Sort-Object)) { if (-not $Current.Contains($key)) { $gone.Add($key) } }
+    foreach ($key in @($reference.Keys | Sort-Object)) { if (-not $currentMap.ContainsKey($key)) { $gone.Add($key) } }
     if ($changed.Count -gt 0 -and $DiffPath) { [System.IO.File]::WriteAllLines($DiffPath, $diff.ToArray(), $Utf8Bom) }
     # ** Хлебников С.Ю. 20261120 Новые и пропавшие снимки - поимённо, рядом с разницей (*.snapshots.keys.txt): разбор
     # прогона показывает их тем, у кого папки прогона нет. Только сведения, на вердикт не влияют.
@@ -2697,7 +2704,7 @@ function Compare-SelfCheckSnapshots {
     # ** Хлебников С.Ю. 20261120 конец
     return [pscustomobject]@{
         HasReference = (Test-Path -LiteralPath $ReferenceFile)
-        Total        = @($Current.Keys).Count
+        Total        = @($currentMap.Keys).Count
         Changed      = $changed.ToArray()
         Added        = $added.ToArray()
         Gone         = $gone.ToArray()
@@ -8717,7 +8724,7 @@ function Invoke-SelfCheck {
     # которое объявила предыдущая часть.
     $journal = New-Object System.Collections.Generic.List[string]
     $records = New-Object System.Collections.Generic.List[string]
-    $snapshots = [ordered]@{}
+    $snapshots = New-Object 'System.Collections.Specialized.OrderedDictionary' ([System.StringComparer]::Ordinal)
     $metrics = @{}
     $exchange = [ordered]@{}
     $timings = New-Object System.Collections.Generic.List[object]

@@ -8,7 +8,7 @@
         . (Join-Path $sb 'common.ps1')
 
         $runAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'run.ps1'), [ref]$null, [ref]$null)
-        foreach ($fnName in @('Invoke-ExtensionDumps', 'Remove-OrphanedDumpObjects', 'Read-SelfCheckSnapshots', 'Get-MaskedSnapshotLine', 'Compare-SelfCheckSnapshots')) {
+        foreach ($fnName in @('Invoke-ExtensionDumps', 'Remove-OrphanedDumpObjects', 'Read-SelfCheckPiece', 'Read-SelfCheckSnapshots', 'Read-ExchangeSnapshotKeys', 'Write-ExchangeSetFile', 'Get-MaskedSnapshotLine', 'Compare-SelfCheckSnapshots')) {
             $astFn = $runAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $false)
             if ($null -ne $astFn) { . ([scriptblock]::Create($astFn.Extent.Text)) }
         }
@@ -197,9 +197,10 @@
         $cmpDiff = Compare-SelfCheckSnapshots -Current $changedCurrent -ReferenceFile $refFile -DiffPath (Join-Path $sb 'diff2.txt')
         Check ($cmpDiff.Changed.Count -eq 1) 'реальное изменение количества в движениях должно фиксироваться как изменение снимка'
 
-        # 7. Снимки с суффиксом |v=<ВерсияДанных> (ALM-141): та же версия ловит регресс, новая версия даёт +1/-1 ключ в keys.txt.
-        $snapKeyV1 = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAAE='
-        $snapKeyV2 = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAAI='
+        # 7. Снимки с суффиксом |v=<hex>: та же версия ловит регресс, новая версия даёт +1/-1 ключ в keys.txt,
+        # старые Base64-суффиксы сравниваются с учётом регистра (Ordinal).
+        $snapKeyV1 = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=0000000000000001'
+        $snapKeyV2 = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=0000000000000002'
         $refVerFile = Join-Path $sb 'refVer.snapshots.txt'
         $refVerLines = @(
             ('@@snap ' + $snapKeyV1)
@@ -240,5 +241,60 @@
         Check (Test-Path -LiteralPath $keys3Path) 'для смены ВерсияДанных должен создаваться файл diff3.snapshots.keys.txt'
         $keys3Text = [System.IO.File]::ReadAllText($keys3Path, $utf8)
         Check ($keys3Text.Contains("+`t" + $snapKeyV2) -and $keys3Text.Contains("-`t" + $snapKeyV1)) 'в diff3.snapshots.keys.txt должны быть оба ключа (+v2 и -v1)'
+
+        $caseKeyUpper = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAAE='
+        $caseKeyLower = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAaE='
+        $refCaseFile = Join-Path $sb 'refCase.snapshots.txt'
+        $refCaseLines = @(
+            ('@@snap ' + $caseKeyUpper)
+            '|Строка=1'
+            '@@snap-end'
+        )
+        [System.IO.File]::WriteAllLines($refCaseFile, $refCaseLines, $Utf8Bom)
+        $currentCase = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::Ordinal)
+        $currentCase[$caseKeyLower] = @('Строка=2')
+        $cmpCase = Compare-SelfCheckSnapshots -Current $currentCase -ReferenceFile $refCaseFile -DiffPath (Join-Path $sb 'diffCase.snapshots.diff.txt')
+        Check ($cmpCase.Changed.Count -eq 0 -and $cmpCase.Added.Count -eq 1 -and $cmpCase.Gone.Count -eq 1) 'Base64-суффиксы с разным регистром должны различаться (Ordinal) и давать +1/-1 ключ'
+
+        $pieceFile = Join-Path $sb 'piece-case.txt'
+        $pieceLines = @(
+            '@@journal'
+            '[ОК] тест'
+            '@@snapshots'
+            ('@@snap ' + $caseKeyUpper)
+            '|A'
+            '@@snap-end'
+            ('@@snap ' + $caseKeyLower)
+            '|B'
+            '@@snap-end'
+        )
+        [System.IO.File]::WriteAllLines($pieceFile, $pieceLines, $Utf8Bom)
+        $pieceParsed = Read-SelfCheckPiece $pieceFile
+        Check ($pieceParsed.Snapshots.Count -eq 2) ('Read-SelfCheckPiece должен сохранять оба Base64-ключа с разным регистром, получено: {0}' -f $pieceParsed.Snapshots.Count)
+
+        # 8. Read-ExchangeSnapshotKeys снимает суффикс |v=..., чтобы Write-ExchangeSetFile ставил колонку «снимок» для новых и старых эталонов.
+        $exSnapFile = Join-Path $sb 'exchange.snapshots.txt'
+        $exSnapLines = @(
+            '@@snap обмен|Узел1|Документ.ТестА|11111111-1111-1111-1111-111111111111|v=0000000000000001'
+            '|<Message/>'
+            '@@snap-end'
+            '@@snap обмен|Узел1|Документ.ТестБ|22222222-2222-2222-2222-222222222222'
+            '|<Message/>'
+            '@@snap-end'
+        )
+        [System.IO.File]::WriteAllLines($exSnapFile, $exSnapLines, $Utf8Bom)
+        $exSnapKeys = Read-ExchangeSnapshotKeys $exSnapFile
+        $exResults = [ordered]@{
+            'Узел1|Документ.ТестА|11111111-1111-1111-1111-111111111111' = [pscustomobject]@{ State = 'ok'; Text = '' }
+            'Узел1|Документ.ТестБ|22222222-2222-2222-2222-222222222222' = [pscustomobject]@{ State = 'ok'; Text = '' }
+            'Узел1|Документ.ТестВ|33333333-3333-3333-3333-333333333333' = [pscustomobject]@{ State = 'ok'; Text = '' }
+        }
+        $exSetFile = Join-Path $sb 'exchange-set.txt'
+        Write-ExchangeSetFile -Results $exResults -Path $exSetFile -SnapshotKeys $exSnapKeys
+        $exSetRows = @([System.IO.File]::ReadAllLines($exSetFile, [System.Text.Encoding]::UTF8) | ForEach-Object { $_.TrimStart([char]0xFEFF) })
+        Check ($exSetRows.Count -eq 3) ('ожидалось 3 строки в наборе обмена, получено: {0}' -f $exSetRows.Count)
+        Check ($exSetRows[0] -eq "Узел1`tДокумент.ТестА`t11111111-1111-1111-1111-111111111111`tснимок") 'для объекта со снимком |v=<hex> должна ставиться четвёртая колонка «снимок»'
+        Check ($exSetRows[1] -eq "Узел1`tДокумент.ТестБ`t22222222-2222-2222-2222-222222222222`tснимок") 'для объекта со старым снимком без |v= должна ставиться четвёртая колонка «снимок»'
+        Check ($exSetRows[2] -eq "Узел1`tДокумент.ТестВ`t33333333-3333-3333-3333-333333333333") 'для объекта без снимка четвёртая колонка «снимок» не должна ставиться'
     }
 }
