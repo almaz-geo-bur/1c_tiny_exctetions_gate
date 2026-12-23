@@ -5915,8 +5915,9 @@ exit 0
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'client_windows.txt'), 'окно «Печать «PII-MODAL» повторно» (AppClass): BUSINESS-MODAL', $utf8Bom)
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-list.log'), 'Окна ***а: окно «Печать «PII-MODAL» повторно» (AppClass): BUSINESS-MODAL', $utf8Bom)
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-pwd.txt'), 'окно «PII-MODAL Pwd="***" (#32770): BUSINESS-MODAL', $utf8Bom)
-                [IO.File]::WriteAllText((Join-Path $r.RunDir 'ordinary-window.txt'), "******`r`nОшибка: окно «Печать» не найдено`r`nОкна клиента: видимых окон у клиента нет. Последнее в yaxunit.log: Тест «Проверка»`r`nНе удалось открыть окно «Печать»`r`nЗадание «Проверка» (12 с)", $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'ordinary-window.txt'), "******`r`n«Проверка» завершилась с ошибкой`r`nОшибка: окно «Печать» не найдено`r`nОкна клиента: видимых окон у клиента нет. Последнее в yaxunit.log: Тест «Проверка»`r`nНе удалось открыть окно «Печать»`r`nЗадание «Проверка» (12 с)", $utf8Bom)
                 $legacyText = "[WARN] Модальный диалог на скрытом рабочем столе (шаг, 10 с): окно «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-token.log'), ($legacyText + [Environment]::NewLine + $secret), $utf8Bom)
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-dialog.log'), $legacyText, $utf8Bom)
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-ansi.txt'), $legacyText.Replace('PII-MODAL»','PII-MODAL ?token=***'), $ansi)
             }
@@ -5925,12 +5926,13 @@ exit 0
             $next = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep'
             Check-Common $next
             Check (@($next.Output | Where-Object { $_ -match [regex]::Escape($secret) }).Count -eq 0) 'токен в выводе'
+            Check (@($next.Output | Where-Object { $_ -match 'нашёлся секрет.*legacy-token\.log' }).Count -gt 0) 'Для журнала с диалогом не показано предупреждение о секрете'
             Check (@($next.Output | Where-Object { $_ -match 'нашёлся секрет' }).Count -gt 0) 'не сказано, что в файле прогона нашёлся секрет'
             $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
             if ($head -and $id) {
                 $files = (Read-GhFakeCommit $gh $head).Files
                 Check ($files.ContainsKey(('runs/{0}/ordinary-window.txt' -f $id))) 'Исключён обычный файл с упоминанием окна'
-                foreach ($oldName in @('legacy-dialog.log','legacy-ansi.txt','legacy-pwd.txt','client_windows.txt','legacy-list.log')) {
+                foreach ($oldName in @('legacy-dialog.log','legacy-ansi.txt','legacy-pwd.txt','client_windows.txt','legacy-list.log','legacy-token.log')) {
                     Check (-not $files.ContainsKey(('runs/{0}/{1}' -f $id, $oldName))) 'Старый журнал с текстом окна попал в публикацию'
                 }
                 $retryLog = $utf8.GetString((Get-GhBlob $gh $files[('runs/{0}/run.log' -f $id)]))

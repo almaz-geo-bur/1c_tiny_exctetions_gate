@@ -377,12 +377,12 @@ function Test-LegacyModalContent {
     # раньше. В сомнительной записи с маской возле метки не разбираем заголовок.
     $normalized = $Text -replace '\\u00ab','«' -replace '\\u00bb','»'
     $label = '(?:окно|[окн]{0,3}(?:\*{3}[окн]{0,3}){1,4})'
-    if ($normalized -match '(?:окно\s*\*{3}|\*{3}[окн]{0,3}\s+«)') { return $true }
-    if ($normalized -notmatch ($label + '\s+«')) { return $false }
-    if ($normalized -match ('\*{3}[^\r\n]{0,128}' + $label + '\s+«')) { return $true }
+    if ($normalized -match '(?:окно[ \t]*\*{3}|\*{3}[окн]{0,3}[ \t]+«)') { return $true }
+    if ($normalized -notmatch ($label + '[ \t]+«')) { return $false }
+    if ($normalized -match ('\*{3}[^\r\n]{0,128}' + $label + '[ \t]+«')) { return $true }
     # У обычного сообщения об окне после заголовка нет класса. В самом
     # заголовке бывают вложенные кавычки, например название документа.
-    return $normalized -match ($label + '\s+«[^\r\n]{0,4096}?(?:» \([^\r\n()]{1,256}\)(?:[:;|.\s]|$)|\*{3})')
+    return $normalized -match ($label + '[ \t]+«[^\r\n]{0,4096}?(?:» \([^\r\n()]{1,256}\)(?:[:;|.\s]|$)|\*{3})')
 }
 
 function Get-ShortModalReport {
@@ -441,12 +441,6 @@ function Get-RunFileList {
         # Конфигуратор пишет и в Windows-1251, иногда дописывает в уже созданный журнал.
         # Проверяем те же байты в обеих кодировках до передачи исходного файла.
         $ansiText = [System.Text.Encoding]::GetEncoding(1251).GetString($bytes)
-        # В отдельных списках окон возможны вложенные кавычки и переносы строк.
-        $oldWindowList = $relative -match '_windows\.txt$' -and ($text -match '(?m)^окно «' -or $ansiText -match '(?m)^окно «')
-        if ($oldWindowList -or (Test-LegacyModalContent $text) -or (Test-LegacyModalContent $ansiText)) {
-            $skipped.Add(('{0}: старый формат диагностики окна, файл оставлен локально' -f $relative))
-            continue
-        }
         $leak = ''
         foreach ($secret in $Secrets) {
             if ($null -eq $secret) { continue }
@@ -459,6 +453,12 @@ function Get-RunFileList {
         if ($leak) {
             $skipped.Add(('{0}: в тексте секрет (настройка {1}) - не выложен' -f $relative, $leak))
             $secretHits.Add(('{0} ({1})' -f $relative, $leak))
+            continue
+        }
+        # В отдельных списках окон возможны вложенные кавычки и переносы строк.
+        $oldWindowList = $relative -match '_windows\.txt$' -and ($text -match '(?m)^окно «' -or $ansiText -match '(?m)^окно «')
+        if ($oldWindowList -or (Test-LegacyModalContent $text) -or (Test-LegacyModalContent $ansiText)) {
+            $skipped.Add(('{0}: старый формат диагностики окна, файл оставлен локально' -f $relative))
             continue
         }
         $total += $file.Length
