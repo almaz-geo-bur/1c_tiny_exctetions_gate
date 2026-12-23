@@ -362,6 +362,14 @@ function Read-RunFileText {
     try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
+function Test-LegacyModalContent {
+    # До обезличивания в журнал попадало «окно «заголовок» (класс)» и текст
+    # произвольной длины с переводами строк. Удалять только одну строку опасно.
+    param([string]$Text)
+    if (-not $Text.Contains('окно ')) { return $false }
+    return ($Text -match 'окно (?:«|\\u00ab)' -and $Text -match '(?:»|\\u00bb) \(')
+}
+
 function Get-RunFileList {
     # Что из папки прогона выкладывать: Files - путь в ветке (runs/<прогон>/...) и байты; Skipped - что не
     # выложено и почему (для README.md); Secrets - файлы, в которых нашёлся секрет; Other - сколько нетекстовых.
@@ -400,6 +408,10 @@ function Get-RunFileList {
         # Конфигуратор пишет и в Windows-1251, иногда дописывает в уже созданный журнал.
         # Проверяем те же байты в обеих кодировках до передачи исходного файла.
         $ansiText = [System.Text.Encoding]::GetEncoding(1251).GetString($bytes)
+        if ((Test-LegacyModalContent $text) -or (Test-LegacyModalContent $ansiText)) {
+            $skipped.Add(('{0}: старый формат диагностики окна, файл оставлен локально' -f $relative))
+            continue
+        }
         $leak = ''
         foreach ($secret in $Secrets) {
             if ($null -eq $secret) { continue }
@@ -725,6 +737,11 @@ function Send-ReportParts {
         Save-GateReportJson $path $packet
     }
     $packet = (Read-TextFile $path) | ConvertFrom-Json
+    # Проверяем перед разбиением и для ранее созданных пакетов из dispatch.
+    # Локальный оригинал остаётся неизменным, исход передаётся в полях пакета.
+    if (Test-LegacyModalContent ([string]$packet.body)) {
+        $packet.body = ([string]$packet.title + ' · Подробности скрытого диалога оставлены в локальном отчёте.')
+    }
     $body = [string]$packet.body
     # Один символ UTF-16 в JSON занимает не более 6 байт. Запас оставлен под метаданные.
     # Короткие отчёты сначала пробуем целиком; длинные части не разрывают суррогатную пару.

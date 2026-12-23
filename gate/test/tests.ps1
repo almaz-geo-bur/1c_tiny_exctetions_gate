@@ -5567,6 +5567,12 @@ exit 0
             [System.IO.File]::WriteAllText((Join-Path $broken 'pid.txt'), '999999|2000-01-01T00:00:00.0000000+03:00')
             [System.IO.File]::WriteAllText((Join-Path $broken 'publish.json'), '{"wanted":"verdict","sent":"verdict","message":""}')
             [System.IO.File]::WriteAllText((Join-Path $broken 'run.log'), "00:00:01 загрузка`r`n", $utf8Bom)
+            # В очереди старой версии мог остаться пакет с многострочным текстом окна.
+            $dispatch = New-Item -ItemType Directory -Path (Join-Path $broken 'dispatch')
+            $oldBody = "ОБОРВАЛСЯ`r`nТаймаут, обнаружен модальный диалог: окно «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
+            $legacy = @{ run='20000101-000000'; stage='broken'; title='ОБОРВАЛСЯ'; verdict='RED'; body=$oldBody }
+            $saved = Join-Path $dispatch.FullName 'broken.json'
+            [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)
             # Прогон без pid.txt (до включения отправки) - его не трогаем.
             New-Item -ItemType Directory -Path (Join-Path $sb 'runs\19990101-000000') -Force | Out-Null
             $file = Add-InboxFile $sb $cfeName
@@ -5579,6 +5585,8 @@ exit 0
             $events = @(Get-ChildItem -LiteralPath $http -Filter 'dispatch-*.json' | Sort-Object Name | ForEach-Object { ([System.IO.File]::ReadAllText($_.FullName, $utf8) | ConvertFrom-Json).client_payload })
             $brokenEvents = @($events | Where-Object { [string]$_.run -eq '20000101-000000' })
             Check ($brokenEvents.Count -eq 1 -and [string]$brokenEvents[0].stage -eq 'broken' -and ([string]$brokenEvents[0].body) -match 'ОБОРВАЛСЯ') 'оборвавшийся прогон не ушёл как «broken»'
+            Check (($events | ConvertTo-Json -Depth 8) -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Отправлено старое содержимое диалога из очереди'
+            Check ([IO.File]::ReadAllText($saved).Contains('PII-MODAL')) 'При отправке изменился локальный пакет'
             Check (@($events | Where-Object { [string]$_.run -eq '19990101-000000' }).Count -eq 0) 'ушёл прогон без pid.txt (до включения отправки)'
             $crashEvents = @($events | Where-Object { [string]$_.stage -eq 'crash' })
             Check ($crashEvents.Count -eq 1) ("событий crash {0}, ждали 1" -f $crashEvents.Count)
@@ -5833,6 +5841,11 @@ exit 0
                 [System.IO.File]::WriteAllBytes((Join-Path $r.RunDir 'epf\old.txt'), [byte[]]@(65, 66))
                 [System.IO.File]::WriteAllBytes((Join-Path $r.RunDir 'saved.cfe'), [byte[]]@(0, 1, 2, 3))
             }
+            if ($r.RunDir) {
+                $legacyText = "[WARN] Модальный диалог на скрытом рабочем столе (шаг, 10 с): окно «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-dialog.log'), $legacyText, $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-ansi.txt'), $legacyText, $ansi)
+            }
             if ($r.RunDir) { [IO.File]::AppendAllText((Join-Path $r.RunDir 'run.log'), ($modalLog[0] + [Environment]::NewLine), $utf8) }
             Reset-FakeState $sb
             $next = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep'
@@ -5842,6 +5855,9 @@ exit 0
             $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
             if ($head -and $id) {
                 $files = (Read-GhFakeCommit $gh $head).Files
+                foreach ($oldName in @('legacy-dialog.log','legacy-ansi.txt')) {
+                    Check (-not $files.ContainsKey(('runs/{0}/{1}' -f $id, $oldName))) 'Старый журнал с текстом окна попал в публикацию'
+                }
                 $retryLog = $utf8.GetString((Get-GhBlob $gh $files[('runs/{0}/run.log' -f $id)]))
                 Check ($retryLog.Contains('modal-dialog/blocked') -and $retryLog -notmatch 'PII-MODAL|BUSINESS-MODAL|PRIVATE-STEP') 'Неверная диагностика окна при повторной отправке'
                 Check ($files.ContainsKey(('runs/{0}/extra.txt' -f $id))) 'файлы прогона, не ушедшие в прошлый раз, не досланы'
