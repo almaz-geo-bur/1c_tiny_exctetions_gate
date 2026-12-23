@@ -2835,7 +2835,10 @@ function Test-SelfCheckStampRecord {
     if ($null -eq $State) { return ($null -eq $stamps) }
     $keys = @('fullBefore', 'beforeStamp', 'afterStamp')
     $present = @($keys | Where-Object { $null -ne $State.PSObject.Properties[$_] }).Count
-    if ($present -eq 0) { return ($null -eq $stamps) }
+    $format = $State.PSObject.Properties['version']
+    if ($null -eq $format) { return $false }
+    if ($format.Value -eq 1) { return ($present -eq 0 -and $null -eq $stamps) }
+    if ($format.Value -ne 2) { return $false }
     if ($present -ne $keys.Count -or $State.fullBefore -isnot [bool] -or $State.beforeStamp -isnot [string] -or
         $State.afterStamp -isnot [string] -or $State.fullBefore -ne [bool]$State.beforeStamp) { return $false }
     # До записи verdict.json проверяем собственную согласованность полного замера.
@@ -6586,7 +6589,7 @@ if (-not ($Tests -or $SelfCheckGroup)) {
     Write-OperationEvent $script:RunTelemetry 'step' $runFields
     $script:StepsLogPath = Join-Path $RunDir 'steps.jsonl'
     $script:RunState = [ordered]@{
-        version = 1; runId = $runId; baseKey = $baseKey; gateVersion = $script:GateVersion
+        version = 2; runId = $runId; baseKey = $baseKey; gateVersion = $script:GateVersion
         root = $runId; from = ''; start = ''
         phases = [ordered]@{}; kit = $null
         referenceSnapshotDir = ''; exchangeBefore = ''; fullBefore = $false; metricsBeforeSaved = $false; accepted = $false
@@ -12094,7 +12097,9 @@ if (Restore-Phase 'selfcheck') {
         Add-StepResult -Name $afterName -Status 'WARN' -Detail 'Нет единственного подтверждённого результата самопроверки. Повторите самопроверку.'
     }
     # ** Хлебников С.Ю. 20261223 конец
-    if ($beforeMissing -or $beforeFilesInvalid -or ($script:RunState.afterStamp -and $script:RunState.afterStamp -cne (Get-SelfCheckSampleStamp $RunDir 'after'))) {
+    $afterOk = $afterResults.Count -eq 1 -and $afterResults[0].status -eq 'OK'
+    $verifyAfter = $afterOk -or [bool]$script:RunState.afterStamp
+    if ($beforeMissing -or $beforeFilesInvalid -or ($verifyAfter -and $script:RunState.afterStamp -cne (Get-SelfCheckSampleStamp $RunDir 'after'))) {
         Add-StepResult -Name 'Проверка файлов самопроверки' -Status 'WARN' -Detail 'Файлы полного замера утрачены или изменены. Нужен новый замер.'
     }
 }
