@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 function Invoke-TestModalProbe {
-    param([string]$Name, $Log)
+    param([string]$Name, $Log, $Operation = $null)
     . (Join-Path $ciRoot 'common.ps1')
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
     $dir = Join-Path $workRoot $Name
@@ -32,19 +32,23 @@ Add-Type -AssemblyName System.Windows.Forms
             Check ($probe.Signature -ceq $found.Signature) 'Проверка по PID потеряла окно'
             Check (($probe | ConvertTo-Json -Compress) -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Текст диалога в объекте обнаружения'
             . (Join-Path $ciRoot 'ui.ps1')
-            $events = New-Object 'System.Collections.Generic.List[string]'
+            . (Join-Path $ciRoot 'operations.ps1')
             function Write-RunLog { param($Line) $Log.Add([string]$Line) }
-            function Write-OperationEvent {
-                param($Op, $Kind, $Data)
-                if ($Kind -eq 'warn') { $events.Add(($Data | ConvertTo-Json -Depth 5 -Compress)) }
+            if ($null -eq $Operation) {
+                $Operation = [pscustomobject]@{Dir=$dir; Name='run'; Next=0; LastTitle=''; FinalStatus=''}
             }
-            $script:UiOperation = [pscustomobject]@{Dir=$dir}
+            $script:UiOperation = $Operation
             $result = @(Wait-UiProcess -Process $modalProc -TimeoutSec 6 -ModalWarnSec 1 -Title 'Самопроверка PRIVATE-STEP' 3>&1)
             $warning = @($result | Where-Object { $_ -is [Management.Automation.WarningRecord] })
             Check ($result[-1] -eq $false) 'Ожидался таймаут'
+            $events = @(Get-ChildItem -LiteralPath $Operation.Dir -Filter '*-warn.json' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) })
+            if ($events.Count -eq 1) {
+                $eventData = $events[0] | ConvertFrom-Json
+                Check ($eventData.PSObject.Properties['diagnostic'] -and $eventData.diagnostic.kind -ceq 'modal-dialog' -and $eventData.diagnostic.code -ceq 'blocked') 'Фильтр события потерял причину ожидания'
+            }
             Check ($warning.Count -eq 1 -and $Log.Count -eq 1 -and $events.Count -eq 1) 'Ожидалось одно предупреждение в каждом канале'
             Check ($script:UiLastModalBlocker -ceq 'modal-dialog/blocked') 'Таймаут потерял код блокировки'
-            $lines = @($warning) + $Log.ToArray() + $events.ToArray() + @($script:UiLastModalBlocker)
+            $lines = @($warning) + $Log.ToArray() + $events + @($script:UiLastModalBlocker)
             Check (($lines -join ' ') -notmatch 'PII-MODAL|BUSINESS-MODAL|PRIVATE-STEP') 'В журнал, предупреждение или событие попали закрытые данные'
             Check (($Log -join ' ') -match 'modal-dialog/blocked') 'В журнале нет причины ожидания'
         }

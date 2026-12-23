@@ -580,6 +580,41 @@
 }
 
 @{
+    Name = 'telemetry-modal-diagnostic'
+    Text = 'В отчёте о скрытом окне сохраняется причина ожидания без содержимого диалога.'
+    Run = {
+        param($Name)
+        $sb = New-GitSandbox $Name -Extra @{ RunProgressToGit=$true; RunFilesRepo='owner/ext'; PublishOperations=$false }
+        $profile = Join-Path $sb 'config.psd1'
+        $settings = Import-PowerShellDataFile $profile
+        $gh = Get-FakeGh $sb
+        . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+        . (Join-Path $sb 'operations.ps1')
+        $op = Start-GateOperation $settings $profile 'run' -LocalOnly
+        $log = New-Object 'System.Collections.Generic.List[string]'
+        Invoke-TestModalProbe ($Name + '-window') $log $op
+
+        $safe = ConvertTo-OperationStepDiagnostic @{kind='modal-dialog'; code='blocked'; counts=@{total=5}; items=@('PRIVATE'); text='PRIVATE'} @()
+        Check ($null -ne $safe -and $safe.Count -eq 2) 'У диагностики окна допустимы только вид и код'
+        Check ($null -eq (ConvertTo-OperationStepDiagnostic @{kind='modal-dialog'; code='passed'} @())) 'Для окна принят чужой код'
+        Check ($null -eq (ConvertTo-OperationStepDiagnostic @{kind='selfcheck'; code='blocked'} @())) 'Код окна разрешён для другого шага'
+
+        $secrets = Get-PublishSecrets $settings ''
+        $batch = Read-OperationQueue (Get-OperationRoot $settings) (Get-OperationRoute $settings) $secrets $false
+        Send-OperationBatch $gh 'gate-runs' $batch
+        $tree = Get-GhFiles $gh (Get-GhHead $gh 'gate-runs').Sha
+        $prefix = 'operations/' + (Split-Path -Leaf $op.Dir) + '/'
+        $state = $utf8.GetString((Get-GhBlob $gh $tree[$prefix + 'status.json'])) | ConvertFrom-Json
+        $md = $utf8.GetString((Get-GhBlob $gh $tree[$prefix + 'status.md']))
+        Check ($state.stepIssues[0].diagnostic.code -ceq 'blocked') 'Пропала причина ожидания в status.json'
+        Check ($md.Contains('ожидание скрытого диалога')) 'Нет причины ожидания в status.md'
+        foreach ($blob in $tree.Values) {
+            Check ($utf8.GetString((Get-GhBlob $gh $blob)) -notmatch 'PII-MODAL|BUSINESS-MODAL|PRIVATE-STEP') 'В опубликованном отчёте есть закрытые данные'
+        }
+    }
+}
+
+@{
     Name = 'telemetry-step-diagnostics-contract'
     Text = 'Диагностика шагов (diagnostic), список замечаний (stepIssues) и сжатие повторов running в tail'
     Run = {

@@ -211,6 +211,11 @@ function ConvertTo-OperationUnitTests {
 function ConvertTo-OperationStepDiagnostic {
     param($Value, $Secrets)
     $fields = ConvertTo-OperationFieldMap $Value
+    # Скрытый диалог передаёт только эту пару. Счётчики и ключи ему не нужны.
+    if ($null -ne $fields -and $fields['kind'] -is [string] -and $fields['kind'] -ceq 'modal-dialog' -and
+        $fields['code'] -is [string] -and $fields['code'] -ceq 'blocked') {
+        return [ordered]@{ kind = 'modal-dialog'; code = 'blocked' }
+    }
     if ($null -eq $fields -or $fields['kind'] -isnot [string] -or $fields['kind'] -cnotin @(
         'selfcheck','exchange','coverage','exchange_rules','metrics','config_check','canary','actions','processing','extension','generic')) { return }
     if ($fields['code'] -isnot [string] -or $fields['code'] -cnotin @(
@@ -265,6 +270,7 @@ function Format-OperationStepDiagnosticSummary {
     $fields = ConvertTo-OperationFieldMap $Diagnostic
     if ($null -eq $fields) { return '' }
     $codeLabels = @{
+        blocked = 'ожидание скрытого диалога'
         passed = 'пройдено'
         no_reference = 'нет эталона'
         new_errors = 'новые ошибки'
