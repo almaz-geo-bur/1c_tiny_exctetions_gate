@@ -99,12 +99,12 @@ function Get-PublishState {
     # Что хотели отправить (wanted) и что ушло (sent): verdict, final, crash, broken; message - причина остановки.
     # filesWanted, filesSent, filesError - то же для файлов прогона в git (RunFilesRepo).
     param([string]$Dir)
-    $state = [ordered]@{ wanted = ''; sent = ''; message = ''; error = ''; time = ''; filesWanted = ''; filesSent = ''; filesError = ''; filesRoute = ''; sentPart = 0; shortReportKind = '' }
+    $state = [ordered]@{ wanted = ''; sent = ''; message = ''; error = ''; time = ''; filesWanted = ''; filesSent = ''; filesError = ''; filesLocal = ''; filesRoute = ''; sentPart = 0; shortReportKind = '' }
     $text = Read-TextFile (Join-Path $Dir 'publish.json')
     if ($text) {
         try {
             $read = $text | ConvertFrom-Json
-            foreach ($name in @('wanted', 'sent', 'message', 'error', 'time', 'filesWanted', 'filesSent', 'filesError', 'filesRoute', 'sentPart', 'shortReportKind')) {
+            foreach ($name in @('wanted', 'sent', 'message', 'error', 'time', 'filesWanted', 'filesSent', 'filesError', 'filesLocal', 'filesRoute', 'sentPart', 'shortReportKind')) {
                 if ($null -ne $read.PSObject.Properties[$name]) { $state[$name] = [string]$read.$name }
             }
         }
@@ -390,7 +390,6 @@ function Test-LegacyModalContent {
     # Заголовок мог оборваться посреди вложенной цитаты. При неоднозначной
     # границе оставляем запись на месте. Не захватываем следующую цитату.
     if ($normalized -match ($label + '[ \t]+«[^»\r\n]*«')) { return $true }
-    if ($normalized -match '» \([^\r\n()]{1,256}\):') { return $true }
     $caption = '«[^»\r\n]{0,4096}?'
     return $normalized -match ($label + '[ \t]+' + $caption + '(?:» ' + $class + '|\*{3})')
 }
@@ -434,6 +433,7 @@ function Get-RunFileList {
     $rootFull = [System.IO.Path]::GetFullPath($Dir).TrimEnd('\', '/')
     $files = New-Object System.Collections.Generic.List[object]
     $skipped = New-Object System.Collections.Generic.List[string]
+    $privateVerdict = $false
     $secretHits = New-Object System.Collections.Generic.List[string]
     $other = 0
     $total = [long]0
@@ -476,6 +476,7 @@ function Get-RunFileList {
         if (-not $leak -and ((Protect-GateReportText $text $Secrets) -cne $text -or (Protect-GateReportText $ansiText $Secrets) -cne $ansiText)) { $leak = 'реквизиты подключения' }
         if ($leak) {
             $skipped.Add(('{0}: в тексте секрет (настройка {1}) - не выложен' -f $relative, $leak))
+            if ($relative -eq 'verdict.json') { $privateVerdict = $true }
             $secretHits.Add(('{0} ({1})' -f $relative, $leak))
             continue
         }
@@ -484,13 +485,14 @@ function Get-RunFileList {
         $privateWindowList = $relative -match '_windows\.txt$' -and
             $text.Trim() -cnotin @('modal-dialog/blocked','видимых окон у клиента нет','окна перечислить не удалось')
         if ($privateWindowList -or (Test-LegacyModalContent $text) -or (Test-LegacyModalContent $ansiText)) {
+            if ($relative -eq 'verdict.json') { $privateVerdict = $true }
             $skipped.Add(('{0}: диагностика окна, файл оставлен локально' -f $relative))
             continue
         }
         $total += $file.Length
         $files.Add([pscustomobject]@{ Path = ('runs/{0}/{1}' -f $Id, $relative); Bytes = $bytes })
     }
-    return [pscustomobject]@{ Files = $files; Skipped = $skipped; Secrets = $secretHits; Other = $other }
+    return [pscustomobject]@{ Files = $files; Skipped = $skipped; Secrets = $secretHits; Other = $other; PrivateVerdict = $privateVerdict }
 }
 
 function New-RunFilesReadme {
@@ -552,11 +554,11 @@ function Publish-RunFiles {
     $list = Get-RunFileList -Dir $Dir -Id $id -Secrets $secrets
     # Не подменяем прежний результат очищенной копией. Без исходного
     # verdict.json принимающая сторона не сможет проверить комплект.
-    if ($list.Skipped -match '^verdict\.json: диагностика окна') {
-        throw 'В прежнем verdict.json есть содержимое окна. Файл остаётся локально. Нужен новый прогон с безопасной диагностикой.'
+    if ($list.PrivateVerdict) {
+        return [pscustomobject]@{ LocalOnly = $true }
     }
     $readme = [pscustomobject]@{ Path = ('runs/{0}/README.md' -f $id); Bytes = (New-RunFilesReadme -Dir $Dir -Id $id -Kind $Kind -List $list -Secrets $secrets) }
-    $result = [pscustomobject]@{ Url = (Get-RunFilesUrl -Repo $Repo -Branch $Branch -Id $id); Changed = 0; Skipped = $list.Skipped.Count; Secrets = $list.Secrets }
+    $result = [pscustomobject]@{ LocalOnly = $false; Url = (Get-RunFilesUrl -Repo $Repo -Branch $Branch -Id $id); Changed = 0; Skipped = $list.Skipped.Count; Secrets = $list.Secrets }
     $blobCache = @{}
     for ($try = 1; $try -le 6; $try++) {
         $head = Get-GhHead -Gh $gh -Branch $Branch
@@ -629,6 +631,17 @@ function Invoke-RunFilesUpload {
     $State['filesWanted'] = $Kind
     try {
         $result = Publish-RunFiles -Dir $Dir -Kind $Kind -Repo $repo -Branch $branch -Token $Token -Settings $Settings
+        if ($result.LocalOnly) {
+            # Повтор той же отправки не исправляет старый файл. Остальные
+            # папки можно обработать. Не отмечаем этот архив доставленным.
+            $State['filesLocal'] = $Kind
+            $State['filesSent'] = ''
+            $State['filesError'] = 'В verdict.json есть содержимое окна или секрет. Архив оставлен локально. Нужен новый прогон.'
+            Write-Warning $State['filesError']
+            Write-PublishLog $Dir $State['filesError']
+            return $State['filesError']
+        }
+        $State['filesLocal'] = ''
         $State['filesSent'] = $Kind
         $State['filesError'] = ''
         $hasUi = ($null -ne (Get-Command -Name 'Write-UiStyled' -CommandType Function -ErrorAction SilentlyContinue))
@@ -655,7 +668,7 @@ function Invoke-RunFilesUpload {
 }
 
 function Publish-PendingRunFiles {
-    # Итог прогона ушёл, а файлы - нет (не было связи с git): дослать только файлы. Возвращает $true, если ушли.
+    # Итог прогона ушёл, а файлы - нет (не было связи с git): дослать только файлы. Возвращает $true, если ушли, 'local' для локального архива и $false при сбое.
     param([string]$Dir, [string]$TokenFile, [hashtable]$Settings)
     $state = Get-PublishState $Dir
     if ((Get-RunFilesBinding $Dir $Settings $state['filesRoute']) -ne 'bound') { return $true }
@@ -668,6 +681,7 @@ function Publish-PendingRunFiles {
     }
     $null = Invoke-RunFilesUpload -Dir $Dir -Kind $state['filesWanted'] -State $state -Settings $Settings -Token $token
     Save-PublishState $Dir $state
+    if ($state['filesLocal'] -eq $state['filesWanted']) { return 'local' }
     return ($state['filesSent'] -eq $state['filesWanted'])
 }
 
@@ -1174,7 +1188,8 @@ if ($Pending) {
             }
             $finished = @('final', 'crash', 'broken') -contains $wanted
             $eventDone = $finished -and $state['sent'] -eq $wanted
-            $filesPending = $filesOn -and $state['filesWanted'] -and $state['filesSent'] -ne $state['filesWanted']
+            $filesPending = $filesOn -and $state['filesWanted'] -and $state['filesSent'] -ne $state['filesWanted'] -and
+                $state['filesLocal'] -ne $state['filesWanted']
             if ($eventDone -and -not $filesPending) { continue }
             if (Test-RunAlive $candidate.FullName) { continue }
             if ($eventDone) {

@@ -5580,6 +5580,7 @@ exit 0
             Check (Test-LegacyModalContent 'Окна ***: "PII-MODAL" [AppClass, 400x200]') 'Утерян префикс записи с размерами'
             $otherTask = 'Не удалось открыть окно «Печать». Задание «Проверка» (код ошибки 5)'
             Check (-not (Test-LegacyModalContent $otherTask)) 'Пояснение к другой записи принято за класс окна'
+            Check (-not (Test-LegacyModalContent ($ordinary + ': ошибка'))) 'Двоеточие в соседней строке скрывает обычный результат'
             $maskedTitle = Protect-GateReportText 'Окна клиента: "PII-MODAL ?token=abc" [#32770, 400x200]' @(@{Name='UnlockCode'; Value='а'})
             Check ($maskedTitle.Contains('Окн*** клиент***') -and $maskedTitle.Contains('token=*** [')) 'Не воспроизведено маскирование обоих слов и кавычки'
             Check (Test-LegacyModalContent $maskedTitle) 'При двойной маске остался заголовок с размерами'
@@ -5960,6 +5961,20 @@ exit 0
                 [System.IO.File]::WriteAllBytes((Join-Path $r.RunDir 'saved.cfe'), [byte[]]@(0, 1, 2, 3))
             }
             if ($r.RunDir) {
+                # Два старых результата не должны останавливать очередь перед текущим.
+                foreach ($oldId in @('20000201-010201','20000201-010202')) {
+                    $oldDir = Join-Path (Split-Path -Parent $r.RunDir) $oldId
+                    [void][IO.Directory]::CreateDirectory($oldDir)
+                    Copy-Item -LiteralPath (Join-Path $r.RunDir 'run-launch.json') -Destination $oldDir
+                    [IO.File]::WriteAllText((Join-Path $oldDir 'pid.txt'), '999999|2000-02-01T01:02:01.0000000+03:00')
+                    [IO.File]::WriteAllText((Join-Path $oldDir 'publish.json'), '{"wanted":"final","sent":"final","filesWanted":"final","filesSent":""}')
+                    $private = 'Окна клиента: окно «PII-MODAL» (#32770): BUSINESS-MODAL'
+                    if ($oldId -eq '20000201-010201') { $private += ' ' + $secret }
+                    $oldVerdict = [IO.File]::ReadAllText((Join-Path $r.RunDir 'verdict.json')) | ConvertFrom-Json
+                    $oldVerdict.runId = $oldId
+                    $oldVerdict.steps[0].detail = $private
+                    [IO.File]::WriteAllText((Join-Path $oldDir 'verdict.json'), ($oldVerdict | ConvertTo-Json -Depth 30), $utf8Bom)
+                }
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'client_windows.txt'), 'окно «Печать «PII-MODAL» повторно» (AppClass): BUSINESS-MODAL', $utf8Bom)
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-list.log'), 'Окна ***а: окно «Печать «PII-MODAL» повторно» (AppClass): BUSINESS-MODAL', $utf8Bom)
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'canary_1_windows.txt'), '"PII-MODAL" [#32770, 400x200]', $utf8Bom)
@@ -5979,6 +5994,11 @@ exit 0
             $next = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep'
             Check-Common $next
             Check (@($next.Output | Where-Object { $_ -match [regex]::Escape($secret) }).Count -eq 0) 'токен в выводе'
+            foreach ($oldId in @('20000201-010201','20000201-010202')) {
+                $oldDir = Join-Path (Split-Path -Parent $r.RunDir) $oldId
+                $oldState = [IO.File]::ReadAllText((Join-Path $oldDir 'publish.json')) | ConvertFrom-Json
+                Check (-not $oldState.filesSent -and $oldState.PSObject.Properties['filesLocal'] -and $oldState.filesLocal -eq 'final') 'Архив с закрытым итогом ошибочно признан отправленным или остался в очереди'
+            }
             Check (@($next.Output | Where-Object { $_ -match 'нашёлся секрет.*legacy-token\.log' }).Count -gt 0) 'Для журнала с диалогом не показано предупреждение о секрете'
             Check (@($next.Output | Where-Object { $_ -match 'нашёлся секрет' }).Count -gt 0) 'не сказано, что в файле прогона нашёлся секрет'
             $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
