@@ -318,6 +318,20 @@
         $piecePair = Compare-SelfCheckSnapshots -Current (Read-SelfCheckPiece $repeated).Snapshots -ReferenceFile $refCaseFile -DiffPath ''
         Check ($piecePair.Invalid.Count -gt 0 -and $piecePair.Changed.Count -eq 1) 'одинаковые ключи в части журнала скрыли первое отличие'
 
+        foreach ($broken in @("invalid", "empty", "nested", "open")) {
+            $incomplete = switch ($broken) {
+                'invalid' { @('@@snap-end') }
+                'empty' { @('@@snap ', '|строка', '@@snap-end') }
+                'nested' { @($wire, '|строка', $wire, '|строка', '@@snap-end') }
+                'open' { @($wire, '|строка') }
+            }
+            [IO.File]::WriteAllLines($repeated, [string[]]$incomplete, $Utf8Bom)
+            $filePair = Compare-SelfCheckSnapshots -Current (Read-SelfCheckSnapshots $repeated) -ReferenceFile $refCaseFile -DiffPath ''
+            Check ($filePair.Invalid.Count -gt 0) ("не распознан повреждённый блок в файле {0}" -f $broken)
+            [IO.File]::WriteAllLines($repeated, [string[]](@('@@journal', '@@snapshots') + $incomplete), $Utf8Bom)
+            $piecePair = Compare-SelfCheckSnapshots -Current (Read-SelfCheckPiece $repeated).Snapshots -ReferenceFile $refCaseFile -DiffPath ''
+            Check ($piecePair.Invalid.Count -gt 0) ("не распознан повреждённый блок в журнале {0}" -f $broken)
+        }
         $pieceParsed = Read-SelfCheckPiece $pieceFile
         Check ($pieceParsed.Snapshots.Count -eq 2) ('Read-SelfCheckPiece должен сохранять оба Base64-ключа с разным регистром, получено: {0}' -f $pieceParsed.Snapshots.Count)
 
@@ -861,6 +875,78 @@ foreach ($defect in @('state', 'stamp')) {
         Check ($LASTEXITCODE -ne 0) 'неполный журнал принят вручную'
         foreach ($kind in @('norm', 'info', 'last', 'snapshots', 'exchange')) {
             Check (-not (Test-Path -LiteralPath (Join-Path $root ("selfcheck.{0}.txt" -f $kind)))) ("неполный журнал принят в {0}" -f $kind)
+        }
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец
+
+# ** Хлебников С.Ю. 20261223 Незакрытый снимок и подмена сохранённого набора обменов.
+@{
+    Name = 'gate-snapshot-version-open'
+    Text = 'части журнала в наличии, но последний снимок оборван'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $before = New-ExchangeTasks 'Количество=1'
+        $after = New-ExchangeTasks 'Количество=2'
+        $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+            selfcheck = @(@{ tasks = $before }, @{ tasks = $after; fingerprint = 'после'; openSnap = $true })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        Check-Step $r 'Самопроверка после загрузки' 'WARN'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+        Check ($LASTEXITCODE -ne 0) 'незакрытый блок принят вручную'
+        $snap = Join-Path $sb 'baseline\erp_temp_test\selfcheck.snapshots.txt'
+        Check ([IO.File]::ReadAllText($snap, $utf8).Contains('Количество=1')) 'потерян прежний снимок'
+    }
+}
+foreach ($fault in @('altered', 'missing', 'keys')) {
+    @{
+        Name = "gate-snapshot-version-cached-$fault"
+        Text = 'защита исходного набора обменов в продолжении проверки по сохранённому отпечатку'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $root = Join-Path $sb 'baseline\erp_temp_test'
+            $before = New-ExchangeResultTasks 'ok'
+            $after = New-ExchangeResultTasks 'ok'
+            $key = 'обмен|Бухгалтерия|Документ.СписаниеДС|' + $exchangeUid
+            $before[1].snapshots[$key] = 'Количество=1'
+            $after[1].snapshots[$key] = 'Количество=2'
+            $init = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                selfcheck = @(@{ tasks = $before; fingerprint = 'sample' })
+            }
+            Check-Common $init
+            Check-Verdict $init 'GREEN' 0
+            Reset-FakeState $sb
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+                selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $after; fingerprint = 'после' })
+            }
+            Check-Common $r
+            Check-Verdict $r 'YELLOW' 2
+            Check ((Get-Step $r 'Самопроверка до загрузки').detail -match 'не запускалась') 'прежний отпечаток не был использован'
+            if ($Name.EndsWith('-missing')) {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir | Out-Null
+                Check ($LASTEXITCODE -eq 0) 'корректный результат не принят'
+            }
+            $stored = Join-Path $root 'selfcheck.exchange.txt'
+            $known = [IO.File]::ReadAllText($stored, $utf8)
+            $copy = Join-Path $r.RunDir 'before-selfcheck\selfcheck.exchange.txt'
+            if ($Name.EndsWith('-missing')) {
+                Rename-Item -LiteralPath $copy -NewName 'sample-missing.txt'
+            }
+            else {
+                if ($Name.EndsWith('-keys')) { $copy = Join-Path $r.RunDir 'before-selfcheck\selfcheck.snapshots.txt' }
+                [IO.File]::WriteAllText($copy, [IO.File]::ReadAllText($copy, $utf8).Replace($exchangeUid, 'bbbbbbbb-1111-2222-3333-444444444444'), $utf8Bom)
+            }
+            Reset-FakeState $sb
+            $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
+                selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
+            }
+            Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'сведения полного замера') 'использована повреждённая копия исходного набора'
+            Check ((Get-Calls $repeat @('selfcheck', 'exch=')).Count -eq 0) 'повреждённый набор обменов передан в проверку'
+            Check ([IO.File]::ReadAllText($stored, $utf8) -ceq $known) 'утрачены исходные данные обмена'
         }
     }
 }

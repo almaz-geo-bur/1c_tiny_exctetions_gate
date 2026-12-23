@@ -930,17 +930,20 @@ function Read-SelfCheckPiece {
         if ($null -eq $line) { continue }
         if ($inSnapshots) {
             if ($line.StartsWith('@@snap ', [System.StringComparison]::Ordinal)) {
+                if ($null -ne $snapKey) { $snapshots['!broken|' + $snapKey] = $snapLines.ToArray() }
                 $snapKey = $line.Substring(7).Trim()
                 $snapLines = New-Object System.Collections.Generic.List[string]
             }
             elseif ($line -eq '@@snap-end') {
-                if ($null -ne $snapKey -and $snapKey.Length -gt 0) { Add-SelfCheckSnapshot $snapshots $snapKey $snapLines.ToArray() }
+                if ($snapKey) { Add-SelfCheckSnapshot $snapshots $snapKey $snapLines.ToArray() }
+                else { $snapshots['!broken|'] = @() }
                 $snapKey = $null
                 $snapLines = $null
             }
             elseif ($null -ne $snapLines -and $line.StartsWith('|', [System.StringComparison]::Ordinal)) {
                 $snapLines.Add($line.Substring(1))
             }
+            elseif ($line) { $snapshots['!broken|'] = @() }
             continue
         }
         if ($inBody) {
@@ -959,6 +962,7 @@ function Read-SelfCheckPiece {
             $header[$key] = $clean.Substring($position + 1)
         }
     }
+    if ($null -ne $snapKey) { $snapshots['!broken|' + $snapKey] = $snapLines.ToArray() }
     return [pscustomobject]@{ Header = $header; Blocks = $blocks.ToArray(); Body = $body.ToArray(); Snapshots = $snapshots; Complete = $inBody }
 }
 
@@ -1193,18 +1197,22 @@ function Read-SelfCheckSnapshots {
         if ($null -eq $line) { continue }
         $clean = $line.TrimStart([char]0xFEFF)
         if ($clean.StartsWith('@@snap ', [System.StringComparison]::Ordinal)) {
+            if ($null -ne $key) { $result['!broken|' + $key] = $lines.ToArray() }
             $key = $clean.Substring(7).Trim()
             $lines = New-Object System.Collections.Generic.List[string]
         }
         elseif ($clean -eq '@@snap-end') {
-            if ($null -ne $key) { Add-SelfCheckSnapshot $result $key $lines.ToArray() }
+            if ($key) { Add-SelfCheckSnapshot $result $key $lines.ToArray() }
+            else { $result['!broken|'] = @() }
             $key = $null
             $lines = $null
         }
         elseif ($null -ne $lines -and $clean.StartsWith('|', [System.StringComparison]::Ordinal)) {
             $lines.Add($clean.Substring(1))
         }
+        elseif ($clean) { $result['!broken|'] = @() }
     }
+    if ($null -ne $key) { $result['!broken|' + $key] = $lines.ToArray() }
     return $result
 }
 
@@ -2667,7 +2675,7 @@ function Get-SelfCheckSnapshotIndex {
     if ($null -eq $Snapshots) { return $index }
     foreach ($wireKey in @($Snapshots.Keys)) {
         $key = [string]$wireKey
-        if ($key.StartsWith('!duplicate|', [System.StringComparison]::Ordinal)) {
+        if ($key -cmatch '^!(?:duplicate|broken)\|') {
             [void]$Invalid.Add($key)
             continue
         }
@@ -2820,8 +2828,11 @@ function Get-ResumeFileStamp {
 # ** Хлебников С.Ю. 20261223 Пустая выборка и утрата файла различимы и в продолжении прогона.
 function Get-SelfCheckSampleStamp {
     param([string]$RunPath, [string]$Label)
-    $stamps = foreach ($kind in @('norm', 'snapshots', 'exchange')) {
-        Get-ResumeFileStamp (Join-Path $RunPath ("selfcheck-{0}.{1}.txt" -f $Label, $kind))
+    $prefix = if ($Label) { 'selfcheck-' + $Label } else { 'selfcheck' }
+    $kinds = @('norm', 'snapshots', 'exchange')
+    if (-not $Label) { $kinds += @('info', 'last') }
+    $stamps = foreach ($kind in $kinds) {
+        Get-ResumeFileStamp (Join-Path $RunPath ("{0}.{1}.txt" -f $prefix, $kind))
     }
     return ($stamps -join '|')
 }
@@ -2829,11 +2840,11 @@ function Get-SelfCheckSampleStamp {
 function Test-SelfCheckStampRecord {
     # У завершённого прогона сведения о замерах должны совпадать в двух независимых файлах.
     # В прежнем формате контрольных сумм нет в обоих файлах.
-    param($State, $Verdict)
+    param($State, $Verdict, [string]$RunPath)
     $stamps = $null
     if ($null -ne $Verdict) { $stamps = $Verdict.PSObject.Properties['sampleStamps'] }
     if ($null -eq $State) { return ($null -eq $stamps) }
-    $keys = @('fullBefore', 'beforeStamp', 'afterStamp')
+    $keys = @('fullBefore', 'beforeStamp', 'afterStamp', 'referenceStamp')
     $present = @($keys | Where-Object { $null -ne $State.PSObject.Properties[$_] }).Count
     $format = $State.PSObject.Properties['version']
     if ($null -eq $format) { return $false }
@@ -2841,6 +2852,18 @@ function Test-SelfCheckStampRecord {
     if ($format.Value -ne 2) { return $false }
     if ($present -ne $keys.Count -or $State.fullBefore -isnot [bool] -or $State.beforeStamp -isnot [string] -or
         $State.afterStamp -isnot [string] -or $State.fullBefore -ne [bool]$State.beforeStamp) { return $false }
+    # В том числе при совпадении отпечатка нельзя восстанавливать изменённую копию.
+    if ($null -eq $State.PSObject.Properties['referenceSnapshotDir'] -or $State.referenceStamp -isnot [string] -or
+        [bool]$State.referenceStamp -ne [bool]$State.referenceSnapshotDir) { return $false }
+    if ($State.referenceStamp) {
+        # Копию можно брать только из папки прогона той же цепочки под общим каталогом runs.
+        $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($RunPath).TrimEnd('\'))
+        $saved = [IO.Path]::GetFullPath($State.referenceSnapshotDir)
+        $source = [IO.Path]::GetDirectoryName($saved)
+        if ([IO.Path]::GetDirectoryName($source) -ne $parent -or [IO.Path]::GetFileName($saved) -ne 'before-selfcheck' -or
+            [IO.Path]::GetFileName($source) -notmatch '^\d{8}-\d{6}$' -or -not (Test-Path -LiteralPath $saved -PathType Container) -or
+            $State.referenceStamp -cne (Get-SelfCheckSampleStamp $saved '')) { return $false }
+    }
     # До записи verdict.json проверяем собственную согласованность полного замера.
     if ($null -eq $Verdict) { return $true }
     if ($null -eq $stamps -or $null -eq $stamps.Value) { return $false }
@@ -2856,7 +2879,7 @@ function Assert-AcceptedSnapshotVersions {
     $resumePath = Join-Path $RunPath 'resume.json'
     $state = $null
     if (Test-Path -LiteralPath $resumePath) { $state = Get-Content -LiteralPath $resumePath -Raw -Encoding UTF8 | ConvertFrom-Json }
-    if (-not (Test-SelfCheckStampRecord $state $Verdict)) {
+    if (-not (Test-SelfCheckStampRecord $state $Verdict $RunPath)) {
         throw 'Сведения полного замера утрачены. Нужен новый замер. Эталоны не изменены.'
     }
     if ($null -ne $Verdict.PSObject.Properties['sampleStamps']) {
@@ -4067,7 +4090,7 @@ function Get-ResumePlan {
     $plan.Record = $record
     $state = $record.State
     if ($null -eq $state) { $plan.Reason = 'прогон сделан версией гейта без продолжения (в папке нет resume.json): только новый прогон'; return $plan }
-    if (-not (Test-SelfCheckStampRecord $state $record.Verdict)) {
+    if (-not (Test-SelfCheckStampRecord $state $record.Verdict $Dir)) {
         $plan.Reason = 'сведения полного замера утрачены или изменены: нужен новый прогон'
         return $plan
     }
@@ -4350,7 +4373,10 @@ function Initialize-Resume {
     $script:RunState.from = $plan.Name
     $script:RunState.start = $Request.Phase
     if ($reused.Count -gt 0) { $script:RunState.root = $plan.Root }
-    if ($reused.ContainsKey('backup')) { $script:RunState.referenceSnapshotDir = [string](Get-UiField $state 'referenceSnapshotDir' '') }
+    if ($reused.ContainsKey('backup')) {
+        $script:RunState.referenceSnapshotDir = [string](Get-UiField $state 'referenceSnapshotDir' '')
+        $script:RunState.referenceStamp = [string](Get-UiField $state 'referenceStamp' '')
+    }
     if ($reused.ContainsKey('before')) {
         $script:RunState.exchangeBefore = [string](Get-UiField $state 'exchangeBefore' '')
         $script:RunState.fullBefore = [bool](Get-UiField $state 'fullBefore' $false)
@@ -4543,7 +4569,7 @@ function Get-ResumeExchangeBefore {
     if ($kind -eq 'baseline') {
         $snapshot = [string]$script:RunState.referenceSnapshotDir
         if ($snapshot -and (Test-Path -LiteralPath (Join-Path $snapshot 'selfcheck.exchange.txt'))) { return (Join-Path $snapshot 'selfcheck.exchange.txt') }
-        if (Test-Path -LiteralPath $selfCheckExchangeFile) { return $selfCheckExchangeFile }
+        # Не подставляем текущий эталон вместо исходной копии набора.
     }
     return ''
 }
@@ -6593,7 +6619,7 @@ if (-not ($Tests -or $SelfCheckGroup)) {
         root = $runId; from = ''; start = ''
         phases = [ordered]@{}; kit = $null
         referenceSnapshotDir = ''; exchangeBefore = ''; fullBefore = $false; metricsBeforeSaved = $false; accepted = $false
-        beforeStamp = ''; afterStamp = ''
+        beforeStamp = ''; afterStamp = ''; referenceStamp = ''
     }
     # Итог в GitHub: какой процесс ведёт прогон - чтобы потом отличить живой прогон от оборвавшегося.
     if ([string](Get-Setting $cfg 'RunReportRepo' '')) {
@@ -11391,6 +11417,7 @@ elseif ($kitItems.Count -gt 0) {
         $item.WasInBase = 'yes'
     }
     $script:RunState.referenceSnapshotDir = $referenceSnapshotDir
+    $script:RunState.referenceStamp = Get-SelfCheckSampleStamp $referenceSnapshotDir ''
     if ($proceed) { Set-PhaseState 'backup' 'done' } else { Set-PhaseState 'backup' 'failed' }
 }
 else { Set-PhaseState 'backup' 'na' }
@@ -12064,7 +12091,11 @@ if ($kitItems.Count -gt 0 -and $exchangeBeforeFile -and -not $beforeFilesInvalid
     $exchangeSetFile = Join-Path $RunDir 'exchange-set.txt'
     $beforeExchange = Read-ExchangeResults $exchangeBeforeFile
     if ($null -ne $beforeExchange -and $beforeExchange.Count -gt 0) {
-        $exchangeSnapshotKeys = Read-ExchangeSnapshotKeys $snapshotSource
+        $exchangeKeysSource = $snapshotSource
+        if ($script:RunState.exchangeBefore -eq 'baseline') {
+            $exchangeKeysSource = Join-Path $referenceSnapshotDir 'selfcheck.snapshots.txt'
+        }
+        $exchangeSnapshotKeys = Read-ExchangeSnapshotKeys $exchangeKeysSource
         Write-ExchangeSetFile -Results $beforeExchange -Path $exchangeSetFile -SnapshotKeys $exchangeSnapshotKeys
     }
     else { $exchangeSetFile = '' }
@@ -12455,6 +12486,7 @@ function Write-RunSummary {
     if ($null -ne $script:RunState) {
         $summary | Add-Member -NotePropertyName sampleStamps -NotePropertyValue ([ordered]@{
             fullBefore = $script:RunState.fullBefore; beforeStamp = $script:RunState.beforeStamp; afterStamp = $script:RunState.afterStamp
+            referenceStamp = $script:RunState.referenceStamp
         })
     }
     [System.IO.File]::WriteAllText((Join-Path $RunDir 'verdict.json'), ($summary | ConvertTo-Json -Depth 6), $Utf8Bom)

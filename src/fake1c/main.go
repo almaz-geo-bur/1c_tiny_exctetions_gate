@@ -82,6 +82,7 @@ type selfcheck struct {
 	ExitAfterW2 int     `json:"exitAfterW2"`
 	NoPlan      bool    `json:"noPlan"`
 	WriteErrors int     `json:"writeErrors"`
+	OpenSnap    bool    `json:"openSnap"`
 	Sleep       float64 `json:"sleep"`
 }
 
@@ -874,7 +875,9 @@ func selfcheckRun(s selfcheck, dir, known string, start int, p map[string]string
 			for _, l := range strings.Split(m[k], "\n") {
 				out = append(out, "|"+l)
 			}
-			out = append(out, "@@snap-end")
+			if !s.OpenSnap {
+				out = append(out, "@@snap-end")
+			}
 		}
 		return strings.Join(out, "\n")
 	}
