@@ -8,7 +8,7 @@
         . (Join-Path $sb 'common.ps1')
 
         $runAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'run.ps1'), [ref]$null, [ref]$null)
-        foreach ($fnName in @('Invoke-ExtensionDumps', 'Remove-OrphanedDumpObjects', 'Read-SelfCheckPiece', 'Read-SelfCheckSnapshots', 'Read-ExchangeSnapshotKeys', 'Write-ExchangeSetFile', 'Get-MaskedSnapshotLine', 'Compare-SelfCheckSnapshots')) {
+        foreach ($fnName in @('Invoke-ExtensionDumps', 'Remove-OrphanedDumpObjects', 'Read-SelfCheckPiece', 'Read-SelfCheckSnapshots', 'Read-ExchangeSnapshotKeys', 'Write-ExchangeSetFile', 'Get-MaskedSnapshotLine', 'Get-SelfCheckSnapshotIndex', 'Compare-SelfCheckSnapshots')) {
             $astFn = $runAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $false)
             if ($null -ne $astFn) { . ([scriptblock]::Create($astFn.Extent.Text)) }
         }
@@ -162,6 +162,20 @@
         $null = Invoke-ExtensionDumps
         Check (Test-Path -LiteralPath (Join-Path $minDir 'CommonModules\Оставить.xml')) 'при Configuration.xml без ChildObjects ничего лишнего не удаляется'
 
+        # ** Хлебников С.Ю. 20261223 Снимок не может получить версию, которую прочитали только после операции.
+        $objPath = Join-Path (Split-Path -Parent $ciRoot) 'epf\ВыполнитьПослеОбновления\Ext\ObjectModule.bsl'
+        if (-not (Test-Path -LiteralPath $objPath)) { $objPath = Join-Path $ciRoot 'tools\src\ВыполнитьПослеОбновления\Ext\ObjectModule.bsl' }
+        $obj = [IO.File]::ReadAllText($objPath, $utf8)
+        $exchange = [regex]::Match($obj, '(?s)Процедура ВыгрузитьСнимокОбмена\(.*?КонецПроцедуры').Value
+        $prints = [regex]::Match($obj, '(?s)Процедура ПроверитьПечатныеФормыДокумента\(.*?КонецПроцедуры').Value
+        $posting = [regex]::Match($obj, '(?s)Функция ПерепровестиДокументВТранзакции\(.*?КонецФункции').Value
+        Check ($exchange -match '(?s)Если .+СнимкиВключены\(\) Тогда.*?СуффиксВерсииДанныхСнимка\(СсылкаОбъекта\).*?ВыгрузитьДокументВТранзакции\(.*?ПроверенныйСуффиксСнимка\(СсылкаОбъекта,') 'обмену нужны обе границы чтения и проверка флага'
+        Check ($prints -match '(?s)Если СнимкиВключены\(\) Тогда.*?Получить\(СсылкаКоманды\).*?Если ГруппаСнимков = Неопределено Тогда.*?СуффиксВерсииДанныхСнимка\(СсылкаКоманды\).*?ПроверитьПечатнуюФорму\(.*?КонецЦикла;.*?ПроверенныйСуффиксСнимка\(') 'формы одной ссылки должны использовать одно чтение до и одно после всех команд'
+        Check ($posting -match '(?s)СниматьДвиженияДокумента\(.*?ФорматироватьСуффиксВерсииДанных\(ДокументОбъект\.ВерсияДанных\).*?Исключение.*?ОшибкаВерсииСнимка\(.*?ДокументОбъект\.Записать\(.*?КлючДокумента \+ СуффиксВерсииДо') 'для движений нужна версия именно перепроводимого объекта до записи'
+        Check ($obj -match '(?s)Функция ПроверенныйСуффиксСнимка\(.*?СуффиксВерсииДанныхСнимка\(Ссылка\).*?СуффиксДо <> СуффиксПосле.*?Возврат "\|v=!changed"') 'смена версии в ходе формирования должна блокировать сравнение'
+        Check ($obj -match '(?s)Функция ОшибкаВерсииСнимка\(.*?ЗаписьЖурналаРегистрации\(.*?ПодробноеПредставлениеОшибки\(.*?Возврат "\|v=!error"') 'сбой чтения версии нужно отличить от отсутствия реквизита и записать причину в журнал'
+        # ** Хлебников С.Ю. 20261223 конец
+
         # 6. Сравнение снимков движений|...: парная перестановка строк с масками игнорируется, реальное изменение количества ловится.
         $cfg = @{
             SnapshotMasks = @(
@@ -197,8 +211,7 @@
         $cmpDiff = Compare-SelfCheckSnapshots -Current $changedCurrent -ReferenceFile $refFile -DiffPath (Join-Path $sb 'diff2.txt')
         Check ($cmpDiff.Changed.Count -eq 1) 'реальное изменение количества в движениях должно фиксироваться как изменение снимка'
 
-        # 7. Снимки с суффиксом |v=<hex>: та же версия ловит регресс, новая версия даёт +1/-1 ключ в keys.txt,
-        # старые Base64-суффиксы сравниваются с учётом регистра (Ordinal).
+        # 7. Смена формата или версии не отменяет сравнение. Для Base64 важен регистр.
         $snapKeyV1 = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=0000000000000001'
         $snapKeyV2 = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=0000000000000002'
         $refVerFile = Join-Path $sb 'refVer.snapshots.txt'
@@ -237,10 +250,11 @@
         $diff3Path = Join-Path $sb 'diff3.snapshots.diff.txt'
         $keys3Path = Join-Path $sb 'diff3.snapshots.keys.txt'
         $cmpV2 = Compare-SelfCheckSnapshots -Current $editedV2 -ReferenceFile $refVerFile -DiffPath $diff3Path
-        Check ($cmpV2.Changed.Count -eq 0 -and $cmpV2.Added.Count -eq 1 -and $cmpV2.Gone.Count -eq 1) 'правка исходного документа со сменой ВерсияДанных должна давать +1/-1 ключ вместо изменения снимка'
-        Check (Test-Path -LiteralPath $keys3Path) 'для смены ВерсияДанных должен создаваться файл diff3.snapshots.keys.txt'
-        $keys3Text = [System.IO.File]::ReadAllText($keys3Path, $utf8)
-        Check ($keys3Text.Contains("+`t" + $snapKeyV2) -and $keys3Text.Contains("-`t" + $snapKeyV1)) 'в diff3.snapshots.keys.txt должны быть оба ключа (+v2 и -v1)'
+        Check ($cmpV2.Changed.Count -eq 1 -and $cmpV2.Added.Count -eq 0 -and $cmpV2.Gone.Count -eq 0) 'смена версии не должна прятать изменённые строки'
+        Check ($cmpV2.VersionChanges.Count -eq 1 -and $cmpV2.Changed[0] -ceq $snapKey) 'версия входа учитывается отдельно от постоянного ключа'
+        Check (-not (Test-Path -LiteralPath $keys3Path)) 'изменение версии того же объекта не является сменой состава'
+        $diff3 = [IO.File]::ReadAllText($diff3Path, $utf8)
+        Check ($diff3.Contains('Количество=9') -and $diff3.Contains('Количество=2')) 'в разнице нет изменившихся количеств'
 
         $caseKeyUpper = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAAE='
         $caseKeyLower = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAaE='
@@ -254,7 +268,15 @@
         $currentCase = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::Ordinal)
         $currentCase[$caseKeyLower] = @('Строка=2')
         $cmpCase = Compare-SelfCheckSnapshots -Current $currentCase -ReferenceFile $refCaseFile -DiffPath (Join-Path $sb 'diffCase.snapshots.diff.txt')
-        Check ($cmpCase.Changed.Count -eq 0 -and $cmpCase.Added.Count -eq 1 -and $cmpCase.Gone.Count -eq 1) 'Base64-суффиксы с разным регистром должны различаться (Ordinal) и давать +1/-1 ключ'
+        Check ($cmpCase.Changed.Count -eq 1 -and $cmpCase.VersionChanges.Count -eq 1) 'различный регистр старых Base64-версий должен учитываться при сравнении тела'
+        $currentCase[$caseKeyUpper] = @('Строка=1')
+        $ambiguous = Compare-SelfCheckSnapshots -Current $currentCase -ReferenceFile $refCaseFile -DiffPath ''
+        Check ($ambiguous.Invalid.Count -eq 1) 'две версии одной ссылки в наборе нельзя считать достоверным снимком'
+        $other = @{ ('печать|другой объект|v=0000000000000001') = @('тест') }
+        $different = Compare-SelfCheckSnapshots -Current $other -ReferenceFile $refVerFile -DiffPath ''
+        Check ($different.Added.Count -eq 1 -and $different.Gone.Count -eq 1 -and $different.Changed.Count -eq 0 -and $different.Invalid.Count -eq 0) 'новый объект должен остаться справочной сменой состава'
+        $missing = Compare-SelfCheckSnapshots -Current $reorderedCurrent -ReferenceFile $refVerFile -DiffPath ''
+        Check ($missing.Invalid.Count -eq 1) 'потеря имевшейся версии должна останавливать обновление эталона'
 
         $pieceFile = Join-Path $sb 'piece-case.txt'
         $pieceLines = @(
@@ -298,3 +320,106 @@
         Check ($exSetRows[2] -eq "Узел1`tДокумент.ТестВ`t33333333-3333-3333-3333-333333333333") 'для объекта без снимка четвёртая колонка «снимок» не должна ставиться'
     }
 }
+
+# ** Хлебников С.Ю. 20261223 Проверяем итог запуска и файлы эталона через настоящий run.ps1 с подставной 1С.
+foreach ($mode in @('kit', 'asis')) {
+    foreach ($case in @('legacy', 'changed', 'same', 'equal', 'unstable', 'error')) {
+        @{
+            Name = "gate-snapshot-version-$mode-$case"
+            Text = 'различия тела, сбой или смена версии во время чтения блокируют принятие эталона'
+            Run = {
+                param($Name)
+                $sb = New-Sandbox $Name
+                $withKit = $Name.Contains('-kit-')
+                $scenario = $Name.Split('-')[-1]
+                $root = Join-Path $sb 'baseline\erp_temp_test'
+                $reference = Join-Path $root 'selfcheck.snapshots.txt'
+                $norm = Join-Path $root 'selfcheck.norm.txt'
+                $key = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555'
+                $prior = if ($scenario -eq 'legacy') { $key } else { $key + '|v=0000000000000001' }
+                $current = switch ($scenario) {
+                    'same' { $prior }
+                    'unstable' { $key + '|v=!changed' }
+                    'error' { $key + '|v=!error' }
+                    default { $key + '|v=0000000000000002' }
+                }
+                $oldBody = 'Количество=1'
+                $newBody = if ($scenario -in @('equal', 'unstable', 'error')) { $oldBody } else { 'Количество=9' }
+                $fake = @{ selfcheck = @() }
+                $runArgs = '-OnNotGreen Keep'
+                $step = 'Самопроверка'
+                if ($withKit) {
+                    $step += ' после загрузки'
+                    $runArgs += (' -Kit "{0}" -FreshBefore' -f (Add-InboxFile $sb $cfeName))
+                    $beforeTasks = New-ExchangeTasks ''
+                    $beforeTasks[1].snapshots = @{ $prior = $oldBody }
+                    $fake.selfcheck += @{ tasks = $beforeTasks }
+                }
+                elseif ($scenario -ne 'error') {
+                    [void][IO.Directory]::CreateDirectory($root)
+                    [IO.File]::WriteAllLines($norm, [string[]]@('[ОК] эталон'), $utf8Bom)
+                    [IO.File]::WriteAllLines($reference, [string[]]@(('@@snap ' + $prior), ('|' + $oldBody), '@@snap-end'), $utf8Bom)
+                }
+                $afterTasks = New-ExchangeTasks ''
+                $afterTasks[1].snapshots = @{ $current = $newBody }
+                $fake.selfcheck += @{ tasks = $afterTasks; fingerprint = 'после' }
+                $r = Invoke-Script -Sandbox $sb -Arguments $runArgs -Fake $fake
+                Check-Common $r
+                if ($scenario -eq 'equal') {
+                    Check-Verdict $r 'GREEN' 0
+                    Check-Step $r $step 'OK'
+                    Check ((Get-Step $r $step).detail -match 'изменилась версия входа') 'переход версии не показан'
+                }
+                else {
+                    Check-Verdict $r 'YELLOW' 2
+                    Check-Step $r $step 'WARN'
+                    if (-not $withKit -and $scenario -eq 'error') {
+                        Check (-not (Test-Path -LiteralPath $reference) -and -not (Test-Path -LiteralPath $norm)) 'создан эталон при ошибке чтения'
+                    }
+                    else {
+                        $content = [IO.File]::ReadAllLines($reference, $utf8)
+                        Check ($content[0] -ceq ('@@snap ' + $prior) -and $content[1] -ceq ('|' + $oldBody)) 'эталон снимков сдвинулся при предупреждении'
+                    }
+                }
+            }
+        }
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец
+
+# ** Хлебников С.Ю. 20261223 Равенство новой пары не должно скрывать уже случившееся расхождение.
+foreach ($sourceCase in @('changed', 'error')) {
+    @{
+        Name = "gate-snapshot-version-before-$sourceCase"
+        Text = 'проверка до загрузки сохраняет прошлый эталон при расхождении или нестабильном входе'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $root = Join-Path $sb 'baseline\erp_temp_test'
+            [void][IO.Directory]::CreateDirectory($root)
+            $reference = Join-Path $root 'selfcheck.snapshots.txt'
+            $norm = Join-Path $root 'selfcheck.norm.txt'
+            $key = 'печать|Документ.Тест|Команда|Макет|11111111-2222-3333-4444-555555555555'
+            [IO.File]::WriteAllLines($norm, [string[]]@('[ОК] эталон'), $utf8Bom)
+            [IO.File]::WriteAllLines($reference, [string[]]@(('@@snap ' + $key), '|Количество=1', '@@snap-end'), $utf8Bom)
+            $original = [IO.File]::ReadAllText($reference, $utf8)
+            $beforeTasks = New-ExchangeTasks ''
+            $afterTasks = New-ExchangeTasks ''
+            $beforeKey = if ($Name.EndsWith('-error')) { $key + '|v=!error' } else { $key + '|v=0000000000000002' }
+            $body = if ($Name.EndsWith('-error')) { 'Количество=1' } else { 'Количество=9' }
+            $beforeTasks[1].snapshots = @{ $beforeKey = $body }
+            $afterTasks[1].snapshots = @{ ($key + '|v=0000000000000002') = $body }
+            $fake = @{ selfcheck = @(@{ tasks = $beforeTasks }, @{ tasks = $afterTasks; fingerprint = 'после' }) }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
+            Check-Common $r
+            Check-Verdict $r 'YELLOW' 2
+            Check-Step $r 'Самопроверка до загрузки' 'WARN'
+            Check ([IO.File]::ReadAllText($reference, $utf8) -ceq $original) 'перезаписан снимок исходного состояния'
+            Check ([IO.File]::ReadAllText($norm, $utf8).Trim() -ceq '[ОК] эталон') 'перезаписан эталон самопроверки'
+            if ($Name.EndsWith('-changed')) {
+                Check (Test-Path -LiteralPath (Join-Path $r.RunDir 'selfcheck-before.snapshots.diff.txt')) 'не сохранена разница исходного состояния'
+            }
+        }
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец
