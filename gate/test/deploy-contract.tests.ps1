@@ -1943,6 +1943,74 @@ function New-ActionsKit {
         }
     },
     @{
+        Name = 'gate-selfcheck-metrics-isolation'
+        Text = 'самопроверка: шаги ПечатныеФормы и Отчеты исключены из параллельного и фонового запуска, печать делает прогретый повтор при Снимки = Истина, Invoke-MetricsStep сохраняет пороги'
+        Run = {
+            param($Name)
+            $rootDir = Split-Path -Parent $ciRoot
+            $formPath = Join-Path $rootDir 'epf\ВыполнитьПослеОбновления\Forms\Форма\Ext\Form\Module.bsl'
+            $objPath = Join-Path $rootDir 'epf\ВыполнитьПослеОбновления\Ext\ObjectModule.bsl'
+            $formSrc = [System.IO.File]::ReadAllText($formPath, $utf8)
+            $objSrc = [System.IO.File]::ReadAllText($objPath, $utf8)
+
+            # 1. Статический контракт планировщика самопроверки: шаги замеров не распараллеливаются.
+            $fnSplit = [regex]::Match($formSrc, '(?s)Функция ЗаданиеМожноРазделить\(.*?КонецФункции').Value
+            $fnBg = [regex]::Match($formSrc, '(?s)Функция ЗаданиеДляФоновогоЗапуска\(.*?КонецФункции').Value
+            $fnQueue = [regex]::Match($formSrc, '(?s)Процедура ЗапуститьОчередьПослеФона\(.*?КонецПроцедуры').Value
+            Check ($fnSplit.Length -gt 0 -and $fnBg.Length -gt 0 -and $fnQueue.Length -gt 0) 'не найдены функции планирования самопроверки в Form\Module.bsl'
+            Check ($fnSplit -match 'КомпиляцияМодулей' -and $fnSplit -notmatch '"ПечатныеФормы"' -and $fnSplit -notmatch '"Отчеты"') 'ЗаданиеМожноРазделить должен оставлять КомпиляцияМодулей и исключать ПечатныеФормы и Отчеты'
+            Check ($fnBg -match '"Обмены"' -and $fnBg -notmatch '"ПечатныеФормы"' -and $fnBg -notmatch '"Отчеты"') 'ЗаданиеДляФоновогоЗапуска должен оставлять Обмены и исключать ПечатныеФормы и Отчеты'
+            Check ($fnQueue -match 'Задание\.Шаг <> "Обмены"' -and $fnQueue -notmatch 'Задание\.Шаг <> "ПечатныеФормы"' -and $fnQueue -notmatch 'Задание\.Шаг <> "Отчеты"') 'ЗапуститьОчередьПослеФона должен пропускать в ранний фон только Обмены'
+
+            # 2. Статический контракт прогретого замера в ПроверитьПечатнуюФорму.
+            $printBody = [regex]::Match($objSrc, '(?s)Процедура ПроверитьПечатнуюФорму\(.*?КонецПроцедуры').Value
+            Check ($printBody -match 'Листов > 0 И ПараметрыЗапуска\.Свойство\("Снимки"\) И ПараметрыЗапуска\.Снимки = Истина') 'повторный прогретый замер печати должен выполняться только при Листов > 0 и Снимки = Истина'
+            Check ($printBody -match 'ЗаписатьИнфо\("    повторный замер печати не выполнен: " \+ ОписаниеОшибки\(\)\)') 'ошибка повторного замера печати должна логироваться через ЗаписатьИнфо'
+            Check ($printBody -match 'ЗаписатьОК\(ОписаниеОперации \+ ": формируется"\)') 'строка [ОК] печати должна сохраняться без изменения'
+            Check ($printBody -match 'ЗаписатьЗамер\("печать\|"[^;]*Строка\(Ссылка\.УникальныйИдентификатор\(\)\),\s*ДлительностьЗамера\)') 'ЗаписатьЗамер должен передавать ДлительностьЗамера с УИД документа'
+
+            # 3. Контракт Invoke-MetricsStep с неизменными порогами (MetricSlowFactor = 1.5, MetricMinDeltaMs = 500).
+            $sb = New-Sandbox $Name
+            . (Join-Path $sb 'common.ps1')
+            $runAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'run.ps1'), [ref]$null, [ref]$null)
+            foreach ($fnName in @('Read-MetricsHistory', 'Add-MetricsHistory', 'Invoke-MetricsStep')) {
+                $astFn = $runAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $false)
+                if ($null -ne $astFn) { . ([scriptblock]::Create($astFn.Extent.Text)) }
+            }
+            $Utf8Bom = New-Object System.Text.UTF8Encoding($true)
+            $cfg = @{ StatsDir = 'stats'; MetricSlowFactor = 1.5; MetricMinDeltaMs = 500; MetricMinHistory = 3; MetricHistory = 10 }
+            $baseKey = 'erp_temp_test'
+            $runId = '20261223-150000'
+            $RunDir = Join-Path $sb 'run-out'
+            New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
+            $script:MetricSteps = New-Object System.Collections.Generic.List[object]
+            function Resolve-RootPath { param([string]$Path) if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }; return (Join-Path $sb $Path) }
+            function Get-Setting { param($Table, [string]$Key, $Default) if ($null -ne $Table -and $Table.ContainsKey($Key)) { return $Table[$Key] }; return $Default }
+            function New-StepTelemetryDiagnostic { param([string]$Kind, [string]$Code, $Counts, $Items) return @{ kind = $Kind; code = $Code; counts = $Counts; items = $Items } }
+            function Add-StepResult { param([string]$Name, [string]$Status, [string]$Detail, [string]$Log, $Diagnostic) $script:MetricSteps.Add([pscustomobject]@{ Name = $Name; Status = $Status; Detail = $Detail }) }
+
+            $statsDir = Join-Path $sb 'stats'
+            New-Item -ItemType Directory -Path $statsDir -Force | Out-Null
+            $slowKey = 'печать|Документ.ТестА|Форма1|11111111-1111-1111-1111-111111111111'
+            $warmKey = 'печать|Документ.ТестБ|Форма2|22222222-2222-2222-2222-222222222222'
+            $hist = @(
+                "2026-12-20 10:00:00`t$baseKey`t20261220-100000`tafter`t$slowKey`t100"
+                "2026-12-21 10:00:00`t$baseKey`t20261221-100000`tafter`t$slowKey`t100"
+                "2026-12-22 10:00:00`t$baseKey`t20261222-100000`tafter`t$slowKey`t100"
+                "2026-12-20 10:00:00`t$baseKey`t20261220-100000`tafter`t$warmKey`t1600"
+                "2026-12-21 10:00:00`t$baseKey`t20261221-100000`tafter`t$warmKey`t1600"
+                "2026-12-22 10:00:00`t$baseKey`t20261222-100000`tafter`t$warmKey`t1600"
+            )
+            [System.IO.File]::WriteAllLines((Join-Path $statsDir 'metrics.csv'), [string[]]$hist, $Utf8Bom)
+
+            Invoke-MetricsStep -Before @{} -After @{ $slowKey = 900 }
+            Check ($script:MetricSteps.Count -eq 1 -and $script:MetricSteps[0].Status -eq 'WARN') 'реальное замедление (100 -> 900 мс) должно давать WARN'
+            $script:MetricSteps.Clear()
+            Invoke-MetricsStep -Before @{} -After @{ $warmKey = 600 }
+            Check ($script:MetricSteps.Count -eq 1 -and $script:MetricSteps[0].Status -eq 'OK') 'снижение прогретого времени ниже прежней медианы (1600 -> 600 мс) должно давать OK'
+        }
+    },
+    @{
         Name = 'gate-fused-canary-actions-ok'
         Text = 'совмещение канарейки и действий (FuseCanaryWithActions): Канарейка.epf не собирается и не запускается, actions получает canaryout=/canarywait=, оба шага OK'
         Run = {
