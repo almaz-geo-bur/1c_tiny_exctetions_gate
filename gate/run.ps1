@@ -862,6 +862,19 @@ public static class CiWindows
 }
 
 function Save-ProcessWindows {
+    # Заголовки видимых окон нужны для разбора на месте. В подробности шага
+    # и подписываемый результат возвращаем только фиксированное состояние.
+    param([int]$ProcessId, [string]$FilePrefix)
+    $windows = @(Get-GateWindowDescriptions -ProcessId $ProcessId -FilePrefix $FilePrefix)
+    try { [System.IO.File]::WriteAllLines(($FilePrefix + '_windows.txt'), [string[]]$windows, $Utf8Bom) }
+    catch { Write-Warning 'Не удалось сохранить список окон клиента локально.' }
+    if ($windows.Count -eq 1 -and $windows[0] -cin @('видимых окон у клиента нет','окна перечислить не удалось','modal-dialog/blocked')) {
+        return $windows[0]
+    }
+    return 'client-window/detected'
+}
+
+function Get-GateWindowDescriptions {
     # Заголовки и снимки видимых окон процесса. Снимается только сам клиент, остальной экран в кадр не попадает.
     param([int]$ProcessId, [string]$FilePrefix)
     $descriptions = New-Object System.Collections.Generic.List[string]
@@ -893,7 +906,7 @@ function Save-ProcessWindows {
         if ($number -eq 0) { $descriptions.Add('видимых окон у клиента нет') }
     }
     catch {
-        $descriptions.Add(("окна перечислить не удалось: {0}" -f $_.Exception.Message))
+        $descriptions.Add('окна перечислить не удалось')
     }
     return $descriptions.ToArray()
 }
@@ -7698,7 +7711,6 @@ function Complete-CanaryStepResult {
         if ($null -ne $Process) {
             $windows = @(Save-ProcessWindows -ProcessId $Process.Id -FilePrefix (Join-Path $RunDir ("canary_{0}" -f $UserNumber)))
             Stop-GateProcessTree -Process $Process -WaitMs 3000
-            [System.IO.File]::WriteAllLines((Join-Path $RunDir ("canary_{0}_windows.txt" -f $UserNumber)), [string[]]$windows, $Utf8Bom)
         }
         if (Test-Path -LiteralPath ($OutFile + '.started')) {
             $stage = 'обработка открылась и разобрала параметр запуска, но результат не записала'
@@ -8637,7 +8649,6 @@ function Complete-SelfCheckSession {
         # Сначала снимаем окна клиента, потом закрываем его.
         $windows = @(Save-ProcessWindows -ProcessId $process.Id -FilePrefix (Join-Path $OutDir 'client'))
         Stop-GateProcessTree -Process $process -WaitMs 3000
-        [System.IO.File]::WriteAllLines((Join-Path $OutDir 'client_windows.txt'), [string[]]$windows, $Utf8Bom)
     }
     $Session.Watch.Stop()
     # Сеанс на сервере закрывается не мгновенно: следующий шаг не должен на него наткнуться.
