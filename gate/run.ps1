@@ -12060,7 +12060,7 @@ if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore) {
 
 # Набор объектов для шага «Обмены» после загрузки - из прогона «до» (с комплектом). Без комплекта набор
 # собирается заново: очередь узла и срезы - то, что уйдёт ближайшим обменом, - а итоги сравниваются с эталоном.
-if ($kitItems.Count -gt 0 -and $exchangeBeforeFile) {
+if ($kitItems.Count -gt 0 -and $exchangeBeforeFile -and -not $beforeFilesInvalid) {
     $exchangeSetFile = Join-Path $RunDir 'exchange-set.txt'
     $beforeExchange = Read-ExchangeResults $exchangeBeforeFile
     if ($null -ne $beforeExchange -and $beforeExchange.Count -gt 0) {
@@ -12130,6 +12130,11 @@ elseif ($canaryFailed) {
     Add-StepResult -Name $afterName -Status 'SKIP' -Detail 'пропущено: канареечный вход не прошёл, сеанс не запускается'
     $selfCheckState = 'skipped'
 }
+elseif ($beforeFilesInvalid) {
+    # Не передаём изменённый набор обменов в 1С и не сравниваем с повреждённым замером.
+    Add-StepResult -Name $afterName -Status 'WARN' -Detail 'Файлы полного замера до загрузки утрачены или изменены. Нужен новый замер.'
+    $selfCheckState = 'skipped'
+}
 else {
     $after = Invoke-SelfCheck -Label 'after' -Known '' -Title $afterName -ExchangeSetFile $exchangeSetFile
     $minutes = [int][Math]::Ceiling($after.Seconds / 60)
@@ -12139,7 +12144,9 @@ else {
         Add-StepResult -Name $afterName -Status 'FAIL' -Detail (Get-SelfCheckFailure $after) -Log $after.Journal -Seconds $after.Seconds -Diagnostic $scFailDiag
     }
     else {
-        $script:RunState.afterStamp = Get-SelfCheckSampleStamp $RunDir 'after'
+        # Для неполного журнала не выдаём подтверждение, в том числе для ручного принятия.
+        $afterComplete = $after.State -eq 'done' -and $after.Problems.Count -eq 0
+        if ($afterComplete) { $script:RunState.afterStamp = Get-SelfCheckSampleStamp $RunDir 'after' }
         # Отпечаток разрешает пропустить следующий замер только вместе с обновлённым эталоном.
         Save-SelfCheckLastState -Fingerprint ''
         Update-ExtensionDumpHashes -Parts $after.FingerprintParts
@@ -12162,8 +12169,7 @@ else {
         # Снимки шагов (сообщения обмена): тот же объект выгрузился по-другому - замечание (жёлтый).
         # Красным не делается: сообщение может измениться и по делу, решает человек, глядя на разницу.
         # ** Хлебников С.Ю. 20261223 Вердикт и обе автоматические записи учитывают надёжность входа.
-        $snapshotBlocked = $beforeUnreliable -or $beforeFilesInvalid
-        if ($beforeFilesInvalid) { $tail += '. Файлы полного замера до загрузки утрачены или изменены, нужен новый замер' }
+        $snapshotBlocked = $beforeUnreliable
         if ($beforeUnreliable) { $tail += '. Состояние до загрузки не подтверждено, эталон не обновлён' }
         $snapshotChanged = 0
         $snapshotComparison = $null
@@ -12219,11 +12225,11 @@ else {
         }
 
         if (-not $comparison.HasReference) {
-            if ($kitItems.Count -eq 0 -and $after.State -eq 'done' -and -not $snapshotBlocked -and $snapshotChanged -eq 0) {
+            if ($kitItems.Count -eq 0 -and $afterComplete -and -not $snapshotBlocked -and $snapshotChanged -eq 0) {
                 Save-SelfCheckReference -Records $after.Records -Label 'after' -Fingerprint $after.Fingerprint -Snapshots $after.Snapshots -Exchange $after.Exchange
                 Save-SelfCheckLastState -Fingerprint $after.Fingerprint -Parts $after.FingerprintParts
                 $status = 'OK'
-                if ($comparison.ErrorsTotal -gt 0 -or $after.Problems.Count -gt 0) { $status = 'WARN' }
+                if ($comparison.ErrorsTotal -gt 0) { $status = 'WARN' }
                 $detail = "эталона самопроверки не было: этот прогон стал эталоном, дальше красным будет только новое. Ошибки этого прогона посмотри в selfcheck-after.norm.txt. {0}" -f $tail
                 $scCode = if ($status -eq 'OK') { 'passed' } else { 'no_reference' }
             }
@@ -12260,7 +12266,7 @@ else {
             $scCode = if ($scReasons.Count -eq 0) { 'passed' } elseif ($scReasons.Count -eq 1) { $scReasons[0] } else { 'multiple' }
 
             # Эталон двигается сам, только когда нового нет совсем. Иначе - после просмотра, ключом -AcceptBaseline.
-            if ($status -eq 'OK' -and $after.State -eq 'done' -and -not $snapshotBlocked -and $snapshotChanged -eq 0) {
+            if ($status -eq 'OK' -and $afterComplete -and -not $snapshotBlocked -and $snapshotChanged -eq 0) {
                 Save-SelfCheckReference -Records $after.Records -Label 'after' -Fingerprint $after.Fingerprint -Snapshots $after.Snapshots -Exchange $after.Exchange
                 Save-SelfCheckLastState -Fingerprint $after.Fingerprint -Parts $after.FingerprintParts
             }

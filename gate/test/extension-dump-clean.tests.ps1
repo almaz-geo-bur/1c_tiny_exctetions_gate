@@ -796,7 +796,7 @@ foreach ($defect in @('state', 'stamp')) {
         $accepted = [IO.File]::ReadAllText($info, $utf8)
         $sample = Join-Path $r.RunDir 'selfcheck-before.exchange.txt'
         Check ([IO.File]::ReadAllText($sample, $utf8).Contains($exchangeUid)) 'в выгрузке отсутствует объект проверки'
-        [IO.File]::WriteAllText($sample, '', $utf8Bom)
+        [IO.File]::WriteAllText($sample, [IO.File]::ReadAllText($sample, $utf8).Replace($exchangeUid, 'bbbbbbbb-1111-2222-3333-444444444444'), $utf8Bom)
         Reset-FakeState $sb
         $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
             selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
@@ -806,6 +806,9 @@ foreach ($defect in @('state', 'stamp')) {
         Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
         Check ((Get-Step $repeat 'Самопроверка после загрузки').detail -match 'полного замера') 'нет причины отказа от сравнения'
         Check ([IO.File]::ReadAllText($info, $utf8) -ceq $accepted) 'принятый эталон изменился'
+        Check ((Get-Calls $repeat @('selfcheck', 'exch=')).Count -eq 0) 'повреждённый набор обменов передан в проверку'
+        Check (-not (Test-Path -LiteralPath (Join-Path $repeat.RunDir 'exchange-set.txt'))) 'сформирован набор объектов из повреждённого файла'
+        Check ((Get-Calls $repeat @('selfcheck', 'caption=Самопроверка после загрузки комплекта')).Count -eq 0) 'запущена проверка с неполным входом'
     }
 }
 # ** Хлебников С.Ю. 20261223 конец
@@ -835,6 +838,30 @@ foreach ($defect in @('state', 'stamp')) {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
         Check ($LASTEXITCODE -ne 0) 'дублированный снимок принят вручную'
         Check ([IO.File]::ReadAllText($snap, $utf8) -ceq $original) 'перезаписан эталон движений'
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец
+
+# ** Хлебников С.Ю. 20261223 Формальное завершение обработки не подтверждает полноту журнала.
+@{
+    Name = 'gate-snapshot-version-incomplete-log'
+    Text = 'первый прогон без комплекта с ошибкой записи журнала не становится эталоном'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ status = 'done'; tasks = (New-ExchangeTasks 'Количество=1'); writeErrors = 1 })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        Check-Step $r 'Самопроверка' 'WARN'
+        Check ((Get-Step $r 'Самопроверка').detail -match 'журнал записан не полностью') 'нет причины неполноты'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+        Check ($LASTEXITCODE -ne 0) 'неполный журнал принят вручную'
+        foreach ($kind in @('norm', 'info', 'last', 'snapshots', 'exchange')) {
+            Check (-not (Test-Path -LiteralPath (Join-Path $root ("selfcheck.{0}.txt" -f $kind)))) ("неполный журнал принят в {0}" -f $kind)
+        }
     }
 }
 # ** Хлебников С.Ю. 20261223 конец
