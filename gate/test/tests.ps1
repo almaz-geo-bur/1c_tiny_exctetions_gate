@@ -3976,6 +3976,8 @@ exit 0
         Run = {
             param($Name)
             $sb = New-ReportingDeploySandbox $Name
+            $cfgRaw = [System.IO.File]::ReadAllText((Join-Path $sb 'config.psd1'), $utf8)
+            [System.IO.File]::WriteAllText((Join-Path $sb 'config.psd1'), ([regex]::Replace($cfgRaw, '\}\s*$', "`r`n    PublishOperations = `$true`r`n    RunFilesRepo = 'owner/ext'`r`n}`r`n")), $utf8Bom)
             $fake = @{ canary = @(@{ status = 'error' }) }
             $r = Invoke-Script -Sandbox $sb -Script 'deploy.ps1' -Fake $fake -Com (New-ComState) -Answers @(
                 @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить все' },
@@ -3987,6 +3989,13 @@ exit 0
             Check ($question.Count -eq 1 -and $question[0].Contains('"dock"') -and $question[0].Contains('DeployKeepTimeoutMin')) 'вопрос не внизу экрана или без срока ожидания'
             $record = Get-DeployRecord $sb
             if ($null -ne $record) { Check ($record.outcome -eq 'updated') ("итог {0}, ждали updated" -f $record.outcome) } else { Check $false 'нет deploy.json' }
+            Check ($r.ExitCode -eq 1) ("код возврата {0}, ждали 1 для kept-after-failed-checks" -f $r.ExitCode)
+            $finFiles = @(Get-ChildItem -LiteralPath (Join-Path $sb 'deploy\operations') -Recurse -Filter '*-finish.json*')
+            Check ($finFiles.Count -gt 0) 'нет события finish для kept-after-failed-checks'
+            if ($finFiles.Count -gt 0) {
+                $fin = [System.IO.File]::ReadAllText(($finFiles | Sort-Object FullName | Select-Object -Last 1).FullName, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                Check ($fin.status -eq 'failed' -and [int]$fin.exitCode -eq 1) ("finish: status={0}, exitCode={1}, ждали failed/1" -f $fin.status, $fin.exitCode)
+            }
             Check-OperationDispatch $sb 'deploy' 'kept-after-failed-checks' @('канаре', 'блокиров')
         }
     },
@@ -4007,6 +4016,54 @@ exit 0
             Check (@($r.Output | Where-Object { $_ -match 'не спрашиваю, обновление оставлено' }).Count -eq 1) 'нет строки об оставленном обновлении'
             $record = Get-DeployRecord $sb
             if ($null -ne $record) { Check ($record.outcome -eq 'updated') ("итог {0}, ждали updated" -f $record.outcome) } else { Check $false 'нет deploy.json' }
+            Check ($r.ExitCode -eq 1) ("код возврата {0}, ждали 1 для kept-after-failed-checks" -f $r.ExitCode)
+        }
+    },
+    @{
+        Name = 'external-form-error-not-masked-by-builtin-selfcheck'
+        Text = 'ошибка создания формы внешней обработки даёт RED в прогоне и failed/1 в deploy даже при успешной самопроверке встроенной формы'
+        Run = {
+            param($Name)
+            $sbRun = New-Sandbox ($Name + '-run')
+            Add-InboxFile $sbRun ('mixed\' + $cfeName) | Out-Null
+            Add-InboxFile $sbRun 'mixed\Печать.epf' | Out-Null
+            $fakeRun = @{
+                regepf = @(@{ status = 'done'; isnew = '1'; ref = '11111111-2222-3333-4444-555555555555'; formerror = @('ВнешняяОбработка.Печать.Форма: ошибка создания') })
+                selfcheck = @(@{ tasks = @(@{ key = 'Форма/Обработка.Печать.Форма.Форма'; title = 'Форма'; step = 'Формы'; lines = @('[ОК] Форма создана') }) })
+            }
+            $rRun = Invoke-Script -Sandbox $sbRun -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Join-Path $sbRun 'inbox\mixed')) -Fake $fakeRun
+            Check-Common $rRun; Check-Verdict $rRun 'RED' 1
+            Check-Step $rRun 'Записать в справочник Печать' 'FAIL'
+            Check (@($rRun.Calls | Where-Object { $_.Line.Contains('selfcheck') }).Count -gt 0) 'самопроверка встроенной формы не запускалась в прогоне'
+            Check-Step $rRun 'Самопроверка после загрузки' 'OK'
+
+            $sbDep = New-ReportingDeploySandbox ($Name + '-dep')
+            $cfgRaw = [System.IO.File]::ReadAllText((Join-Path $sbDep 'config.psd1'), $utf8)
+            [System.IO.File]::WriteAllText((Join-Path $sbDep 'config.psd1'), ([regex]::Replace($cfgRaw, '\}\s*$', "`r`n    PublishOperations = `$true`r`n    RunFilesRepo = 'owner/ext'`r`n    ProdSelfCheckForms = `$true`r`n}`r`n")), $utf8Bom)
+            $com = New-ComState -TempProcessings @((New-PrintProcessing '2' $printNew)) -ProdProcessings @((New-PrintProcessing '1' $printOld))
+            $fakeDep = @{
+                regepf = @(@{ status = 'done'; old = 'прежняя печать'; objversion = '2'; oldversion = '1'; formerror = @('ВнешняяОбработка.Печать.Форма: ошибка создания') })
+                selfcheck = @(@{ tasks = @(@{ key = 'Форма/Обработка.Печать.Форма.Форма'; title = 'Форма'; step = 'Формы'; lines = @('[ОК] Форма создана') }) })
+            }
+            $rDep = Invoke-Script -Sandbox $sbDep -Script 'deploy.ps1' -Fake $fakeDep -Com $com -Answers @(
+                @{ Kind = 'one'; Header = 'Обновление erp_base'; Item = '^Обновить все' },
+                @{ Kind = 'many'; Header = 'внешние обработки'; Indexes = @(0) },
+                $deployRiskAnswer, $deployNameAnswer,
+                @{ Kind = 'one'; Header = 'Оставить обновление в erp_base'; Item = '^Оставить$' })
+            Check-DeployCommon $rDep
+            $depScCalls = @($rDep.Calls | Where-Object { $_.Line.Contains('selfcheck') })
+            Check ($depScCalls.Count -gt 0 -and -not ($depScCalls[0].Line.Contains('forms=0'))) 'самопроверка встроенных форм не запускалась с формами в deploy'
+            Check (@($rDep.Output | Where-Object { $_ -match 'Самопроверка на чтение: заданий без ошибок 1, ошибок 0' }).Count -ge 1) 'нет успешного результата самопроверки встроенной формы в deploy'
+            Check ($rDep.ExitCode -eq 1) ("код возврата deploy {0}, ждали 1" -f $rDep.ExitCode)
+            $record = Get-DeployRecord $sbDep
+            Check ($null -ne $record -and $record.outcome -eq 'updated') 'deploy.json должен сохранять outcome=updated при выборе Оставить'
+            $finFiles = @(Get-ChildItem -LiteralPath (Join-Path $sbDep 'deploy\operations') -Recurse -Filter '*-finish.json*')
+            Check ($finFiles.Count -gt 0) 'нет события finish для ошибки внешней формы'
+            if ($finFiles.Count -gt 0) {
+                $fin = [System.IO.File]::ReadAllText(($finFiles | Sort-Object FullName | Select-Object -Last 1).FullName, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                Check ($fin.status -eq 'failed' -and [int]$fin.exitCode -eq 1) ("finish: status={0}, exitCode={1}, ждали failed/1" -f $fin.status, $fin.exitCode)
+            }
+            Check-OperationDispatch $sbDep 'deploy' 'kept-after-failed-checks' @('Внешние обработки', 'ошибка создания')
         }
     },
     @{
