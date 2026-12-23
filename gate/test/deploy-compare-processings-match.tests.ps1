@@ -291,7 +291,7 @@
             $newProdActive = { @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.5'; kind = 'Дополнительный отчет'; content = 'prod-old'; deleted = $false; use = 'Используется'; ref = $refProd } }
 
             $writeVerdict = {
-                param([string]$Sandbox, $Checked, [array]$KitProcessings = @())
+                param([string]$Sandbox, $Checked, [array]$KitProcessings = @(), [bool]$WithCheckedExtensionNames = $true)
                 $runDir = Join-Path $Sandbox 'runs\20261223-090000'
                 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
                 $verdict = @{
@@ -302,10 +302,12 @@
                     steps = @()
                     kitDecision = ''
                     gateVersion = 'test'
-                    checkedExtensionNames = @('*')
                     processingOnly = $false
                     kitProcessings = @($KitProcessings)
                     checkedState = $Checked
+                }
+                if ($WithCheckedExtensionNames) {
+                    $verdict['checkedExtensionNames'] = @('*')
                 }
                 [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 10), $utf8)
             }
@@ -449,20 +451,52 @@
             $rec6c = Get-DeployRecord $sb6c
             Check ($null -ne $rec6c -and $rec6c.outcome -eq 'updated') 'сценарий 6в: нет итога updated'
 
-            # Модульная проверка общей функции Resolve-CheckedProcessingCard (используется и в $vendorProcessings, и в $selectedProcessings).
+            # Сценарий 6г: старый verdict.json без checkedExtensionNames — даже при согласии с риском выкладка обязана остановиться.
+            $sb6d = New-Sandbox ($Name + '-s6d') -Config $deployConfig
+            & $writeVerdict $sb6d $checkedNoUseDisabled @() $false
+            $com6d = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($swappedA, $swappedB) -ProdProcessings @((& $newProdActive))
+            $com6d.useRegistrationReceipt = $true
+            $r6d = Invoke-Script -Sandbox $sb6d -Script 'deploy.ps1' -Com $com6d -Fake $deployFake -Answers ($deployAnswers + @($deployRiskAnswer))
+            $out6d = $r6d.Output -join "`n"
+            Check ($r6d.ExitCode -ne 0) 'сценарий 6г: старый verdict.json без checkedExtensionNames обязан останавливать выкладку при неоднозначных дублях'
+            Check ($out6d -match 'несколько карточек без признака публикации' -and $out6d -match 'Изменился проверенный комплект') 'сценарий 6г: нет ожидаемого сообщения об обязательной остановке'
+            $prodCard6d = @($r6d.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
+            Check ($prodCard6d.Count -eq 1 -and [string]$prodCard6d[0].content -ceq 'prod-old') 'сценарий 6г: рабочая карточка не должна была перезаписаться'
+
+            # Сценарий 6д: старый снимок без use + kitProcessings без loadedSha256 -> fail-closed.
+            $kitNoSha = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $refActive })
+            $sb6e = New-Sandbox ($Name + '-s6e') -Config $deployConfig
+            & $writeVerdict $sb6e $checkedNoUseDisabled $kitNoSha
+            $com6e = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com6e.useRegistrationReceipt = $true
+            $r6e = Invoke-Script -Sandbox $sb6e -Script 'deploy.ps1' -Com $com6e -Fake $deployFake -Answers $deployAnswers
+            $out6e = $r6e.Output -join "`n"
+            Check ($r6e.ExitCode -ne 0) 'сценарий 6д: kitProcessings без loadedSha256 не должен подтверждать дубль'
+            Check ($out6e -match 'несколько карточек без признака публикации' -and $out6e -match 'Изменился проверенный комплект') 'сценарий 6д: нет ожидаемого сообщения'
+
+            # Модульная проверка общей функции Resolve-CheckedProcessingCard (PSCustomObject, как из ConvertFrom-Json).
             $module = New-ContractDeployModule
             $modResult = & $module {
-                param($CheckedNew, $CheckedOld, $RefDisabled, $RefActive, $DisabledHash)
-                $nowAct = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefActive; Use = 'Используется'; Deleted = $false; Hash = '' }
+                param($CheckedNew, $CheckedOld, $RefDisabled, $RefActive, $DisabledHash, $ActiveHash)
+                $toObj = { param($Data) (ConvertTo-Json -InputObject $Data -Depth 8) | ConvertFrom-Json }
+                $nowAct = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefActive; Use = 'Используется'; Deleted = $false; Hash = $ActiveHash }
                 $nowDisSwapped = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefDisabled; Use = 'Используется'; Deleted = $false; Hash = $DisabledHash }
-                $rNewDis = Resolve-CheckedProcessingCard -Checked $CheckedNew -Verdict @{ kitProcessings = @() } -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
-                $rOldDis = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict @{ kitProcessings = @() } -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
-                $rOldKitDisabled = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefDisabled; loadedSha256 = $DisabledHash.Replace('-', '').ToLowerInvariant(); registeredCard = '{"use":"Отключена"}' }) } -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
-                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitDis = $rOldKitDisabled }
-            } $checked1 $checkedNoUseDisabled $refDisabled $refActive $disabledHash
-            Check ($null -eq $modResult.NewDis.Item -and $modResult.NewDis.Reason -match 'отключена') 'модульная проверка: use=Отключена должна отклоняться'
-            Check ($null -eq $modResult.OldDis.Item -and $modResult.OldDis.Reason -match 'несколько карточек без признака публикации') 'модульная проверка: старый снимок без use с хешем отключённой должен отклоняться'
-            Check ($null -eq $modResult.OldKitDis.Item) 'модульная проверка: kitProcessings с registeredCard.use=Отключена не должен подтверждать карточку'
+                $vEmpty = & $toObj @{ kitProcessings = @() }
+                $vNoSha = & $toObj @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefActive }) }
+                $vKitDis = & $toObj @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefDisabled; loadedSha256 = $DisabledHash.Replace('-', '').ToLowerInvariant(); registeredCard = '{"use":"Отключена"}' }) }
+                $vKitAct = & $toObj @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefActive; loadedSha256 = $ActiveHash.Replace('-', '').ToLowerInvariant(); registeredCard = '{"use":"Используется"}' }) }
+                $rNewDis = Resolve-CheckedProcessingCard -Checked $CheckedNew -Verdict $vEmpty -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
+                $rOldDis = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vEmpty -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
+                $rOldKitNoSha = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vNoSha -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowAct
+                $rOldKitDisabled = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vKitDis -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
+                $rOldKitActive = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowAct
+                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitNoSha = $rOldKitNoSha; OldKitDis = $rOldKitDisabled; OldKitAct = $rOldKitActive }
+            } $checked1 $checkedNoUseDisabled $refDisabled $refActive $disabledHash $activeHash
+            Check ($null -eq $modResult.NewDis.Item -and [bool]$modResult.NewDis.HardStop -and $modResult.NewDis.Reason -match 'отключена') 'модульная проверка: use=Отключена должна отклоняться с HardStop'
+            Check ($null -eq $modResult.OldDis.Item -and [bool]$modResult.OldDis.HardStop -and $modResult.OldDis.Reason -match 'несколько карточек без признака публикации') 'модульная проверка: старый снимок без use с хешем отключённой должен отклоняться с HardStop'
+            Check ($null -eq $modResult.OldKitNoSha.Item -and [bool]$modResult.OldKitNoSha.HardStop) 'модульная проверка: kitProcessings без loadedSha256 должен отклоняться с HardStop'
+            Check ($null -eq $modResult.OldKitDis.Item -and [bool]$modResult.OldKitDis.HardStop) 'модульная проверка: kitProcessings с registeredCard.use=Отключена должен отклоняться с HardStop'
+            Check ($null -ne $modResult.OldKitAct.Item -and [string]$modResult.OldKitAct.Item.hash -eq $activeHash -and -not [bool]$modResult.OldKitAct.HardStop) 'модульная проверка: kitProcessings с валидным loadedSha256 и registeredCard.use=Используется должен подтверждать карточку'
         }
     }
 )

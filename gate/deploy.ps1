@@ -3261,6 +3261,7 @@ function Resolve-CheckedProcessingCard {
         param($CandidateItem)
         if ($null -eq $Verdict -or -not $TempRef -or $null -eq $CandidateItem) { return $false }
         $itemSha = ([string](Get-JsonValue $CandidateItem 'hash' '')).Replace('-', '').ToLowerInvariant()
+        if ($itemSha -notmatch '^[0-9a-f]{64}$') { return $false }
         foreach ($kp in @(Get-JsonValue $Verdict 'kitProcessings' @() | Where-Object { $_ })) {
             if ([string](Get-JsonValue $kp 'objectName' '') -cne $ObjName) { continue }
             if (-not [bool](Get-JsonValue $kp 'loaded' $false)) { continue }
@@ -3268,11 +3269,12 @@ function Resolve-CheckedProcessingCard {
             if (-not $kpRef) { $kpRef = [string](Get-JsonValue $kp 'ref' '') }
             if ($kpRef -ine $TempRef) { continue }
             $kpSha = ([string](Get-JsonValue $kp 'loadedSha256' '')).Replace('-', '').ToLowerInvariant()
-            if ($kpSha -and $itemSha -and $kpSha -ne $itemSha) { continue }
+            if ($kpSha -notmatch '^[0-9a-f]{64}$' -or $kpSha -ne $itemSha) { continue }
             $regCardRaw = [string](Get-JsonValue $kp 'registeredCard' '')
             if ($regCardRaw) {
                 try {
                     $regCard = ConvertFrom-Json -InputObject $regCardRaw
+                    if ([bool](Get-JsonValue $regCard 'deleted' $false)) { continue }
                     if ([string](Get-JsonValue $regCard 'use' '') -eq 'Отключена') { continue }
                 } catch { continue }
             }
@@ -3284,33 +3286,33 @@ function Resolve-CheckedProcessingCard {
     if ($null -ne $checkedCards -and $TempRef) {
         $card = Get-JsonValue $checkedCards $TempRef $null
         if ($null -eq $card -or [string](Get-JsonValue $card 'name' '') -cne $ObjName) {
-            return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName) }
+            return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = $false }
         }
         $cardUse = [string](Get-JsonValue $card 'use' '')
         if ($cardUse) {
             if ($cardUse -eq 'Отключена' -and ($null -eq $NowItem -or (Test-ProcessingCardActive $NowItem))) {
-                return [pscustomobject]@{ Item = $null; Reason = ("{0}: карточка была отключена во время прогона" -f $ObjName) }
+                return [pscustomobject]@{ Item = $null; Reason = ("{0}: карточка была отключена во время прогона" -f $ObjName); HardStop = $true }
             }
-            return [pscustomobject]@{ Item = $card; Reason = '' }
+            return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
         $sameNameCards = @($checkedCards.PSObject.Properties | Where-Object { [string](Get-JsonValue $_.Value 'name' '') -ceq $ObjName })
         if ($sameNameCards.Count -le 1) {
-            return [pscustomobject]@{ Item = $card; Reason = '' }
+            return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
         $distinctHashes = @($sameNameCards | ForEach-Object { [string](Get-JsonValue $_.Value 'hash' '') } | Where-Object { $_ } | Sort-Object -Unique)
         $anyEmptyHash = @($sameNameCards | Where-Object { -not [string](Get-JsonValue $_.Value 'hash' '') }).Count -gt 0
         if (-not $anyEmptyHash -and $distinctHashes.Count -eq 1) {
-            return [pscustomobject]@{ Item = $card; Reason = '' }
+            return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
         if (& $testKitProof $card) {
-            return [pscustomobject]@{ Item = $card; Reason = '' }
+            return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
-        return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона несколько карточек без признака публикации — повтори прогон актуальным гейтом" -f $ObjName) }
+        return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона несколько карточек без признака публикации — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
     }
 
     $thenItem = if ($null -ne $checkedProc) { Get-JsonValue $checkedProc $ObjName $null } else { $null }
     if ($null -eq $thenItem) {
-        return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName) }
+        return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = $false }
     }
     $sameTemp = @(if ($null -ne $TempExport) { $TempExport.Items | Where-Object { $_.ObjName -eq $ObjName } })
     if ($sameTemp.Count -gt 1) {
@@ -3318,11 +3320,11 @@ function Resolve-CheckedProcessingCard {
         $anyEmptyTempHash = @($sameTemp | Where-Object { -not [string]$_.Hash }).Count -gt 0
         if ($anyEmptyTempHash -or $distinctTempHashes.Count -gt 1) {
             if (-not (& $testKitProof $thenItem)) {
-                return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName) }
+                return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
             }
         }
     }
-    return [pscustomobject]@{ Item = $thenItem; Reason = '' }
+    return [pscustomobject]@{ Item = $thenItem; Reason = ''; HardStop = $false }
 }
 
 function Get-ActionProcessingProblems {
@@ -11221,6 +11223,7 @@ else {
             $checkedExt = Get-JsonValue $checked 'extensions' $null
             $fromSelfCheck = [bool](Get-JsonValue $checked 'fromSelfCheck' $false)
             $mismatch = New-Object System.Collections.Generic.List[string]
+            $hardStopMismatch = $false
             $unconfirmed = New-Object System.Collections.Generic.List[string]
             $checkedBase = [string](Get-JsonValue $checked 'base' '')
             if ($checkedBase -and $script:TempBase -and $checkedBase -ine $script:TempBase -and $checkedBase -notlike ('*\' + $script:TempBase)) {
@@ -11254,14 +11257,18 @@ else {
                     }
                 }
                 $resolved = Resolve-CheckedProcessingCard -Checked $checked -Verdict $lastVerdict -TempExport $tempProcExport -ObjName ([string]$checkProc.ObjName) -TempRef $tempRef -NowItem $(if ($nowItem.Count -gt 0) { $nowItem[0] } else { $null })
-                if ($null -eq $resolved.Item) { $mismatch.Add($resolved.Reason); continue }
+                if ($null -eq $resolved.Item) {
+                    $mismatch.Add($resolved.Reason)
+                    if ([bool]$resolved.HardStop) { $hardStopMismatch = $true }
+                    continue
+                }
                 if ($nowItem.Count -eq 0 -or -not [string]$nowItem[0].Hash) { $unconfirmed.Add([string]$checkProc.ObjName); continue }
                 if ([string]$nowItem[0].Hash -ne [string](Get-JsonValue $resolved.Item 'hash' '')) { $mismatch.Add(("{0}: в temp не та обработка, что проверял прогон" -f $checkProc.ObjName)) }
             }
             if ($mismatch.Count -gt 0) {
                 $gateRisks.Add(("состав расходится с проверенным прогоном {0}: {1}" -f $lastRun.Name, ($mismatch -join '; ')))
                 foreach ($line in $mismatch) { Write-Line ('  ' + $line) 'Yellow' }
-                if ($lastVerdict.PSObject.Properties['checkedExtensionNames']) {
+                if ($hardStopMismatch -or $lastVerdict.PSObject.Properties['checkedExtensionNames']) {
                     throw 'Изменился проверенный комплект. Для выпуска нужен полный прогон актуального состава.'
                 }
             }
