@@ -2650,12 +2650,13 @@ function Get-MaskedSnapshotLine {
 # ** Хлебников С.Ю. 20261223 Постоянная часть ключа связывает снимки и при переходе со старого формата.
 function Get-SelfCheckSnapshotIndex {
     param($Snapshots, $Invalid)
-    $index = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::Ordinal)
+    # Внутри одного замера совпадение имён остаётся ошибкой. Регистр версии проверяем отдельно.
+    $index = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::OrdinalIgnoreCase)
     if ($null -eq $Snapshots) { return $index }
     foreach ($wireKey in @($Snapshots.Keys)) {
         $key = [string]$wireKey
         $version = ''
-        if ($key -cmatch '^((?:движения|печать|обмен)\|.+)\|v=([^|]*)$') {
+        if ($key -match '^((?:движения|печать|обмен)\|.+)\|v=([^|]*)$') {
             $key = $Matches[1]
             $version = $Matches[2]
             # Ошибка чтения, правка в ходе операции либо испорченная метка. Старые версии были в Base64.
@@ -2844,7 +2845,7 @@ function Assert-AcceptedSnapshotVersions {
         }
     }
     $invalid = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-    $versioned = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $versioned = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     # Отсутствие версии проверяем и относительно эталона на момент прогона, и относительно текущего.
     # Старые метки сбоя не мешают вручную заменить испорченный эталон исправным после повторной проверки.
     foreach ($directory in @($Baseline, (Join-Path $RunPath 'before-selfcheck'), (Join-Path $RunPath 'reference'))) {
@@ -11265,6 +11266,8 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
             Save-SelfCheckReference -Records $before.Records -Label 'before' -Fingerprint $before.Fingerprint -Snapshots $before.Snapshots -Exchange $before.Exchange
             Save-SelfCheckLastState -Fingerprint $before.Fingerprint -Parts $before.FingerprintParts
         }
+        # Прежние записи после полного замера могли устареть даже при том же составе.
+        # После отката их можно вернуть, но для пропуска замера прежний отпечаток уже небезопасен.
         else { Save-SelfCheckLastState -Fingerprint '' }
         # ** Хлебников С.Ю. 20261223 конец
         $beforeMetrics = $before.Metrics
@@ -12012,7 +12015,9 @@ else { Set-PhaseState 'dumps' 'skipped' }
 
 # ** Хлебников С.Ю. 20261223 При полном «до» сравниваем с фактическим входом, не подменяя файлы эталона.
 # При продолжении прогона Restore-Phase переносит selfcheck-before* и статус этого шага.
-$beforeUnreliable = @($script:Steps | Where-Object { $_.name -eq 'Самопроверка до загрузки' -and $_.status -ne 'OK' }).Count -gt 0
+$beforeResults = @($script:Steps | Where-Object { $_.name -eq 'Самопроверка до загрузки' })
+$beforeMissing = $kitItems.Count -gt 0 -and -not $selfCheckOff -and $beforeResults.Count -ne 1
+$beforeUnreliable = $beforeMissing -or @($beforeResults | Where-Object { $_.status -ne 'OK' }).Count -gt 0
 $snapshotSource = $selfCheckSnapshotsFile
 $recordSource = $selfCheckReferenceFile
 # При State = same файл записей пуст. При полном замере он является источником даже без снимков.
@@ -12060,7 +12065,7 @@ $script:StepPhase = 'selfcheck'
 $selfCheckState = 'done'
 if (Restore-Phase 'selfcheck') {
     $selfCheckState = ''
-    if ($beforeFilesInvalid -or ($script:RunState.afterStamp -and $script:RunState.afterStamp -cne (Get-SelfCheckSampleStamp $RunDir 'after'))) {
+    if ($beforeMissing -or $beforeFilesInvalid -or ($script:RunState.afterStamp -and $script:RunState.afterStamp -cne (Get-SelfCheckSampleStamp $RunDir 'after'))) {
         Add-StepResult -Name 'Проверка файлов самопроверки' -Status 'WARN' -Detail 'Файлы полного замера утрачены или изменены. Нужен новый замер.'
     }
 }

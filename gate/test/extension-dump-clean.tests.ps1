@@ -284,6 +284,17 @@
         $missing = Compare-SelfCheckSnapshots -Current $reorderedCurrent -ReferenceFile $refVerFile -DiffPath ''
         Check ($missing.Invalid.Count -eq 1) 'потеря имевшейся версии должна останавливать обновление эталона'
 
+        $formKey = 'печать|Документ.Вид|Печать|Макет|11111111-2222-3333-4444-555555555555'
+        $otherForms = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::Ordinal)
+        $otherForms[$formKey] = @('Первый')
+        $otherForms[$formKey.Replace('Макет', 'Другой')] = @('Второй')
+        $otherForms[$formKey.Replace('Печать', 'Акт')] = @('Третий')
+        $separate = Compare-SelfCheckSnapshots -Current $otherForms -ReferenceFile $refCaseFile -DiffPath ''
+        Check ($separate.Added.Count -eq 3 -and $separate.Invalid.Count -eq 0) 'различные команды и макеты нельзя объединять'
+        $otherForms[$formKey.Replace('Макет', 'МАКЕТ')] = @('Четвёртый')
+        $collision = Compare-SelfCheckSnapshots -Current $otherForms -ReferenceFile $refCaseFile -DiffPath ''
+        Check ($collision.Invalid.Count -eq 1) 'неоднозначное совпадение имён в одном замере должно блокировать положительный результат'
+
         $pieceFile = Join-Path $sb 'piece-case.txt'
         $pieceLines = @(
             '@@journal'
@@ -394,7 +405,7 @@ foreach ($mode in @('kit', 'asis')) {
 # ** Хлебников С.Ю. 20261223 конец
 
 # ** Хлебников С.Ю. 20261223 Равенство новой пары не должно скрывать уже случившееся расхождение.
-foreach ($sourceCase in @('changed', 'error')) {
+foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted')) {
     @{
         Name = "gate-snapshot-version-before-$sourceCase"
         Text = 'проверка до загрузки сохраняет прошлый эталон при расхождении или нестабильном входе'
@@ -413,8 +424,10 @@ foreach ($sourceCase in @('changed', 'error')) {
             $afterTasks = New-ExchangeTasks ''
             $beforeKey = if ($Name.EndsWith('-error')) { $key + '|v=!error' } else { $key + '|v=0000000000000002' }
             $body = if ($Name.EndsWith('-error')) { 'Количество=1' } else { 'Количество=9' }
+            if ($Name.EndsWith('-casing')) { $beforeKey = $beforeKey.Replace('Макет', 'МАКЕТ') }
             $beforeTasks[1].snapshots = @{ $beforeKey = $body }
-            $afterTasks[1].snapshots = @{ ($key + '|v=0000000000000002') = $body }
+            $afterKey = if ($Name.EndsWith('-casing')) { $beforeKey } else { $key + '|v=0000000000000002' }
+            $afterTasks[1].snapshots = @{ $afterKey = $body }
             $fake = @{ selfcheck = @(@{ tasks = $beforeTasks }, @{ tasks = $afterTasks; fingerprint = 'после' }) }
             $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
             Check-Common $r
@@ -422,8 +435,22 @@ foreach ($sourceCase in @('changed', 'error')) {
             Check-Step $r 'Самопроверка до загрузки' 'WARN'
             Check ([IO.File]::ReadAllText($reference, $utf8) -ceq $original) 'перезаписан снимок исходного состояния'
             Check ([IO.File]::ReadAllText($norm, $utf8).Trim() -ceq '[ОК] эталон') 'перезаписан эталон самопроверки'
-            if ($Name.EndsWith('-changed')) {
+            if ($Name.EndsWith('-changed') -or $Name.EndsWith('-casing')) {
                 Check (Test-Path -LiteralPath (Join-Path $r.RunDir 'selfcheck-before.snapshots.diff.txt')) 'не сохранена разница исходного состояния'
+            }
+            if ($Name.EndsWith('-interrupted')) {
+                Rename-Item -LiteralPath (Join-Path $r.RunDir 'verdict.json') -NewName 'interrupted.json'
+                $steps = Join-Path $r.RunDir 'steps.jsonl'
+                $remaining = @([IO.File]::ReadAllLines($steps, $utf8) | Where-Object { ($_ | ConvertFrom-Json).name -ne 'Самопроверка до загрузки' })
+                [IO.File]::WriteAllLines($steps, [string[]]$remaining, $utf8Bom)
+                Reset-FakeState $sb
+                $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $afterTasks; fingerprint = 'повтор' })
+                }
+                Check-Common $repeat
+                Check-Verdict $repeat 'YELLOW' 2
+                Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
+                Check ([IO.File]::ReadAllText($reference, $utf8) -ceq $original) 'при потере предупреждения нельзя обновлять эталон'
             }
         }
     }
