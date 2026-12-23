@@ -508,6 +508,21 @@
                 Check ($out5c -match 'отключена или помечена на удаление после прогона' -and $out5c -match 'Изменился проверенный комплект') 'сценарий 5в: нет ожидаемого сообщения об отключении после прогона'
                 $prodCard5c = @($r5c.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refActive })
                 Check ($prodCard5c.Count -eq 1 -and [string]$prodCard5c[0].content -ceq 'prod-old') 'сценарий 5в: рабочая карточка не должна была перезаписаться'
+
+                # Сценарий 5г: старый снимок одной карточки без checkedExtensionNames — после прогона A отключена и добавлен новый действующий дубль B -> обязательная остановка даже при согласии с риском.
+                $checkedSingleOld = [IO.File]::ReadAllText($snapFileSingle, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                $checkedSingleOld.processingCards.$refActive.PSObject.Properties.Remove('use')
+                $tempNewActiveDup = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '2.1'; kind = 'Дополнительный отчет'; content = 'tampered-new-duplicate'; deleted = $false; use = 'Используется'; ref = $refActiveChanged }
+                $sb5d = New-Sandbox ($Name + '-s5d') -Config $deployConfig
+                & $writeVerdict $sb5d $checkedSingleOld @() $false
+                $com5d = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($tempTurnedOff, $tempNewActiveDup) -ProdProcessings @($prodActiveSameRef)
+                $com5d.useRegistrationReceipt = $true
+                $r5d = Invoke-Script -Sandbox $sb5d -Script 'deploy.ps1' -Com $com5d -Fake $deployFake -Answers ($deployAnswers + @($deployRiskAnswer))
+                $out5d = $r5d.Output -join "`n"
+                Check ($r5d.ExitCode -ne 0) 'сценарий 5г: появление нового действующего дубля после старого снимка одной карточки обязано останавливать выкладку'
+                Check ($out5d -match 'прогон эту обработку не проверял' -and $out5d -match 'Изменился проверенный комплект') 'сценарий 5г: нет ожидаемого сообщения о непроверенной обработке'
+                $prodCard5d = @($r5d.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refActive })
+                Check ($prodCard5d.Count -eq 1 -and [string]$prodCard5d[0].content -ceq 'prod-old') 'сценарий 5г: рабочая карточка не должна была перезаписаться'
             }
 
             # Сценарий 6а: старый снимок без use, где processings содержит хеш ОТКЛЮЧЁННОЙ карточки + перестановка статусов -> fail-closed.
@@ -616,12 +631,14 @@
             # Модульная проверка общей функции Resolve-CheckedProcessingCard (PSCustomObject, как из ConvertFrom-Json).
             $module = New-ContractDeployModule
             $modResult = & $module {
-                param($CheckedNew, $CheckedOld, $RefDisabled, $RefActive, $DisabledHash, $ActiveHash)
+                param($CheckedNew, $CheckedOld, $RefDisabled, $RefActive, $RefNewDup, $DisabledHash, $ActiveHash)
                 $toObj = { param($Data) (ConvertTo-Json -InputObject $Data -Depth 8) | ConvertFrom-Json }
                 $nowAct = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefActive; Use = 'Используется'; Deleted = $false; Hash = $ActiveHash }
                 $nowActTampered = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefActive; Use = 'Используется'; Deleted = $false; Hash = '00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00' }
+                $nowNewDup = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefNewDup; Use = 'Используется'; Deleted = $false; Hash = $nowActTampered.Hash }
                 $nowActSameAsDis = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefActive; Use = 'Используется'; Deleted = $false; Hash = $DisabledHash }
                 $nowDisSwapped = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefDisabled; Use = 'Используется'; Deleted = $false; Hash = $DisabledHash }
+                $checkedSingleMod = & $toObj @{ ok = $true; processingCards = @{ $RefActive = @{ name = 'ОтчётЦен'; version = '2.0'; hash = $ActiveHash } }; processings = @{ 'ОтчётЦен' = @{ version = '2.0'; hash = $ActiveHash } } }
                 $checkedNoCards = & $toObj @{ ok = $true; processings = @{ 'ОтчётЦен' = @{ version = '1.0'; hash = $DisabledHash } } }
                 $vEmpty = & $toObj @{ kitProcessings = @() }
                 $vNoSha = & $toObj @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefActive }) }
@@ -638,8 +655,9 @@
                 $rNoCardsTamper = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowActTampered) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowActTampered
                 $rNoCardsSameHashTamper = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowActSameAsDis) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowActSameAsDis
                 $rNoCardsSingleContradict = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
-                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitNoSha = $rOldKitNoSha; OldKitDis = $rOldKitDisabled; OldKitAct = $rOldKitActive; OldKitTamper = $rOldKitTamper; NoCardsAct = $rNoCardsAct; NoCardsSwap = $rNoCardsSwap; NoCardsTamper = $rNoCardsTamper; NoCardsSameHashTamper = $rNoCardsSameHashTamper; NoCardsSingleContradict = $rNoCardsSingleContradict }
-            } $checked1 $checkedNoUseDisabled $refDisabled $refActive $disabledHash $activeHash
+                $rSingleNewDup = Resolve-CheckedProcessingCard -Checked $checkedSingleMod -Verdict $vEmpty -TempExport @{ Items = @($nowAct, $nowNewDup) } -ObjName 'ОтчётЦен' -TempRef $RefNewDup -NowItem $nowNewDup
+                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitNoSha = $rOldKitNoSha; OldKitDis = $rOldKitDisabled; OldKitAct = $rOldKitActive; OldKitTamper = $rOldKitTamper; NoCardsAct = $rNoCardsAct; NoCardsSwap = $rNoCardsSwap; NoCardsTamper = $rNoCardsTamper; NoCardsSameHashTamper = $rNoCardsSameHashTamper; NoCardsSingleContradict = $rNoCardsSingleContradict; SingleNewDup = $rSingleNewDup }
+            } $checked1 $checkedNoUseDisabled $refDisabled $refActive $refActiveChanged $disabledHash $activeHash
             Check ($null -eq $modResult.NewDis.Item -and [bool]$modResult.NewDis.HardStop -and $modResult.NewDis.Reason -match 'отключена') 'модульная проверка: use=Отключена должна отклоняться с HardStop'
             Check ($null -eq $modResult.OldDis.Item -and [bool]$modResult.OldDis.HardStop -and $modResult.OldDis.Reason -match 'несколько карточек без признака публикации') 'модульная проверка: старый снимок без use с хешем отключённой должен отклоняться с HardStop'
             Check ($null -eq $modResult.OldKitNoSha.Item -and [bool]$modResult.OldKitNoSha.HardStop) 'модульная проверка: kitProcessings без loadedSha256 должен отклоняться с HardStop'
@@ -651,6 +669,7 @@
             Check ($null -eq $modResult.NoCardsTamper.Item -and [bool]$modResult.NoCardsTamper.HardStop) 'модульная проверка: без processingCards изменённый файл действующей карточки должен отклоняться с HardStop'
             Check ($null -eq $modResult.NoCardsSameHashTamper.Item -and [bool]$modResult.NoCardsSameHashTamper.HardStop -and $modResult.NoCardsSameHashTamper.Reason -match 'в temp не та обработка') 'модульная проверка: без processingCards совпадение текущих хешей дублей не должно обходить kitProcessings'
             Check ($null -eq $modResult.NoCardsSingleContradict.Item -and [bool]$modResult.NoCardsSingleContradict.HardStop -and $modResult.NoCardsSingleContradict.Reason -match 'в temp не та обработка') 'модульная проверка: без processingCards противоречие единственной карточки с kitProcessings должно отклоняться с HardStop'
+            Check ($null -eq $modResult.SingleNewDup.Item -and [bool]$modResult.SingleNewDup.HardStop -and $modResult.SingleNewDup.Reason -match 'прогон эту обработку не проверял') 'модульная проверка: новый действующий дубль после снимка одной карточки должен отклоняться с HardStop'
         }
     }
 )

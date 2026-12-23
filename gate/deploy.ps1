@@ -3256,6 +3256,7 @@ function Resolve-CheckedProcessingCard {
     param($Checked, $Verdict, $TempExport, [string]$ObjName, [string]$TempRef, $NowItem = $null)
     $checkedCards = Get-JsonValue $Checked 'processingCards' $null
     $checkedProc = Get-JsonValue $Checked 'processings' $null
+    $sameTemp = @(if ($null -ne $TempExport) { $TempExport.Items | Where-Object { $_.ObjName -eq $ObjName } })
 
     $verifiedKitEntries = @(
         if ($null -ne $Verdict) {
@@ -3301,6 +3302,7 @@ function Resolve-CheckedProcessingCard {
 
     if ($null -ne $checkedCards -and $TempRef) {
         $sameNameCards = @($checkedCards.PSObject.Properties | Where-Object { [string](Get-JsonValue $_.Value 'name' '') -eq $ObjName })
+        $hasDuplicates = ($sameNameCards.Count -gt 1 -or $sameTemp.Count -gt 1)
         $distinctHashes = @($sameNameCards | ForEach-Object { ([string](Get-JsonValue $_.Value 'hash' '')).Replace('-', '').ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique)
         $anyEmptyHash = @($sameNameCards | Where-Object { -not [string](Get-JsonValue $_.Value 'hash' '') }).Count -gt 0
         $anyMissingUse = @($sameNameCards | Where-Object { -not [string](Get-JsonValue $_.Value 'use' '') }).Count -gt 0
@@ -3310,7 +3312,7 @@ function Resolve-CheckedProcessingCard {
             if ($legacyAmbiguous) {
                 return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона несколько карточек без признака публикации — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
             }
-            return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = ($sameNameCards.Count -gt 1 -or ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem))) }
+            return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = ($sameNameCards.Count -ge 1 -or $sameTemp.Count -gt 1 -or $hasVerifiedKitEntry -or ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem))) }
         }
         $cardUse = [string](Get-JsonValue $card 'use' '')
         if ($cardUse) {
@@ -3324,12 +3326,15 @@ function Resolve-CheckedProcessingCard {
         $cardSha = ([string](Get-JsonValue $card 'hash' '')).Replace('-', '').ToLowerInvariant()
         $nowSha = if ($null -ne $NowItem) { ([string](Get-JsonValue $NowItem 'Hash' '')).Replace('-', '').ToLowerInvariant() } else { '' }
         if ($cardUse) {
-            if ($sameNameCards.Count -gt 1 -and $nowSha -and $cardSha -and $nowSha -ne $cardSha) {
+            if (($hasDuplicates -or $hasVerifiedKitEntry) -and (-not $nowSha -or -not $cardSha -or $nowSha -ne $cardSha -or ($hasVerifiedKitEntry -and -not (& $testKitProof $NowItem)))) {
                 return [pscustomobject]@{ Item = $null; Reason = ("{0}: в temp не та обработка, что проверял прогон" -f $ObjName); HardStop = $true }
             }
             return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
         if ($sameNameCards.Count -le 1) {
+            if (($hasDuplicates -or $hasVerifiedKitEntry) -and (-not $nowSha -or -not $cardSha -or $nowSha -ne $cardSha -or ($hasVerifiedKitEntry -and -not (& $testKitProof $NowItem)))) {
+                return [pscustomobject]@{ Item = $null; Reason = ("{0}: в temp не та обработка, что проверял прогон" -f $ObjName); HardStop = $true }
+            }
             return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
         if (-not $anyEmptyHash -and $distinctHashes.Count -eq 1) {
@@ -3347,14 +3352,13 @@ function Resolve-CheckedProcessingCard {
         return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона несколько карточек без признака публикации — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
     }
 
-    $sameTemp = @(if ($null -ne $TempExport) { $TempExport.Items | Where-Object { $_.ObjName -eq $ObjName } })
     $tempAmbiguous = ($sameTemp.Count -gt 1)
     $thenItem = if ($null -ne $checkedProc) { Get-JsonValue $checkedProc $ObjName $null } else { $null }
     if ($null -eq $thenItem) {
         if ($tempAmbiguous) {
             return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
         }
-        return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem)) }
+        return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = ($hasVerifiedKitEntry -or ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem))) }
     }
     if ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem)) {
         return [pscustomobject]@{ Item = $null; Reason = ("{0}: карточка отключена или помечена на удаление после прогона" -f $ObjName); HardStop = $true }
