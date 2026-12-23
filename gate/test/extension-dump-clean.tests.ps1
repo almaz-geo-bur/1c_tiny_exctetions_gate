@@ -469,7 +469,7 @@ foreach ($mode in @('kit', 'asis')) {
 # ** Хлебников С.Ю. 20261223 конец
 
 # ** Хлебников С.Ю. 20261223 Равенство новой пары не должно скрывать уже случившееся расхождение.
-foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted', 'accepted')) {
+foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted', 'accepted', 'lost')) {
     @{
         Name = "gate-snapshot-version-before-$sourceCase"
         Text = 'проверка до загрузки сохраняет прошлый эталон при расхождении или нестабильном входе'
@@ -493,10 +493,24 @@ foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted', 'accepted
             $afterKey = if ($Name.EndsWith('-casing')) { $beforeKey } else { $key + '|v=0000000000000002' }
             $afterTasks[1].snapshots = @{ $afterKey = $body }
             $fake = @{ selfcheck = @(@{ tasks = $beforeTasks }, @{ tasks = $afterTasks; fingerprint = 'после' }) }
+            if ($Name.EndsWith('-lost')) {
+                $file = Join-Path $sb 'run.ps1'
+                $code = [IO.File]::ReadAllText($file, $utf8)
+                $where = $code.IndexOf('$beforeCheck = Compare-SelfCheckSnapshots')
+                Check ($where -ge 0) 'не найдено место сверки старого эталона'
+                $alter = 'Rename-Item -LiteralPath $selfCheckSnapshotsFile -NewName "lost.txt"'
+                [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+            }
             $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
             Check-Common $r
             Check-Verdict $r 'YELLOW' 2
             Check-Step $r 'Самопроверка до загрузки' 'WARN'
+            if ($Name.EndsWith('-lost')) {
+                Check (-not (Test-Path -LiteralPath $reference)) 'изменённый снимок стал эталоном при утрате прежнего'
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+                Check ($LASTEXITCODE -ne 0) 'после потери исходного снимка разрешено ручное принятие'
+                return
+            }
             Check ([IO.File]::ReadAllText($reference, $utf8) -ceq $original) 'перезаписан снимок исходного состояния'
             Check ([IO.File]::ReadAllText($norm, $utf8).Trim() -ceq '[ОК] эталон') 'перезаписан эталон самопроверки'
             if ($Name.EndsWith('-accepted')) {
@@ -542,7 +556,7 @@ foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted', 'accepted
 # ** Хлебников С.Ю. 20261223 конец
 
 # ** Хлебников С.Ю. 20261223 Возврат ошибки сверяем с полным «до» и при отсутствии снимков.
-foreach ($mode in @('fresh', 'cached', 'unstamped', 'interrupted', 'lost')) {
+foreach ($mode in @('fresh', 'cached', 'unstamped', 'interrupted', 'lost', 'reset')) {
     @{
         Name = "gate-snapshot-version-records-$mode"
         Text = 'выбор эталона записей при нуле снимков зависит от факта полного замера и сохраняется в продолжении'
@@ -593,11 +607,15 @@ foreach ($mode in @('fresh', 'cached', 'unstamped', 'interrupted', 'lost')) {
             Check-Verdict $r 'RED' 1
             Check-Step $r 'Самопроверка после загрузки' 'FAIL'
             Check ([IO.File]::ReadAllText($norm, $utf8) -ceq $oldRecord -and [IO.File]::ReadAllText($reference, $utf8) -ceq $oldSnapshot) 'исходный эталон сдвинулся при возврате ошибки'
-            if ($Name -match '-(interrupted|lost)$') {
+            if ($Name -match '-(interrupted|lost|reset)$') {
                 Rename-Item -LiteralPath (Join-Path $r.RunDir 'verdict.json') -NewName 'interrupted.json'
                 $resume = Join-Path $r.RunDir 'resume.json'
                 $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
-                $state.PSObject.Properties.Remove('fullBefore')
+                if ($Name.EndsWith('-reset')) {
+                    $state.fullBefore = $false
+                    $state.beforeStamp = ''
+                }
+                else { $state.PSObject.Properties.Remove('fullBefore') }
                 if ($Name.EndsWith('-lost')) {
                     $state.PSObject.Properties.Remove('beforeStamp')
                     $state.PSObject.Properties.Remove('afterStamp')
@@ -608,7 +626,7 @@ foreach ($mode in @('fresh', 'cached', 'unstamped', 'interrupted', 'lost')) {
             $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -OnNotGreen Keep' -Fake @{
                 selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $errorTasks; fingerprint = 'повтор' })
             }
-            if ($Name -match '-(interrupted|lost)$') {
+            if ($Name -match '-(interrupted|lost|reset)$') {
                 Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'сведения полного замера') 'утрачен признак полного замера, продолжение нужно запретить'
                 Check ([IO.File]::ReadAllText($norm, $utf8) -ceq $oldRecord -and [IO.File]::ReadAllText($reference, $utf8) -ceq $oldSnapshot) 'исходный эталон изменился'
                 return
@@ -1297,7 +1315,7 @@ foreach ($fault in @('truncated','missingcounts')) {
         Check ($info.Contains('sampleStamp=' + $r.Verdict.sampleStamps.afterStamp)) 'повторно вычислена сумма уже неполного эталона'
     }
 }
-foreach ($point in @('before', 'after', 'return', 'version')) {
+foreach ($point in @('before', 'after', 'return', 'version', 'compare', 'asis')) {
     @{
         Name = "gate-snapshot-version-stamp-$point"
         Text = 'Сравнение с полным замером при потере файла сразу после записи и при возврате объекта в выборку'
@@ -1314,6 +1332,7 @@ foreach ($point in @('before', 'after', 'return', 'version')) {
             $after = New-ExchangeTasks ''
             $after[1].snapshots = @{ 'движения|Б|22222222-2222-3333-4444-555555555555|v=0000000000000002' = 'Количество=2' }
             $version = $Name.EndsWith('-version')
+            $asIs = $Name.EndsWith('-asis')
             if ($version -or $Name.EndsWith('-return')) {
                 # Другой общий объект даёт подтверждаемое замечание, объект Б виден только в полном «до».
                 $before[1].snapshots['печать|Образец|Команда|Макет|eeeeeeee-2222-3333-4444-555555555555'] = 'Строка=1'
@@ -1323,20 +1342,38 @@ foreach ($point in @('before', 'after', 'return', 'version')) {
                 $label = $Name.Split('-')[-1]
                 $file = Join-Path $sb 'run.ps1'
                 $code = [IO.File]::ReadAllText($file, $utf8)
-                $where = $code.IndexOf('$' + $label + " = Invoke-SelfCheck -Label '$label'")
-                Check ($where -ge 0) 'не найдено место вызова замера'
-                $where = $code.IndexOf([Environment]::NewLine, $where)
-                $alter = 'Rename-Item -LiteralPath (Join-Path $RunDir "selfcheck-' + $label + '.snapshots.txt") -NewName "lost.txt"'
-                [IO.File]::WriteAllText($file, $code.Insert($where, [Environment]::NewLine + $alter), $utf8Bom)
+                if ($label -in @('compare', 'asis')) {
+                    $where = $code.IndexOf('$snapshotComparison = Compare-SelfCheckSnapshots -Current $after.Snapshots')
+                    $alter = 'Rename-Item -LiteralPath $snapshotSource -NewName "lost.txt"'
+                }
+                else {
+                    $where = $code.IndexOf('$' + $label + " = Invoke-SelfCheck -Label '$label'")
+                    $where = $code.IndexOf([Environment]::NewLine, $where)
+                    $alter = 'Rename-Item -LiteralPath (Join-Path $RunDir "selfcheck-' + $label + '.snapshots.txt") -NewName "lost.txt"'
+                }
+                Check ($where -ge 0) 'не найдено место имитации потери файла'
+                [IO.File]::WriteAllText($file, $code.Insert($where, [Environment]::NewLine + $alter + [Environment]::NewLine), $utf8Bom)
             }
-            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
-                selfcheck = @(@{ tasks = $before }, @{ tasks = $after; fingerprint = 'после' })
+            if ($asIs) {
+                $after[1].snapshots = @{ 'движения|А|11111111-2222-3333-4444-555555555555|v=0000000000000002' = 'Количество=2' }
+                $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                    selfcheck = @(@{ tasks = $after; fingerprint = 'после' })
+                }
+            }
+            else {
+                $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+                    selfcheck = @(@{ tasks = $before }, @{ tasks = $after; fingerprint = 'после' })
+                }
             }
             Check-Common $r
             Check-Verdict $r 'YELLOW' 2
             if (-not $version -and -not $Name.EndsWith('-return')) {
                 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
                 Check ($LASTEXITCODE -ne 0) 'принят замер с потерянным файлом'
+                if ($asIs) {
+                    Check (-not (Test-Path -LiteralPath $ref)) 'изменённый снимок стал эталоном при утрате прежнего'
+                    return
+                }
                 Check ((Test-Path -LiteralPath $ref) -and [IO.File]::ReadAllText($ref, $utf8).Contains('движения|А|11111111-2222-3333-4444-555555555555')) 'эталон изменился после потери файла'
                 return
             }

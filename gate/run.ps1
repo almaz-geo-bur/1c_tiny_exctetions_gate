@@ -2931,7 +2931,14 @@ function Test-SelfCheckStampRecord {
         $hasExchange = Test-Path -LiteralPath (Join-Path $saved 'selfcheck.exchange.txt') -PathType Leaf
         if (($State.exchangeBefore -eq 'baseline') -ne $hasExchange) { return $false }
     }
-    # До записи verdict.json проверяем собственную согласованность полного замера.
+    # При пропуске по отпечатку файл записей пуст, снимков и списка обменов этого замера нет.
+    # Сверяем и при обрыве, пока второй экземпляр сведений в verdict.json ещё не записан.
+    if (-not $State.fullBefore -and $State.beforeComplete) {
+        $norm = Join-Path $RunPath 'selfcheck-before.norm.txt'
+        if ((Test-Path -LiteralPath (Join-Path $RunPath 'selfcheck-before.snapshots.txt')) -or
+            (Test-Path -LiteralPath (Join-Path $RunPath 'selfcheck-before.exchange.txt')) -or
+            ((Test-Path -LiteralPath $norm -PathType Leaf) -and [IO.File]::ReadAllText($norm).Length)) { return $false }
+    }
     if ($null -eq $Verdict) { return $true }
     if ($null -eq $stamps -or $null -eq $stamps.Value) { return $false }
     foreach ($key in $keys) {
@@ -11441,6 +11448,7 @@ if ($null -ne $script:ResumeRun) { Invoke-ResumeBaseCheck }
 # Если база не менялась после прошлой самопроверки гейта, заново она не выполняется: эталон уже есть.
 $script:StepPhase = 'before'
 $cachedReferenceStamp = ''
+$originalSample = ''
 if (Restore-Phase 'before') {
     $cachedReferenceStamp = [string]$script:ResumeRun.State.referenceStamp
     # При ошибке копирования нельзя восстанавливать поверх действующего эталона более старый.
@@ -11464,6 +11472,7 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
             $known -notmatch '^[0-9a-f]{64}$' -or $known -ne (Get-Setting $referenceInfo 'fingerprint' '') -or
             (Get-Setting $lastInfo 'run' '') -ne (Get-Setting $referenceInfo 'run' '')) { $known = '' }
     }
+    $originalSample = Get-SelfCheckSampleStamp $baselineDir '' -DataOnly
     $before = Invoke-SelfCheck -Label 'before' -Known $known -Title $stepName
     $errorsBefore = @($before.Records | Where-Object { $_.StartsWith('[ОШИБКА]') }).Count
     $minutes = [int][Math]::Ceiling($before.Seconds / 60)
@@ -11489,6 +11498,10 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
             $before.Problems += 'После записи изменились файлы замера до загрузки.'
         }
         $beforeCheck = Compare-SelfCheckSnapshots -Current $before.Snapshots -ReferenceFile $selfCheckSnapshotsFile -DiffPath (Join-Path $RunDir 'selfcheck-before.snapshots.diff.txt')
+        if ($originalSample -cne (Get-SelfCheckSampleStamp $baselineDir '' -DataOnly)) {
+            $script:RunState.beforeComplete = $false
+            $before.Problems += 'Во время замера изменился исходный эталон. Нужен новый прогон.'
+        }
         if ($beforeCheck.Invalid.Count -gt 0) {
             $before.Problems += ('Версия входа не подтверждена для снимков: ' + (@($beforeCheck.Invalid | Select-Object -First 3) -join ', '))
         }
@@ -11501,6 +11514,7 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
         $saveBefore = -not $hasBeforeReference -and $before.Problems.Count -eq 0 -and $before.State -eq 'done'
         if ($saveBefore) {
             $saveBefore = Save-SelfCheckReference -Sample $before -Label 'before'
+            if ($saveBefore) { $originalSample = $before.SampleStamp }
             if (-not $saveBefore) {
                 $before.Problems += 'Не подтверждена запись эталона самопроверки.'
                 $script:RunState.beforeComplete = $false
@@ -11576,6 +11590,8 @@ elseif ($kitItems.Count -gt 0) {
     # При совпадении отпечатка подтверждаем именно те файлы, которые проверены до первого вызова 1С.
     $copyStamp = Get-SelfCheckSampleStamp $referenceSnapshotDir ''
     if ($copyStamp -cne $sourceStamp -or
+        ($script:RunState.fullBefore -and $script:RunState.beforeComplete -and $originalSample -and
+        $originalSample -cne (Get-SelfCheckSampleStamp $referenceSnapshotDir '' -DataOnly)) -or
         (-not $script:RunState.fullBefore -and $script:RunState.beforeComplete -and
         ($cachedReferenceStamp -cne $copyStamp -or -not (Test-SelfCheckStoredSample $referenceSnapshotDir -RequireStamp)))) {
         throw 'Исходный эталон изменился или скопирован не полностью. Загрузка не начата. Нужен новый прогон.'
@@ -12378,31 +12394,16 @@ elseif ($beforeFilesInvalid) {
     $selfCheckState = 'skipped'
 }
 else {
+    # Без комплекта отдельной копии нет, в том числе у старого эталона без сохранённой суммы.
+    if ($kitItems.Count -eq 0) { $originalSample = Get-SelfCheckSampleStamp $baselineDir '' -DataOnly }
     $after = Invoke-SelfCheck -Label 'after' -Known '' -Title $afterName -ExchangeSetFile $exchangeSetFile
     $minutes = [int][Math]::Ceiling($after.Seconds / 60)
 
-    if (-not (Test-SelfCheckStoredSample $sampleDirectory)) {
-        $after.Problems += 'Не совпадает состав или содержимое сохранённого эталона. Восстановите его файлы и повторите замер.'
-    }
-    # Между формированием списка обменов и сравнением может пройти несколько минут.
-    if ($kitItems.Count -gt 0 -and (-not (Test-SelfCheckReferenceCopy $referenceSnapshotDir $script:RunState.referenceStamp) -or
-        ($script:RunState.fullBefore -and $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')))) {
-        $after.Problems += 'Во время проверки изменился исходный замер. Нужен новый прогон.'
-    }
     if ($after.State -ne 'done' -and $after.State -ne 'incomplete') {
         $scFailDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code 'failed' -Counts @{ records = $after.Records.Count; problems = $after.Problems.Count }
         Add-StepResult -Name $afterName -Status 'FAIL' -Detail (Get-SelfCheckFailure $after) -Log $after.Journal -Seconds $after.Seconds -Diagnostic $scFailDiag
     }
     else {
-        # Для неполного журнала не выдаём подтверждение, в том числе для ручного принятия.
-        $afterComplete = $after.State -eq 'done' -and $after.Problems.Count -eq 0
-        if ($afterComplete) {
-            $script:RunState.afterStamp = $after.SampleStamp
-            if ($after.SampleStamp -cne (Get-SelfCheckSampleStamp $RunDir 'after')) {
-                $afterComplete = $false
-                $after.Problems += 'После записи изменились файлы замера после загрузки.'
-            }
-        }
         # Отпечаток разрешает пропустить следующий замер только вместе с обновлённым эталоном.
         Save-SelfCheckLastState -Fingerprint ''
         Update-ExtensionDumpHashes -Parts $after.FingerprintParts
@@ -12420,7 +12421,6 @@ else {
         }
 
         $tail = "записей {0}, ошибок всего {1}; {2} мин; журнал selfcheck-after.journal.txt" -f $after.Records.Count, $comparison.ErrorsTotal, $minutes
-        if ($after.Problems.Count -gt 0) { $tail += ('. Прогон неполный: ' + ($after.Problems -join ' | ')) }
 
         # Снимки шагов (сообщения обмена): тот же объект выгрузился по-другому - замечание (жёлтый).
         # Красным не делается: сообщение может измениться и по делу, решает человек, глядя на разницу.
@@ -12455,6 +12455,25 @@ else {
             Write-RunLog ("Снимки самопроверки: всего {0}, изменились {1}, новых {2}, пропало {3}" -f $snapshotComparison.Total, $snapshotChanged, $snapshotComparison.Added.Count, $snapshotComparison.Gone.Count)
         }
 
+        # Проверяем исходные файлы после последнего чтения для сравнения, до любого подтверждения.
+        if (-not (Test-SelfCheckStoredSample $sampleDirectory) -or
+            ($kitItems.Count -eq 0 -and $originalSample -cne (Get-SelfCheckSampleStamp $baselineDir '' -DataOnly))) {
+            $after.Problems += 'Не совпадает состав или содержимое сохранённого эталона. Восстановите его файлы и повторите замер.'
+        }
+        if ($kitItems.Count -gt 0 -and (-not (Test-SelfCheckReferenceCopy $referenceSnapshotDir $script:RunState.referenceStamp) -or
+            ($script:RunState.fullBefore -and $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')))) {
+            $after.Problems += 'Во время проверки изменился исходный замер. Нужен новый прогон.'
+        }
+        # Для неполного журнала не выдаём подтверждение, в том числе для ручного принятия.
+        $afterComplete = $after.State -eq 'done' -and $after.Problems.Count -eq 0
+        if ($afterComplete) {
+            $script:RunState.afterStamp = $after.SampleStamp
+            if ($after.SampleStamp -cne (Get-SelfCheckSampleStamp $RunDir 'after')) {
+                $afterComplete = $false
+                $after.Problems += 'После записи изменились файлы замера после загрузки.'
+            }
+        }
+        if ($after.Problems.Count -gt 0) { $tail += ('. Прогон неполный: ' + ($after.Problems -join ' | ')) }
         # ** Хлебников С.Ю. 20261223 конец
         $scCounts = @{
             records = $after.Records.Count
