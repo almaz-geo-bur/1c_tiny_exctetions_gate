@@ -4277,8 +4277,13 @@ function Get-ResumePlan {
         elseif ($st -eq 'skipped') { $reason = 'не выполнялся (пропущен после ошибки раньше)' }
         elseif ($st -eq 'failed') { $reason = 'не прошёл' }
         elseif ($phase -eq 'before' -and $st -eq 'done' -and $state.beforeComplete -and
-            -not $state.fullBefore -and -not $state.referenceStamp) {
-            # При обрыве после совпадения отпечатка и до создания копии проверяем отпечаток заново.
+            -not $state.referenceStamp) {
+            # При обрыве до создания копии полному замеру не с чем сверять возвращающиеся объекты.
+            if ($state.fullBefore) {
+                $plan.Reason = 'не сохранена исходная копия эталона после полного замера, нужен новый прогон'
+                return $plan
+            }
+            # При пропуске замера проверяем отпечаток заново.
             $reason = 'после сверки отпечатка не сохранена копия эталона'
         }
         elseif ($st -eq 'na' -and -not $plan.WithKit -and @('before', 'backup', 'load') -contains $phase) { $reason = '' }
@@ -11477,6 +11482,12 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
     $errorsBefore = @($before.Records | Where-Object { $_.StartsWith('[ОШИБКА]') }).Count
     $minutes = [int][Math]::Ceiling($before.Seconds / 60)
 
+    # Файл сведений может не записаться и при пропуске замера по отпечатку.
+    if ($before.State -eq 'same' -and (-not $known -or $before.Fingerprint -ne $known -or
+        $before.Problems.Count -or $before.Records.Count -or $before.Snapshots.Count -or $before.Exchange.Count)) {
+        $before.State = 'failed'
+        $before.Message = 'Пропуск самопроверки не подтверждён. ' + ($before.Problems -join ' | ')
+    }
     # Полнота исходного журнала не зависит от дальнейшего сравнения с прежними данными.
     $script:RunState.beforeComplete = $before.State -eq 'same' -or ($before.State -eq 'done' -and $before.Problems.Count -eq 0)
     if ($before.State -eq 'same') {

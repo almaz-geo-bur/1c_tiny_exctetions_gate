@@ -1403,7 +1403,7 @@ foreach ($point in @('before', 'after', 'return', 'version', 'compare', 'asis'))
     }
 }
 
-foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis', 'beforecopy', 'acceptedlost', 'emptymarker', 'lostmarker', 'beforestop', 'acceptedupdate', 'acceptedgone')) {
+foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis', 'beforecopy', 'acceptedlost', 'emptymarker', 'lostmarker', 'beforestop', 'fullstop', 'sameerror', 'acceptedupdate', 'acceptedgone')) {
     @{
         Name = "gate-snapshot-version-cached-$fault"
         Text = 'защита исходного набора обменов в продолжении проверки по сохранённому отпечатку'
@@ -1424,18 +1424,53 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
             Check-Common $init
             Check-Verdict $init 'GREEN' 0
             Reset-FakeState $sb
-            if ($Name.EndsWith('-beforestop')) {
+            if ($Name.EndsWith('-sameerror')) {
+                $file = Join-Path $sb 'run.ps1'
+                $code = [IO.File]::ReadAllText($file, $utf8)
+                $where = $code.IndexOf('# Журнал и записи собираются из частей всех сеансов.')
+                Check ($where -ge 0) 'не найдено место сверки сведений о записи'
+                $alter = 'if ($state -eq "same") { $sessions[0].Result["writeerrors"] = "1" }'
+                [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+                $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+                    selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $before; fingerprint = 'после' })
+                }
+                Check-Common $r
+                Check-Verdict $r 'YELLOW' 2
+                Check-Step $r 'Самопроверка до загрузки' 'WARN'
+                Check ([IO.File]::ReadAllText((Join-Path $root 'selfcheck.info.txt'), $utf8).Contains($init.Verdict.runId)) 'эталон изменился после ошибки записи'
+                return
+            }
+            if ($Name.EndsWith('-beforestop') -or $Name.EndsWith('-fullstop')) {
                 $file = Join-Path $sb 'run.ps1'
                 $code = [IO.File]::ReadAllText($file, $utf8)
                 $hook = "Set-PhaseState 'before' 'done'"
                 Check ($code.Contains($hook)) 'не найдено завершение замера'
                 [IO.File]::WriteAllText($file, $code.Replace($hook, $hook + '; exit 3'), $utf8Bom)
+                $full = $Name.EndsWith('-fullstop')
+                $case = @{ fingerprint = 'sample' }
+                if ($full) {
+                    # Старый эталон содержит первый объект, а в новом замере только второй.
+                    Rename-Item -LiteralPath (Join-Path $root 'selfcheck.info.txt') -NewName 'legacy.txt'
+                    $other = New-ExchangeResultTasks 'ok'
+                    $other[1].snapshots = @{ $key.Replace($exchangeUid, 'bbbbbbbb-1111-2222-3333-444444444444') = 'Количество=1' }
+                    $case = @{ tasks = $other; fingerprint = 'новый' }
+                }
                 $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
-                    selfcheck = @(@{ fingerprint = 'sample' })
+                    selfcheck = @($case)
                 }
                 Check ($r.ExitCode -eq 3) 'не воспроизведена остановка до сохранения копии'
                 [IO.File]::WriteAllText($file, $code, $utf8Bom)
                 Reset-FakeState $sb
+                if ($full) {
+                    Rename-Item -LiteralPath (Join-Path $root 'selfcheck.snapshots.txt') -NewName 'lost.txt'
+                    $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -OnNotGreen Keep' -Fake @{
+                        selfcheck = @(@{ tasks = $after; fingerprint = 'после' })
+                    }
+                    Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'копия эталона') 'продолжен полный замер без исходной копии'
+                    Check ((Get-Calls $repeat @('/LoadCfg')).Count -eq 0) 'загрузка началась без сохранённого источника'
+                    Check (-not (Test-Path -LiteralPath (Join-Path $root 'selfcheck.snapshots.txt'))) 'утраченный эталон перезаписан'
+                    return
+                }
                 $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -OnNotGreen Keep' -Fake @{
                     selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $before; fingerprint = 'после' })
                 }
