@@ -1178,16 +1178,35 @@ function Format-SelfCheckSnapshot {
     return , @($Lines | ForEach-Object { $_.TrimEnd() })
 }
 
+# ** Хлебников С.Ю. 20261223 Подтверждаем данные до закрытия файла и до выдачи результата замера.
+function Write-SelfCheckSampleLines {
+    param([string]$Path, [string[]]$Lines, [switch]$PassStamp)
+    if (-not $PassStamp) { [IO.File]::WriteAllLines($Path, $Lines, $Utf8Bom); return }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+    try {
+        $writer = [IO.StreamWriter]::new($stream, $Utf8Bom)
+        try {
+            foreach ($line in $Lines) { $writer.WriteLine($line) }
+            $writer.Flush()
+            $stream.Position = 0
+            return (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        finally { $writer.Dispose() }
+    }
+    finally { $stream.Dispose() }
+}
+# ** Хлебников С.Ю. 20261223 конец
+
 function Write-SelfCheckSnapshots {
     # Снимки -> файл: блоки «@@snap <ключ>», строки с «|» в начале, «@@snap-end». Ключи по порядку.
-    param($Snapshots, [string]$Path)
+    param($Snapshots, [string]$Path, [switch]$PassStamp)
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($key in @($Snapshots.Keys | Sort-Object)) {
         $lines.Add('@@snap ' + $key)
         foreach ($line in @($Snapshots[$key])) { $lines.Add('|' + $line) }
         $lines.Add('@@snap-end')
     }
-    [System.IO.File]::WriteAllLines($Path, $lines.ToArray(), $Utf8Bom)
+    Write-SelfCheckSampleLines -Path $Path -Lines $lines.ToArray() -PassStamp:$PassStamp
 }
 
 function Read-SelfCheckSnapshots {
@@ -1224,9 +1243,9 @@ function Read-SelfCheckSnapshots {
 
 function Write-ExchangeResults {
     # Итоги выгрузки -> файл «состояние<TAB>узел|объект|УИД<TAB>описание ошибки», ключи по порядку.
-    param($Results, [string]$Path)
+    param($Results, [string]$Path, [switch]$PassStamp)
     $lines = @($Results.Keys | Sort-Object | ForEach-Object { '{0}{1}{2}{1}{3}' -f $Results[$_].State, "`t", $_, $Results[$_].Text })
-    [System.IO.File]::WriteAllLines($Path, [string[]]$lines, $Utf8Bom)
+    Write-SelfCheckSampleLines -Path $Path -Lines $lines -PassStamp:$PassStamp
 }
 
 function Read-ExchangeResults {
@@ -2710,15 +2729,16 @@ function Compare-SelfCheckSnapshots {
     # Разница по изменённым снимкам пишется в DiffPath: строки, которые ушли («-») и появились («+»).
     # SnapshotMasks - регулярные выражения: что они находят в строке снимка, заменяется на «*» с обеих сторон
     # (дата создания сообщения обмена, идентификаторы, которые 1С создаёт заново при каждом проведении).
-    param($Current, [string]$ReferenceFile, [string]$DiffPath, [string]$HistoricalFile = '')
+    param($Current, [string]$ReferenceFile, [string]$DiffPath, [string[]]$HistoricalFile = @())
     # ** Хлебников С.Ю. 20261223 Изменение входа не должно уводить сравнение в «новый / пропавший».
     $invalid = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $versionChanges = New-Object System.Collections.Generic.List[string]
     $reference = Get-SelfCheckSnapshotIndex -Snapshots (Read-SelfCheckSnapshots $ReferenceFile) -Invalid $invalid
     $currentMap = Get-SelfCheckSnapshotIndex -Snapshots $Current -Invalid $invalid
-    if ($HistoricalFile -and $HistoricalFile -ne $ReferenceFile) {
-        # Образец мог смениться в «до», а в «после» снова выбран прежний объект.
-        $historical = Get-SelfCheckSnapshotIndex -Snapshots (Read-SelfCheckSnapshots $HistoricalFile) -Invalid $invalid
+    foreach ($sourceFile in $HistoricalFile) {
+        if (-not $sourceFile -or $sourceFile -eq $ReferenceFile) { continue }
+        # Для отсутствующих в принятом замере ключей приоритет у полного «до», затем у копии эталона.
+        $historical = Get-SelfCheckSnapshotIndex -Snapshots (Read-SelfCheckSnapshots $sourceFile) -Invalid $invalid
         foreach ($key in $currentMap.Keys) {
             if (-not $reference.ContainsKey($key) -and $historical.ContainsKey($key)) { $reference[$key] = $historical[$key] }
         }
@@ -9112,11 +9132,13 @@ function Invoke-SelfCheck {
     }
     $journalPath = Join-Path $RunDir ("selfcheck-{0}.journal.txt" -f $Label)
     [System.IO.File]::WriteAllLines($journalPath, $journal.ToArray(), $Utf8Bom)
-    [System.IO.File]::WriteAllLines((Join-Path $RunDir ("selfcheck-{0}.norm.txt" -f $Label)), $records.ToArray(), $Utf8Bom)
+    $recordStamp = Write-SelfCheckSampleLines -Path (Join-Path $RunDir ("selfcheck-{0}.norm.txt" -f $Label)) -Lines $records.ToArray() -PassStamp
     # Снимки шагов (сообщения обмена и т.п.) - уже приведённые к виду для сравнения. Файл пишется,
     # только если снимки есть: обработка прежней версии их не присылает.
-    if ($snapshots.Count -gt 0) { Write-SelfCheckSnapshots -Snapshots $snapshots -Path (Join-Path $RunDir ("selfcheck-{0}.snapshots.txt" -f $Label)) }
-    if ($exchange.Count -gt 0) { Write-ExchangeResults -Results $exchange -Path (Join-Path $RunDir ("selfcheck-{0}.exchange.txt" -f $Label)) }
+    $snapshotStamp = 'нет файла'
+    $exchangeStamp = 'нет файла'
+    if ($snapshots.Count -gt 0) { $snapshotStamp = Write-SelfCheckSnapshots -Snapshots $snapshots -Path (Join-Path $RunDir ("selfcheck-{0}.snapshots.txt" -f $Label)) -PassStamp }
+    if ($exchange.Count -gt 0) { $exchangeStamp = Write-ExchangeResults -Results $exchange -Path (Join-Path $RunDir ("selfcheck-{0}.exchange.txt" -f $Label)) -PassStamp }
     if ($metrics.Count -gt 0) {
         [System.IO.File]::WriteAllLines((Join-Path $RunDir ("selfcheck-{0}.metrics.txt" -f $Label)), [string[]]@($metrics.Keys | Sort-Object | ForEach-Object { '{0}{1}{2}' -f $metrics[$_], "`t", $_ }), $Utf8Bom)
     }
@@ -9151,6 +9173,7 @@ function Invoke-SelfCheck {
     return [pscustomobject]@{
         State       = $state
         Records     = $records.ToArray()
+        SampleStamp = @($recordStamp, $snapshotStamp, $exchangeStamp) -join '|'
         Problems    = $problems.ToArray()
         Fingerprint = $fingerprint
         FingerprintParts = $fingerprintParts
@@ -11425,7 +11448,11 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
         # ** Хлебников С.Ю. 20261120 конец
         # ** Хлебников С.Ю. 20261223 Сверяем «до» с прежним эталоном до любой его записи.
         $script:RunState.fullBefore = $true
-        $script:RunState.beforeStamp = Get-SelfCheckSampleStamp $RunDir 'before'
+        $script:RunState.beforeStamp = $before.SampleStamp
+        if ($before.SampleStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')) {
+            $script:RunState.beforeComplete = $false
+            $before.Problems += 'После записи изменились файлы замера до загрузки.'
+        }
         $beforeCheck = Compare-SelfCheckSnapshots -Current $before.Snapshots -ReferenceFile $selfCheckSnapshotsFile -DiffPath (Join-Path $RunDir 'selfcheck-before.snapshots.diff.txt')
         if ($beforeCheck.Invalid.Count -gt 0) {
             $before.Problems += ('Версия входа не подтверждена для снимков: ' + (@($beforeCheck.Invalid | Select-Object -First 3) -join ', '))
@@ -12221,9 +12248,10 @@ if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore) {
     # Даже после принятия исходный файл обменов задаёт набор объектов для повторной выгрузки.
     $beforeFilesInvalid = $beforeFilesInvalid -or -not $script:RunState.beforeComplete -or
         $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')
-    if (-not $useAcceptedSample) {
+    $beforeSnapshots = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
+    if ($useAcceptedSample) { $historicalSource = @($beforeSnapshots, $historicalSource) }
+    else {
         $recordSource = Join-Path $RunDir 'selfcheck-before.norm.txt'
-        $beforeSnapshots = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
         if ($beforeFilesInvalid -or (Test-Path -LiteralPath $beforeSnapshots)) { $snapshotSource = $beforeSnapshots }
     }
 }
@@ -12336,7 +12364,13 @@ else {
     else {
         # Для неполного журнала не выдаём подтверждение, в том числе для ручного принятия.
         $afterComplete = $after.State -eq 'done' -and $after.Problems.Count -eq 0
-        if ($afterComplete) { $script:RunState.afterStamp = Get-SelfCheckSampleStamp $RunDir 'after' }
+        if ($afterComplete) {
+            $script:RunState.afterStamp = $after.SampleStamp
+            if ($after.SampleStamp -cne (Get-SelfCheckSampleStamp $RunDir 'after')) {
+                $afterComplete = $false
+                $after.Problems += 'После записи изменились файлы замера после загрузки.'
+            }
+        }
         # Отпечаток разрешает пропустить следующий замер только вместе с обновлённым эталоном.
         Save-SelfCheckLastState -Fingerprint ''
         Update-ExtensionDumpHashes -Parts $after.FingerprintParts
