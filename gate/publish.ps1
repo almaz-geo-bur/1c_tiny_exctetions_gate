@@ -369,11 +369,20 @@ function Test-LegacyModalContent {
     if (-not $Text) { return $false }
     if ($Text.Contains('Модальный диалог на скрытом рабочем столе (')) { return $true }
     if ($Text -match 'Таймаут, обнаружен модальный диалог: (?!modal-dialog/blocked)') { return $true }
-    if (-not ($Text.Contains('«') -or $Text.Contains('\u00'))) { return $false }
-    # Отдельная запись Save-ProcessWindows возможна без строки предупреждения.
-    # Определяем начало по месту записи, без поиска закрывающей кавычки после заголовка.
-    if ($Text -match 'окна клиента:\s+(?!modal-dialog/blocked)[^\r\n]{0,80}(?:«|\\u00ab)') { return $true }
-    return $Text -match '(?im)(?:^\s*|[:;|]\s+|"\s*:\s*")(?:(?:окно|[окн]{0,3}(?:\*{3}[окн]{0,3}){1,4})\s+)(?:«|\\u00ab)'
+    # Список окон клиента имеет свой префикс. Признаки отсутствия окна и новый
+    # фиксированный код не должны захватывать следующую запись журнала тестов.
+    if ($Text -match 'окна клиента: (?!видимых окон у клиента нет|окна перечислить не удалось|modal-dialog/blocked)') { return $true }
+    if (-not ($Text.Contains('«') -or $Text.Contains('\u00') -or $Text.Contains('***'))) { return $false }
+    # Отдельная запись Save-ProcessWindows. Обычное «окно «Печать» не найдено»
+    # не имеет класса после заголовка. При маске у границы заголовка не пересылаем
+    # запись целиком, поскольку диалог может занимать несколько строк.
+    $label = '(?:окно|[окн]{0,3}(?:\*{3}[окн]{0,3}){1,4})'
+    $open = '(?:«|\\u00ab)'
+    if ($Text -match ("(?im)(?:^|[:;|]\s+|""\s*:\s*"")" + $label + '\s*\*{3}')) { return $true }
+    if ($Text -notmatch ($label + '\s+' + $open)) { return $false }
+    if ($Text.Contains(' (#32770)')) { return $true }
+    $normalized = $Text -replace '\\u00bb','»'
+    return $normalized -match ($label + '\s+' + $open + '[^»]{0,4096}(?:» \(|\*{3})')
 }
 
 function Get-ShortModalReport {
@@ -432,7 +441,9 @@ function Get-RunFileList {
         # Конфигуратор пишет и в Windows-1251, иногда дописывает в уже созданный журнал.
         # Проверяем те же байты в обеих кодировках до передачи исходного файла.
         $ansiText = [System.Text.Encoding]::GetEncoding(1251).GetString($bytes)
-        if ((Test-LegacyModalContent $text) -or (Test-LegacyModalContent $ansiText)) {
+        # В отдельных списках окон возможны вложенные кавычки и переносы строк.
+        $oldWindowList = $relative -match '_windows\.txt$' -and ($text -match '(?m)^окно «' -or $ansiText -match '(?m)^окно «')
+        if ($oldWindowList -or (Test-LegacyModalContent $text) -or (Test-LegacyModalContent $ansiText)) {
             $skipped.Add(('{0}: старый формат диагностики окна, файл оставлен локально' -f $relative))
             continue
         }

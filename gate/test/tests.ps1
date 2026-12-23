@@ -5570,6 +5570,9 @@ exit 0
             $ordinary = 'Не удалось открыть окно «Печать»'
             $ordinary += "`r`nЗадание «Проверка» (12 с)"
             Check (-not (Test-LegacyModalContent $ordinary)) 'Пропущено обычное описание ошибки'
+            Check (-not (Test-LegacyModalContent 'Ошибка: окно «Печать» не найдено')) 'Упоминание окна после двоеточия принято за диалог'
+            Check (-not (Test-LegacyModalContent 'Окна клиента: видимых окон у клиента нет. Последнее в yaxunit.log: Тест «Проверка»')) 'Название теста принято за диалог'
+            Check (Test-LegacyModalContent 'Окна клиента: окно ***PII-MODAL» (#32770): BUSINESS-MODAL') 'Не учтена маскировка кавычки в записи канарейки'
             $masked = $body.Replace('окно', '***')
             Check (Test-LegacyModalContent $masked) 'Маска в сообщении скрыла старый формат'
             Check (Test-LegacyModalContent ('Таймаут, обнаружен модальный диалог: ' + $masked)) 'Не обнаружен текст в сообщении таймаута'
@@ -5634,7 +5637,7 @@ exit 0
             [System.IO.File]::WriteAllText((Join-Path $broken 'run.log'), "00:00:01 загрузка`r`n", $utf8Bom)
             # В очереди старой версии мог остаться пакет с многострочным текстом окна.
             $dispatch = New-Item -ItemType Directory -Path (Join-Path $broken 'dispatch')
-            $oldBody = "ОБОРВАЛСЯ`r`nТаймаут, обнаружен модальный диалог: *** «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
+            $oldBody = "ОБОРВАЛСЯ`r`nОкна клиента: окно ***PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
             $legacy = @{ run='20000101-000000'; stage='broken'; title='ОБОРВАЛСЯ'; verdict='RED'; body=$oldBody }
             $saved = Join-Path $dispatch.FullName 'broken.json'
             [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)
@@ -5907,8 +5910,9 @@ exit 0
                 [System.IO.File]::WriteAllBytes((Join-Path $r.RunDir 'saved.cfe'), [byte[]]@(0, 1, 2, 3))
             }
             if ($r.RunDir) {
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'client_windows.txt'), 'окно «Печать «PII-MODAL» повторно» (AppClass): BUSINESS-MODAL', $utf8Bom)
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-pwd.txt'), 'окно «PII-MODAL Pwd="***" (#32770): BUSINESS-MODAL', $utf8Bom)
-                [IO.File]::WriteAllText((Join-Path $r.RunDir 'ordinary-window.txt'), "Не удалось открыть окно «Печать»`r`nЗадание «Проверка» (12 с)", $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'ordinary-window.txt'), "Ошибка: окно «Печать» не найдено`r`nОкна клиента: видимых окон у клиента нет. Последнее в yaxunit.log: Тест «Проверка»`r`nНе удалось открыть окно «Печать»`r`nЗадание «Проверка» (12 с)", $utf8Bom)
                 $legacyText = "[WARN] Модальный диалог на скрытом рабочем столе (шаг, 10 с): окно «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-dialog.log'), $legacyText, $utf8Bom)
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-ansi.txt'), $legacyText.Replace('PII-MODAL»','PII-MODAL ?token=***'), $ansi)
@@ -5923,7 +5927,7 @@ exit 0
             if ($head -and $id) {
                 $files = (Read-GhFakeCommit $gh $head).Files
                 Check ($files.ContainsKey(('runs/{0}/ordinary-window.txt' -f $id))) 'Исключён обычный файл с упоминанием окна'
-                foreach ($oldName in @('legacy-dialog.log','legacy-ansi.txt','legacy-pwd.txt')) {
+                foreach ($oldName in @('legacy-dialog.log','legacy-ansi.txt','legacy-pwd.txt','client_windows.txt')) {
                     Check (-not $files.ContainsKey(('runs/{0}/{1}' -f $id, $oldName))) 'Старый журнал с текстом окна попал в публикацию'
                 }
                 $retryLog = $utf8.GetString((Get-GhBlob $gh $files[('runs/{0}/run.log' -f $id)]))
