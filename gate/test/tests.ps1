@@ -5565,8 +5565,6 @@ exit 0
             $title = Protect-GateReportText 'PII-MODAL ?token=abc'
             $body = Protect-GateReportText ("окно «{0}» (#32770):`r`nBUSINESS-MODAL" -f $title)
             Check (-not $body.Contains('»')) 'Не воспроизведено повторное маскирование'
-            $legacy = @{ run='20000102-010203'; stage='crash'; title='ОСТАНОВЛЕН'; verdict='RED'; body=($body + ('x' * 64000)) }
-            [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)
             $ordinary = 'Не удалось открыть окно «Печать»'
             $ordinary += "`r`nЗадание «Проверка» (12 с)"
             Check (-not (Test-LegacyModalContent $ordinary)) 'Пропущено обычное описание ошибки'
@@ -5580,6 +5578,13 @@ exit 0
             Check (Test-LegacyModalContent 'Окна клиента: "PII-MODAL" [#32770, 400x200]') 'Заголовок в описании окна не отфильтрован'
             Check (Test-LegacyModalContent 'Окна ***а: "PII-MODAL" [#32770, 400x200]') 'Заголовок в описании окна прошёл после маскирования'
             Check (Test-LegacyModalContent 'Окна ***: "PII-MODAL" [AppClass, 400x200]') 'Утерян префикс записи с размерами'
+            $otherTask = 'Не удалось открыть окно «Печать». Задание «Проверка» (код ошибки 5)'
+            Check (-not (Test-LegacyModalContent $otherTask)) 'Пояснение к другой записи принято за класс окна'
+            $maskedTitle = Protect-GateReportText 'Окна клиента: "PII-MODAL ?token=abc" [#32770, 400x200]' @(@{Name='UnlockCode'; Value='а'})
+            Check ($maskedTitle.Contains('Окн*** клиент***') -and $maskedTitle.Contains('token=*** [')) 'Не воспроизведено маскирование обоих слов и кавычки'
+            Check (Test-LegacyModalContent $maskedTitle) 'При двойной маске остался заголовок с размерами'
+            $legacy = @{ run='20000102-010203'; stage='crash'; title='ОСТАНОВЛЕН'; verdict='RED'; body=($maskedTitle + ('x' * 64000)) }
+            [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)
             $masked = $body.Replace('окно', '***')
             Check (Test-LegacyModalContent $masked) 'Маска в сообщении скрыла старый формат'
             Check (Test-LegacyModalContent ('Таймаут, обнаружен модальный диалог: ' + $masked)) 'Не обнаружен текст в сообщении таймаута'
@@ -5594,7 +5599,10 @@ exit 0
             $verdictPath = Join-Path $dir 'verdict.json'
             foreach ($decision in @('kept','rolledBack','rollbackFailed')) {
                 $verdict = @{ verdict='RED'; baseKey='sample'; kit='demo'; kitDecision=$decision }
+                $verdict['detail'] = $otherTask
                 [IO.File]::WriteAllText($verdictPath, ($verdict | ConvertTo-Json), $utf8Bom)
+                $list = Get-RunFileList $dir '20000102-010203' @()
+                Check (@($list.Files | Where-Object Path -like '*/verdict.json').Count -eq 1) 'Обычная ошибка не должна скрывать файл результата'
                 [IO.File]::WriteAllText((Join-Path $dir 'summary.txt'), $maskedPwd, $utf8Bom)
                 $short = New-PublishPacket $dir 'final' '' '' @()
                 Check ($short.body.Contains($decision) -and $short.body -notmatch 'PII-MODAL|BUSINESS-MODAL') 'В кратком отчёте нужно сохранить решение по комплекту без текста окна'
@@ -5623,6 +5631,14 @@ exit 0
                     Check ($part.body.Contains('rollbackFailed')) 'Досылка не сообщает о неполном откате'
                     Check ($part.part -eq 1 -and $part.parts -eq 1 -and $raw -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Утечка или нарушение нумерации частей'
                 }
+                # У проверенного нового формата сохраняются подробности сообщения.
+                [IO.File]::WriteAllText((Join-Path $dir 'summary.txt'), 'SAFE-DETAIL', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $dir 'run.log'), 'SAFE-DETAIL', $utf8Bom)
+                $state['sentPart'] = 0
+                Send-ReportParts $dir 'final' '' '' 'owner/repo' 'fake-token' @() $state
+                $newEvents = @(Get-ChildItem -LiteralPath $http.FullName -Filter 'dispatch-*.json' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) })
+                Check ($newEvents.Count -eq 2 -and ($newEvents -join '') -match 'SAFE-DETAIL') 'Нет подробностей нового пакета'
+                Check (($newEvents -join '') -notmatch 'windowPolicy') 'Метка локального формата попала в сообщение'
             } finally { $env:CI_FAKE_HTTP = $before }
         }
     },
@@ -5644,7 +5660,7 @@ exit 0
             [System.IO.File]::WriteAllText((Join-Path $broken 'run.log'), "00:00:01 загрузка`r`n", $utf8Bom)
             # В очереди старой версии мог остаться пакет с многострочным текстом окна.
             $dispatch = New-Item -ItemType Directory -Path (Join-Path $broken 'dispatch')
-            $oldBody = 'ОБОРВАЛСЯ. Окна ***: "PII-MODAL" [#32770, 400x200]'
+            $oldBody = 'PII-MODAL BUSINESS-MODAL без опознавательных признаков старого формата'
             $legacy = @{ run='20000101-000000'; stage='broken'; title='ОБОРВАЛСЯ'; verdict='RED'; body=$oldBody }
             $saved = Join-Path $dispatch.FullName 'broken.json'
             [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)

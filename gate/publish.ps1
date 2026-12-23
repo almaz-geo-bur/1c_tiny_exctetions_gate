@@ -374,7 +374,7 @@ function Test-LegacyModalContent {
     if ($Text -match 'окна клиента: (?!видимых окон у клиента нет|окна перечислить не удалось|modal-dialog/blocked)') { return $true }
     # Describe видимых окон записывал заголовок в прямых кавычках и размеры.
     # В старой очереди название клиента или часть подписи уже заменены маской.
-    if ($Text -match '(?:"|\\u0022) \[[^\r\n]{0,256}, -?\d+x-?\d+\]') { return $true }
+    if ($Text -match '(?:"|\\u0022|\*{3}) \[[^\r\n]{0,256}, -?\d+x-?\d+\]') { return $true }
     if ($Text -match '(?:окна [а-я*]{0,12}\*{3}[а-я*]{0,12}|[а-я*]{0,8}\*{3}[а-я*]{0,8} клиента): ') { return $true }
     if (-not ($Text.Contains('«') -or $Text.Contains('\u00') -or $Text.Contains('***'))) { return $false }
     # Отдельный список окон или сохранённый пакет мог пройти маскирование
@@ -387,7 +387,10 @@ function Test-LegacyModalContent {
     # У обычного сообщения об окне после заголовка нет класса. В самом
     # заголовке бывают вложенные кавычки, например название документа.
     $class = '\((?!\d+(?:[.,]\d+)?[ \t]+(?:с|сек|мин|мс)\))[^\r\n()]{1,256}\)'
-    return $normalized -match ($label + '[ \t]+«[^\r\n]{0,4096}?(?:» ' + $class + '|\*{3})')
+    # Завершающая кавычка ограничивает запись. Внутренние пары относятся
+    # к названию, следующая самостоятельная цитата относится уже к другому полю.
+    $caption = '«(?:[^«»\r\n]|«[^«»\r\n]*»){0,4096}?'
+    return $normalized -match ($label + '[ \t]+' + $caption + '(?:» ' + $class + '|\*{3})')
 }
 
 function Get-ShortModalReport {
@@ -779,12 +782,17 @@ function Send-ReportParts {
     $path = Join-Path $outbox ($Kind + '.json')
     if (-not [IO.File]::Exists($path)) {
         $packet = New-PublishPacket $Dir $Kind $Reason $FilesLine $Secrets
+        # Маркер локального формата сохраняем атомарно вместе с проверенным текстом.
+        $packet['windowPolicy'] = 'summary-v1'
         Save-GateReportJson $path $packet
     }
     $packet = (Read-TextFile $path) | ConvertFrom-Json
-    # Проверяем перед разбиением и для ранее созданных пакетов из dispatch.
-    # Локальный оригинал остаётся неизменным, исход передаётся в полях пакета.
-    if (Test-LegacyModalContent ([string]$packet.body)) {
+    # У прежнего пакета после маскирования могли исчезнуть все признаки
+    # диалога. Без метки не отправляем тело даже при отсутствии совпадений.
+    # Локальный оригинал остаётся неизменным. Внешняя схема не меняется.
+    $checked = (Get-JsonText $packet 'windowPolicy') -ceq 'summary-v1'
+    $packet.PSObject.Properties.Remove('windowPolicy')
+    if (-not $checked -or (Test-LegacyModalContent ([string]$packet.body))) {
         # Номер части старой версии к новому одночастному итогу не относится.
         if ($State['shortReportKind'] -ne $Kind) {
             $State['sentPart'] = 0
