@@ -5552,6 +5552,45 @@ exit 0
         }
     },
     @{
+        Name = 'gate-publish-legacy-modal-retry'
+        Text = 'После сокращения многочастного пакета отправляется безопасный итог, в том числе при повторе после обрыва.'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            . (Join-Path $sb 'publish.ps1') -Config (Join-Path $sb 'unused')
+            $dir = Join-Path $sb 'runs\20000102-010203'
+            $dispatch = New-Item -ItemType Directory -Path (Join-Path $dir 'dispatch') -Force
+            $http = New-Item -ItemType Directory -Path (Join-Path $sb 'fake-http') -Force
+            $saved = Join-Path $dispatch.FullName 'crash.json'
+            $title = Protect-GateReportText 'PII-MODAL ?token=abc'
+            $body = Protect-GateReportText ("окно «{0}» (#32770):`r`nBUSINESS-MODAL" -f $title)
+            Check (-not $body.Contains('»')) 'Не воспроизведено повторное маскирование'
+            $legacy = @{ run='20000102-010203'; stage='crash'; title='ОСТАНОВЛЕН'; verdict='RED'; body=($body + ('x' * 64000)) }
+            [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)
+            $state = Get-PublishState $dir
+            $state['sentPart'] = 1
+            $before = $env:CI_FAKE_HTTP
+            try {
+                $env:CI_FAKE_HTTP = $http.FullName
+                $offline = Join-Path $http.FullName 'dispatch-fail.txt'
+                [IO.File]::WriteAllText($offline, 'x')
+                $interrupted = $false
+                try { Send-ReportParts $dir 'crash' '' '' 'owner/repo' 'fake-token' @() $state }
+                catch { $interrupted = $true }
+                Check $interrupted 'Отправка без связи не должна считаться успешной'
+                Remove-Item -LiteralPath $offline -Force
+                Send-ReportParts $dir 'crash' '' '' 'owner/repo' 'fake-token' @() $state
+                $sent = @(Get-ChildItem -LiteralPath $http.FullName -Filter 'dispatch-*.json')
+                Check ($sent.Count -eq 1) 'Ожидался один краткий итог'
+                foreach ($item in $sent) {
+                    $raw = [IO.File]::ReadAllText($item.FullName)
+                    $part = ($raw | ConvertFrom-Json).client_payload
+                    Check ($part.part -eq 1 -and $part.parts -eq 1 -and $raw -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Утечка или нарушение нумерации частей'
+                }
+            } finally { $env:CI_FAKE_HTTP = $before }
+        }
+    },
+    @{
         Name = 'gate-publish-crash-broken'
         Text = 'итог в GitHub при любом исходе: прогон остановлен (отмена на вопросе) - событие «crash» с причиной и шагами; прогон оборвался (процесса нет, итог не ушёл) - при следующем запуске событие «broken»'
         Run = {
@@ -5844,7 +5883,7 @@ exit 0
             if ($r.RunDir) {
                 $legacyText = "[WARN] Модальный диалог на скрытом рабочем столе (шаг, 10 с): окно «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-dialog.log'), $legacyText, $utf8Bom)
-                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-ansi.txt'), $legacyText, $ansi)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-ansi.txt'), $legacyText.Replace('PII-MODAL»','PII-MODAL ?token=***'), $ansi)
             }
             if ($r.RunDir) { [IO.File]::AppendAllText((Join-Path $r.RunDir 'run.log'), ($modalLog[0] + [Environment]::NewLine), $utf8) }
             Reset-FakeState $sb

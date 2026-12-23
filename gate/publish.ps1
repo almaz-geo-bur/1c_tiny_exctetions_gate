@@ -366,8 +366,8 @@ function Test-LegacyModalContent {
     # До обезличивания в журнал попадало «окно «заголовок» (класс)» и текст
     # произвольной длины с переводами строк. Удалять только одну строку опасно.
     param([string]$Text)
-    if (-not $Text.Contains('окно ')) { return $false }
-    return ($Text -match 'окно (?:«|\\u00ab)' -and $Text -match '(?:»|\\u00bb) \(')
+    # При повторном маскировании параметра URL закрывающая кавычка могла исчезнуть.
+    return $Text.Contains('окно «') -or $Text.Contains('окно \u00ab') -or $Text.Contains('окно \u00AB')
 }
 
 function Get-RunFileList {
@@ -740,6 +740,8 @@ function Send-ReportParts {
     # Проверяем перед разбиением и для ранее созданных пакетов из dispatch.
     # Локальный оригинал остаётся неизменным, исход передаётся в полях пакета.
     if (Test-LegacyModalContent ([string]$packet.body)) {
+        # Номер части старой версии к новому одночастному итогу не относится.
+        $State['sentPart'] = 0
         $packet.body = ([string]$packet.title + ' · Подробности скрытого диалога оставлены в локальном отчёте.')
     }
     $body = [string]$packet.body
