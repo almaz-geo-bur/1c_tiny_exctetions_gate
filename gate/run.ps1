@@ -2834,7 +2834,18 @@ function Get-SelfCheckSampleStamp {
     $stamps = foreach ($kind in $kinds) {
         Get-ResumeFileStamp (Join-Path $RunPath ("{0}.{1}.txt" -f $prefix, $kind))
     }
+    if (-not $Label) {
+        foreach ($file in @('coverage.txt', 'unittests.txt', 'exchange-rules.state.txt', 'exchange-rules.findings.txt')) {
+            $stamps += Get-ResumeFileStamp (Join-Path $RunPath $file)
+        }
+    }
     return ($stamps -join '|')
+}
+
+function Test-SelfCheckReferenceCopy {
+    param([string]$Path, [string]$Stamp)
+    return ($Path -and $Stamp -and (Test-Path -LiteralPath $Path -PathType Container) -and
+        $Stamp -ceq (Get-SelfCheckSampleStamp $Path ''))
 }
 
 function Test-SelfCheckStampRecord {
@@ -2862,8 +2873,8 @@ function Test-SelfCheckStampRecord {
         $saved = [IO.Path]::GetFullPath($State.referenceSnapshotDir)
         $source = [IO.Path]::GetDirectoryName($saved)
         if ([IO.Path]::GetDirectoryName($source) -ne $parent -or [IO.Path]::GetFileName($saved) -ne 'before-selfcheck' -or
-            [IO.Path]::GetFileName($source) -notmatch '^\d{8}-\d{6}$' -or -not (Test-Path -LiteralPath $saved -PathType Container) -or
-            $State.referenceStamp -cne (Get-SelfCheckSampleStamp $saved '')) { return $false }
+            [IO.Path]::GetFileName($source) -notmatch '^\d{8}-\d{6}$' -or
+            -not (Test-SelfCheckReferenceCopy $saved $State.referenceStamp)) { return $false }
     }
     # Для обменов важен исходный набор и тогда, когда замер взят по отпечатку.
     if ($null -eq $State.PSObject.Properties['exchangeBefore'] -or $State.exchangeBefore -isnot [string] -or
@@ -4409,7 +4420,6 @@ function Initialize-Resume {
         $script:RunState.beforeStamp = [string](Get-UiField $state 'beforeStamp' '')
         $script:RunState.metricsBeforeSaved = [bool](Get-UiField $state 'metricsBeforeSaved' $false)
     }
-    if ($reused.ContainsKey('selfcheck')) { $script:RunState.afterStamp = [string](Get-UiField $state 'afterStamp' '') }
     $script:RunState.accepted = ([bool](Get-UiField $state 'accepted' $false) -or $plan.Record.Accepted)
     $script:ResumeActionsDir = [string](Get-UiField $state 'actionsDir' '')
     $found = New-Object System.Collections.Generic.List[object]
@@ -4548,6 +4558,8 @@ function Restore-Phase {
     if ($null -eq $script:ResumeRun -or -not $script:ResumeRun.Reused.ContainsKey($Phase)) { return $false }
     $script:StepPhase = $Phase
     Copy-PhaseFiles -Phase $Phase
+    # Начальный этап мог измениться после проверки базы. Переносим подтверждение только с самим этапом.
+    if ($Phase -eq 'selfcheck') { $script:RunState.afterStamp = [string]$script:ResumeRun.State.afterStamp }
     $prevDir = [System.IO.Path]::GetFullPath($script:ResumeRun.PrevDir).TrimEnd('\')
     foreach ($step in @($script:ResumeRun.Steps | Where-Object { [string](Get-UiField $_ 'phase' '') -eq $Phase })) {
         $origin = [string](Get-UiField $step 'from' '')
@@ -4572,8 +4584,7 @@ function Restore-ChainReferences {
     if ($null -eq $script:ResumeRun -or [bool]$script:RunState.accepted) { return }
     $snapshot = [string]$script:RunState.referenceSnapshotDir
     if (-not $snapshot) { return }
-    if (-not (Test-Path -LiteralPath $snapshot -PathType Container) -or
-        $script:RunState.referenceStamp -cne (Get-SelfCheckSampleStamp $snapshot '')) {
+    if (-not (Test-SelfCheckReferenceCopy $snapshot $script:RunState.referenceStamp)) {
         throw 'Копия эталона утрачена или изменена. Нужен новый прогон.'
     }
     $names = @()
@@ -12107,9 +12118,19 @@ $snapshotSource = $selfCheckSnapshotsFile
 $recordSource = $selfCheckReferenceFile
 # При State = same файл записей пуст. При полном замере он является источником даже без снимков.
 $beforeFilesInvalid = $false
+$historicalSource = $selfCheckSnapshotsFile
+if ($kitItems.Count -gt 0) {
+    $beforeFilesInvalid = -not (Test-SelfCheckReferenceCopy $referenceSnapshotDir $script:RunState.referenceStamp)
+    $historicalSource = Join-Path $referenceSnapshotDir 'selfcheck.snapshots.txt'
+    # Ранее принятые данные имеют приоритет. Во всех остальных случаях используем копию до загрузки.
+    if (-not $script:RunState.accepted) {
+        $snapshotSource = $historicalSource
+        $recordSource = Join-Path $referenceSnapshotDir 'selfcheck.norm.txt'
+    }
+}
 if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore) {
     # Даже после принятия исходный файл обменов задаёт набор объектов для повторной выгрузки.
-    $beforeFilesInvalid = $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')
+    $beforeFilesInvalid = $beforeFilesInvalid -or $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')
     if (-not $script:RunState.accepted) {
         $recordSource = Join-Path $RunDir 'selfcheck-before.norm.txt'
         $beforeSnapshots = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
@@ -12122,8 +12143,6 @@ if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore) {
 if ($kitItems.Count -gt 0 -and $script:RunState.exchangeBefore) {
     $exchangeBeforeFile = Get-ResumeExchangeBefore
     if (-not $exchangeBeforeFile) { $beforeFilesInvalid = $true }
-    if ($script:RunState.exchangeBefore -eq 'baseline' -and
-        $script:RunState.referenceStamp -cne (Get-SelfCheckSampleStamp $referenceSnapshotDir '')) { $beforeFilesInvalid = $true }
 }
 
 # Набор объектов для шага «Обмены» после загрузки - из прогона «до» (с комплектом). Без комплекта набор
@@ -12211,6 +12230,11 @@ else {
     $after = Invoke-SelfCheck -Label 'after' -Known '' -Title $afterName -ExchangeSetFile $exchangeSetFile
     $minutes = [int][Math]::Ceiling($after.Seconds / 60)
 
+    # Между формированием списка обменов и сравнением может пройти несколько минут.
+    if ($kitItems.Count -gt 0 -and (-not (Test-SelfCheckReferenceCopy $referenceSnapshotDir $script:RunState.referenceStamp) -or
+        ($script:RunState.fullBefore -and $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')))) {
+        $after.Problems += 'Во время проверки изменился исходный замер. Нужен новый прогон.'
+    }
     if ($after.State -ne 'done' -and $after.State -ne 'incomplete') {
         $scFailDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code 'failed' -Counts @{ records = $after.Records.Count; problems = $after.Problems.Count }
         Add-StepResult -Name $afterName -Status 'FAIL' -Detail (Get-SelfCheckFailure $after) -Log $after.Journal -Seconds $after.Seconds -Diagnostic $scFailDiag
@@ -12250,7 +12274,7 @@ else {
                 New-Item -ItemType Directory -Path $referenceCopyDir -Force | Out-Null
                 Copy-Item -LiteralPath $snapshotSource -Destination (Join-Path $referenceCopyDir 'selfcheck.snapshots.txt') -Force
             }
-            $snapshotComparison = Compare-SelfCheckSnapshots -Current $after.Snapshots -ReferenceFile $snapshotSource -HistoricalFile $selfCheckSnapshotsFile -DiffPath (Join-Path $RunDir 'selfcheck-after.snapshots.diff.txt')
+            $snapshotComparison = Compare-SelfCheckSnapshots -Current $after.Snapshots -ReferenceFile $snapshotSource -HistoricalFile $historicalSource -DiffPath (Join-Path $RunDir 'selfcheck-after.snapshots.diff.txt')
             $snapshotChanged = $snapshotComparison.Changed.Count
             if ($snapshotComparison.VersionChanges.Count -gt 0) {
                 $tail += ('; изменилась версия входа или формат ключа у {0} снимков, содержимое сопоставлено' -f $snapshotComparison.VersionChanges.Count)
@@ -12752,14 +12776,23 @@ elseif ($anyTouched -gt 0) {
             if ($outcome.Done) {
                 $decision = 'rolledBack'
                 $aftermath.Add('Откат выполнен: комплект возвращён к состоянию до загрузки.')
-                # Эталон самопроверки, отпечаток и эталон модульных тестов возвращаются к тем, что были перед загрузкой.
-                foreach ($name in @('selfcheck.norm.txt', 'selfcheck.info.txt', 'selfcheck.last.txt', 'selfcheck.snapshots.txt', 'selfcheck.exchange.txt', 'coverage.txt', 'unittests.txt')) {
-                    $savedFile = Join-Path $referenceSnapshotDir $name
-                    $currentFile = Join-Path $baselineDir $name
-                    if (Test-Path -LiteralPath $savedFile) { Copy-Item -LiteralPath $savedFile -Destination $currentFile -Force }
-                    elseif (Test-Path -LiteralPath $currentFile) { Remove-Item -LiteralPath $currentFile -Force }
+                if (Test-SelfCheckReferenceCopy $referenceSnapshotDir $script:RunState.referenceStamp) {
+                    # Эталон самопроверки, отпечаток и эталон модульных тестов возвращаются к тем, что были перед загрузкой.
+                    foreach ($name in @('selfcheck.norm.txt', 'selfcheck.info.txt', 'selfcheck.last.txt', 'selfcheck.snapshots.txt', 'selfcheck.exchange.txt', 'coverage.txt', 'unittests.txt')) {
+                        $savedFile = Join-Path $referenceSnapshotDir $name
+                        $currentFile = Join-Path $baselineDir $name
+                        if (Test-Path -LiteralPath $savedFile) { Copy-Item -LiteralPath $savedFile -Destination $currentFile -Force }
+                        elseif (Test-Path -LiteralPath $currentFile) { Remove-Item -LiteralPath $currentFile -Force }
+                    }
+                    Write-UiStyled -Text 'Откат выполнен: комплект возвращён к состоянию до загрузки.' -Color 'Green'
                 }
-                Write-UiStyled -Text 'Откат выполнен: комплект возвращён к состоянию до загрузки.' -Color 'Green'
+                elseif ($kitItems.Count -gt 0) {
+                    # Возврат комплекта завершён, но использовать повреждённую копию для записи нельзя.
+                    Save-SelfCheckLastState -Fingerprint ''
+                    $notice = 'Комплект возвращён. Копия эталона утрачена или изменена. Эталон не восстановлен, нужен полный замер.'
+                    $aftermath.Add($notice)
+                    Write-UiStyled -Text $notice -Color 'Yellow'
+                }
                 Write-UiStyled -Text 'Проверить базу после отката: .\run.cmd -SkipChecks (вход и самопроверка).' -Color 'DarkGray'
             }
             else {
