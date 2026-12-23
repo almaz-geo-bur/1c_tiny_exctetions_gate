@@ -373,16 +373,16 @@ function Test-LegacyModalContent {
     # фиксированный код не должны захватывать следующую запись журнала тестов.
     if ($Text -match 'окна клиента: (?!видимых окон у клиента нет|окна перечислить не удалось|modal-dialog/blocked)') { return $true }
     if (-not ($Text.Contains('«') -or $Text.Contains('\u00') -or $Text.Contains('***'))) { return $false }
-    # Отдельная запись Save-ProcessWindows. Обычное «окно «Печать» не найдено»
-    # не имеет класса после заголовка. При маске у границы заголовка не пересылаем
-    # запись целиком, поскольку диалог может занимать несколько строк.
+    # Отдельный список окон или сохранённый пакет мог пройти маскирование
+    # раньше. В сомнительной записи с маской возле метки не разбираем заголовок.
+    $normalized = $Text -replace '\\u00ab','«' -replace '\\u00bb','»'
     $label = '(?:окно|[окн]{0,3}(?:\*{3}[окн]{0,3}){1,4})'
-    $open = '(?:«|\\u00ab)'
-    if ($Text -match ("(?im)(?:^|[:;|]\s+|""\s*:\s*"")" + $label + '\s*\*{3}')) { return $true }
-    if ($Text -notmatch ($label + '\s+' + $open)) { return $false }
-    if ($Text.Contains(' (#32770)')) { return $true }
-    $normalized = $Text -replace '\\u00bb','»'
-    return $normalized -match ($label + '\s+' + $open + '[^»]{0,4096}(?:» \(|\*{3})')
+    if ($normalized -match '(?:окно\s*\*{3}|\*{3}[окн]{0,3}\s+«)') { return $true }
+    if ($normalized -notmatch ($label + '\s+«')) { return $false }
+    if ($normalized -match ('\*{3}[^\r\n]{0,128}' + $label + '\s+«')) { return $true }
+    # У обычного сообщения об окне после заголовка нет класса. В самом
+    # заголовке бывают вложенные кавычки, например название документа.
+    return $normalized -match ($label + '\s+«[^\r\n]{0,4096}?(?:» \([^\r\n()]{1,256}\)(?:[:;|.\s]|$)|\*{3})')
 }
 
 function Get-ShortModalReport {
