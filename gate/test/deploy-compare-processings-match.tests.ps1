@@ -589,6 +589,18 @@
             $prodCard6g = @($r6g.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
             Check ($prodCard6g.Count -eq 1 -and [string]$prodCard6g[0].content -ceq 'prod-old') 'сценарий 6ж: рабочая карточка не должна была перезаписаться'
 
+            # Сценарий 6з: старый снимок без use с валидным kitProcessings, но без checkedExtensionNames и с изменённым файлом действующей карточки -> обязательная остановка даже при согласии с риском.
+            $sb6h = New-Sandbox ($Name + '-s6h') -Config $deployConfig
+            & $writeVerdict $sb6h $checkedNoUseDisabled $kitProof $false
+            $com6h = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive -Content 'tampered-content')) -ProdProcessings @((& $newProdActive))
+            $com6h.useRegistrationReceipt = $true
+            $r6h = Invoke-Script -Sandbox $sb6h -Script 'deploy.ps1' -Com $com6h -Fake $deployFake -Answers ($deployAnswers + @($deployRiskAnswer))
+            $out6h = $r6h.Output -join "`n"
+            Check ($r6h.ExitCode -ne 0) 'сценарий 6з: подмена файла действующей карточки на старом снимке с kitProcessings без checkedExtensionNames обязана останавливать выкладку'
+            Check ($out6h -match 'в temp не та обработка, что проверял прогон' -and $out6h -match 'Изменился проверенный комплект') 'сценарий 6з: нет ожидаемого сообщения о подмене файла'
+            $prodCard6h = @($r6h.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
+            Check ($prodCard6h.Count -eq 1 -and [string]$prodCard6h[0].content -ceq 'prod-old') 'сценарий 6з: рабочая карточка не должна была перезаписаться'
+
             # Модульная проверка общей функции Resolve-CheckedProcessingCard (PSCustomObject, как из ConvertFrom-Json).
             $module = New-ContractDeployModule
             $modResult = & $module {
@@ -607,16 +619,18 @@
                 $rOldKitNoSha = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vNoSha -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowAct
                 $rOldKitDisabled = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vKitDis -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
                 $rOldKitActive = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowAct
+                $rOldKitTamper = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowActTampered) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowActTampered
                 $rNoCardsAct = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowAct
                 $rNoCardsSwap = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
                 $rNoCardsTamper = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowActTampered) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowActTampered
-                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitNoSha = $rOldKitNoSha; OldKitDis = $rOldKitDisabled; OldKitAct = $rOldKitActive; NoCardsAct = $rNoCardsAct; NoCardsSwap = $rNoCardsSwap; NoCardsTamper = $rNoCardsTamper }
+                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitNoSha = $rOldKitNoSha; OldKitDis = $rOldKitDisabled; OldKitAct = $rOldKitActive; OldKitTamper = $rOldKitTamper; NoCardsAct = $rNoCardsAct; NoCardsSwap = $rNoCardsSwap; NoCardsTamper = $rNoCardsTamper }
             } $checked1 $checkedNoUseDisabled $refDisabled $refActive $disabledHash $activeHash
             Check ($null -eq $modResult.NewDis.Item -and [bool]$modResult.NewDis.HardStop -and $modResult.NewDis.Reason -match 'отключена') 'модульная проверка: use=Отключена должна отклоняться с HardStop'
             Check ($null -eq $modResult.OldDis.Item -and [bool]$modResult.OldDis.HardStop -and $modResult.OldDis.Reason -match 'несколько карточек без признака публикации') 'модульная проверка: старый снимок без use с хешем отключённой должен отклоняться с HardStop'
             Check ($null -eq $modResult.OldKitNoSha.Item -and [bool]$modResult.OldKitNoSha.HardStop) 'модульная проверка: kitProcessings без loadedSha256 должен отклоняться с HardStop'
             Check ($null -eq $modResult.OldKitDis.Item -and [bool]$modResult.OldKitDis.HardStop) 'модульная проверка: kitProcessings с registeredCard.use=Отключена должен отклоняться с HardStop'
             Check ($null -ne $modResult.OldKitAct.Item -and [string]$modResult.OldKitAct.Item.hash -eq $activeHash -and -not [bool]$modResult.OldKitAct.HardStop) 'модульная проверка: kitProcessings с валидным loadedSha256 и registeredCard.use=Используется должен подтверждать карточку'
+            Check ($null -eq $modResult.OldKitTamper.Item -and [bool]$modResult.OldKitTamper.HardStop -and $modResult.OldKitTamper.Reason -match 'в temp не та обработка') 'модульная проверка: старый снимок с kitProcessings и изменённым файлом должен отклоняться с HardStop'
             Check ($null -ne $modResult.NoCardsAct.Item -and [string]$modResult.NoCardsAct.Item.hash -eq $activeHash -and -not [bool]$modResult.NoCardsAct.HardStop) 'модульная проверка: без processingCards валидный kitProcessings должен подтверждать действующий NowItem'
             Check ($null -eq $modResult.NoCardsSwap.Item -and [bool]$modResult.NoCardsSwap.HardStop) 'модульная проверка: без processingCards подменённый дубль должен отклоняться с HardStop'
             Check ($null -eq $modResult.NoCardsTamper.Item -and [bool]$modResult.NoCardsTamper.HardStop) 'модульная проверка: без processingCards изменённый файл действующей карточки должен отклоняться с HardStop'

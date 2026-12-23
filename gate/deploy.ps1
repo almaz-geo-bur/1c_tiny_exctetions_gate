@@ -3307,17 +3307,28 @@ function Resolve-CheckedProcessingCard {
         if ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem)) {
             return [pscustomobject]@{ Item = $null; Reason = ("{0}: карточка отключена или помечена на удаление после прогона" -f $ObjName); HardStop = $true }
         }
+        $cardSha = ([string](Get-JsonValue $card 'hash' '')).Replace('-', '').ToLowerInvariant()
+        $nowSha = if ($null -ne $NowItem) { ([string](Get-JsonValue $NowItem 'Hash' '')).Replace('-', '').ToLowerInvariant() } else { '' }
         if ($cardUse) {
+            if ($sameNameCards.Count -gt 1 -and $nowSha -and $cardSha -and $nowSha -ne $cardSha) {
+                return [pscustomobject]@{ Item = $null; Reason = ("{0}: в temp не та обработка, что проверял прогон" -f $ObjName); HardStop = $true }
+            }
             return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
         if ($sameNameCards.Count -le 1) {
             return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
         if (-not $anyEmptyHash -and $distinctHashes.Count -eq 1) {
-            return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
+            if ($nowSha -and $nowSha -eq $cardSha) {
+                return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
+            }
+            return [pscustomobject]@{ Item = $null; Reason = ("{0}: в temp не та обработка, что проверял прогон" -f $ObjName); HardStop = $true }
         }
         if (& $testKitProof $card) {
-            return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
+            if ($nowSha -and $nowSha -eq $cardSha -and (& $testKitProof $NowItem)) {
+                return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
+            }
+            return [pscustomobject]@{ Item = $null; Reason = ("{0}: в temp не та обработка, что проверял прогон" -f $ObjName); HardStop = $true }
         }
         return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона несколько карточек без признака публикации — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
     }
@@ -3348,6 +3359,13 @@ function Resolve-CheckedProcessingCard {
             }
         }
         return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
+    }
+    if ($sameTemp.Count -gt 1) {
+        $thenSha = ([string](Get-JsonValue $thenItem 'hash' '')).Replace('-', '').ToLowerInvariant()
+        $nowSha = if ($null -ne $NowItem) { ([string](Get-JsonValue $NowItem 'Hash' '')).Replace('-', '').ToLowerInvariant() } else { '' }
+        if (-not $thenSha -or -not $nowSha -or $nowSha -ne $thenSha) {
+            return [pscustomobject]@{ Item = $null; Reason = ("{0}: в temp не та обработка, что проверял прогон" -f $ObjName); HardStop = $true }
+        }
     }
     return [pscustomobject]@{ Item = $thenItem; Reason = ''; HardStop = $false }
 }
