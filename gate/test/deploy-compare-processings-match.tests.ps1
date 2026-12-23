@@ -326,6 +326,7 @@
             if ($null -ne $checked1) {
                 Check ([bool]$checked1.ok) 'снимок 1 должен иметь ok=true'
                 Check ($null -ne $checked1.processingCards.PSObject.Properties[$refDisabled] -and $null -ne $checked1.processingCards.PSObject.Properties[$refActive]) 'снимок 1 должен содержать обе ссылки в processingCards'
+                Check ([string]$checked1.processingCards.$refDisabled.use -eq 'Отключена' -and [string]$checked1.processingCards.$refActive.use -eq 'Используется') 'снимок 1 должен сохранять признак публикации use в processingCards'
                 Check ([string]$checked1.processings.'ОтчётЦен'.hash -eq $activeHash) ("снимок 1: processings['ОтчётЦен'] должен указывать на действующую карточку ({0}), получили {1}" -f $activeHash, [string]$checked1.processings.'ОтчётЦен'.hash)
             }
 
@@ -388,6 +389,41 @@
             Check ($r4.ExitCode -eq 0 -and $r4.Unexpected.Count -eq 0) ("сценарий 4: старый снимок без processingCards завершился с кодом {0}, unexpected: {1}" -f $r4.ExitCode, ($r4.Unexpected -join ', '))
             $rec4 = Get-DeployRecord $sb4
             Check ($null -ne $rec4 -and $rec4.outcome -eq 'updated') 'сценарий 4: нет итога updated'
+
+            # Сценарий 5: перестановка статусов двух существующих карточек при неизменных ссылках и файлах.
+            $swappedA = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.0'; kind = 'Дополнительный отчет'; content = $printOld; deleted = $false; use = 'Используется'; ref = $refDisabled }
+            $swappedB = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '2.0'; kind = 'Дополнительный отчет'; content = $printNew; deleted = $false; use = 'Отключена'; ref = $refActive }
+            $sb5 = New-Sandbox ($Name + '-s5') -Config $deployConfig
+            & $writeVerdict $sb5 $checked1
+            $com5 = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($swappedA, $swappedB) -ProdProcessings @((& $newProdActive))
+            $com5.useRegistrationReceipt = $true
+            $r5 = Invoke-Script -Sandbox $sb5 -Script 'deploy.ps1' -Com $com5 -Fake $deployFake -Answers $deployAnswers
+            $out5 = $r5.Output -join "`n"
+            Check ($r5.ExitCode -ne 0) 'сценарий 5: переключение на отключённый дубль после прогона должно останавливать выкладку'
+            Check ($out5 -match 'карточка была отключена во время прогона' -and $out5 -match 'Изменился проверенный комплект') 'сценарий 5: нет ожидаемого сообщения об отключённом дубле'
+
+            # Сценарий 6: старый снимок с processingCards без поля use (совместимость и защита от подмены дубля).
+            $checkedNoUse = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            foreach ($prop in $checkedNoUse.processingCards.PSObject.Properties) {
+                $prop.Value.PSObject.Properties.Remove('use')
+            }
+            $sb6ok = New-Sandbox ($Name + '-s6-ok') -Config $deployConfig
+            & $writeVerdict $sb6ok $checkedNoUse
+            $com6ok = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com6ok.useRegistrationReceipt = $true
+            $r6ok = Invoke-Script -Sandbox $sb6ok -Script 'deploy.ps1' -Com $com6ok -Fake $deployFake -Answers $deployAnswers
+            Check ($r6ok.ExitCode -eq 0 -and $r6ok.Unexpected.Count -eq 0) ("сценарий 6 (совместимость): старый снимок без use завершился с кодом {0}, unexpected: {1}" -f $r6ok.ExitCode, ($r6ok.Unexpected -join ', '))
+            $rec6ok = Get-DeployRecord $sb6ok
+            Check ($null -ne $rec6ok -and $rec6ok.outcome -eq 'updated') 'сценарий 6 (совместимость): нет итога updated'
+
+            $sb6swap = New-Sandbox ($Name + '-s6-swap') -Config $deployConfig
+            & $writeVerdict $sb6swap $checkedNoUse
+            $com6swap = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($swappedA, $swappedB) -ProdProcessings @((& $newProdActive))
+            $com6swap.useRegistrationReceipt = $true
+            $r6swap = Invoke-Script -Sandbox $sb6swap -Script 'deploy.ps1' -Com $com6swap -Fake $deployFake -Answers $deployAnswers
+            $out6swap = $r6swap.Output -join "`n"
+            Check ($r6swap.ExitCode -ne 0) 'сценарий 6 (перестановка): старый снимок без use должен отклонять переключение на дубль'
+            Check ($out6swap -match 'не подтверждено, что эта карточка действовала' -and $out6swap -match 'Изменился проверенный комплект') 'сценарий 6 (перестановка): нет ожидаемого сообщения'
         }
     }
 )

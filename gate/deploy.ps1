@@ -4681,8 +4681,9 @@ if ($SnapshotTemp) {
         $snapProcActiveSet = @{}
         foreach ($snapProc in @($snapData.Processings | Sort-Object ObjName, Ref)) {
             $snapObjName = [string]$snapProc.ObjName
-            $snapshot.processingCards[[string]$snapProc.Ref] = [ordered]@{ name = $snapObjName; version = [string]$snapProc.Version; hash = [string]$snapProc.Hash }
-            $snapActive = ([string](Get-JsonValue $snapProc 'Use' '') -ne 'Отключена')
+            $snapUse = [string](Get-JsonValue $snapProc 'Use' '')
+            $snapshot.processingCards[[string]$snapProc.Ref] = [ordered]@{ name = $snapObjName; version = [string]$snapProc.Version; hash = [string]$snapProc.Hash; use = $snapUse }
+            $snapActive = ($snapUse -ne 'Отключена')
             if (-not $snapshot.processings.Contains($snapObjName) -or ($snapActive -and -not $snapProcActiveSet.ContainsKey($snapObjName))) {
                 $snapshot.processings[$snapObjName] = [ordered]@{ version = [string]$snapProc.Version; hash = [string]$snapProc.Hash }
                 if ($snapActive) { $snapProcActiveSet[$snapObjName] = $true }
@@ -11049,14 +11050,28 @@ else {
         if ($vendorProcessings -contains $proc.ObjName) {
             $checked = Get-JsonValue $lastVerdict 'checkedState' $null
             $checkedCards = Get-JsonValue $checked 'processingCards' $null
+            $checkedProcs = Get-JsonValue $checked 'processings' $null
             $tempRef = [string](Get-JsonValue $proc 'TempRef' '')
             $checkedFile = $null
             if ($null -ne $checkedCards -and $tempRef) {
                 $card = Get-JsonValue $checkedCards $tempRef $null
-                if ($null -ne $card -and [string](Get-JsonValue $card 'name' '') -ceq [string]$proc.ObjName) { $checkedFile = $card }
+                if ($null -ne $card -and [string](Get-JsonValue $card 'name' '') -ceq [string]$proc.ObjName) {
+                    $cardUse = [string](Get-JsonValue $card 'use' '')
+                    $sameNameCount = @($checkedCards.PSObject.Properties | Where-Object { [string](Get-JsonValue $_.Value 'name' '') -ceq [string]$proc.ObjName }).Count
+                    if ($cardUse -eq 'Отключена') {
+                        $checkedFile = $null
+                    }
+                    elseif (-not $cardUse -and $sameNameCount -gt 1 -and $null -ne $checkedProcs) {
+                        $byNameHash = [string](Get-JsonValue (Get-JsonValue $checkedProcs $proc.ObjName $null) 'hash' '')
+                        if (-not $byNameHash -or [string](Get-JsonValue $card 'hash' '') -eq $byNameHash) { $checkedFile = $card }
+                    }
+                    else {
+                        $checkedFile = $card
+                    }
+                }
             }
             elseif ($null -ne $checked) {
-                $checkedFile = Get-JsonValue (Get-JsonValue $checked 'processings' $null) $proc.ObjName $null
+                $checkedFile = Get-JsonValue $checkedProcs $proc.ObjName $null
             }
             $wanted = ([string](Get-JsonValue $checkedFile 'hash' '')).Replace('-', '')
             if (-not (Get-JsonValue $checked 'ok' $false) -or $wanted -notmatch '^[0-9a-f]{64}$' -or
@@ -11185,10 +11200,14 @@ else {
                     }
                 }
                 $thenItem = $null
+                $thenUse = ''
+                $thenFromCard = $false
                 if ($null -ne $checkedCards -and $tempRef) {
                     $card = Get-JsonValue $checkedCards $tempRef $null
                     if ($null -ne $card -and [string](Get-JsonValue $card 'name' '') -ceq [string]$checkProc.ObjName) {
                         $thenItem = $card
+                        $thenUse = [string](Get-JsonValue $card 'use' '')
+                        $thenFromCard = $true
                     }
                 }
                 elseif ($null -ne $checkedProc) {
@@ -11196,6 +11215,20 @@ else {
                 }
                 if ($null -eq $thenItem) { $mismatch.Add(("{0}: прогон эту обработку не проверял" -f $checkProc.ObjName)); continue }
                 if ($nowItem.Count -eq 0 -or -not [string]$nowItem[0].Hash) { $unconfirmed.Add([string]$checkProc.ObjName); continue }
+                if ($thenFromCard) {
+                    if ($thenUse -eq 'Отключена' -and (Test-ProcessingCardActive $nowItem[0])) {
+                        $mismatch.Add(("{0}: карточка была отключена во время прогона" -f $checkProc.ObjName)); continue
+                    }
+                    if (-not $thenUse -and $null -ne $checkedProc) {
+                        $sameNameCount = @($checkedCards.PSObject.Properties | Where-Object { [string](Get-JsonValue $_.Value 'name' '') -ceq [string]$checkProc.ObjName }).Count
+                        if ($sameNameCount -gt 1) {
+                            $byNameHash = [string](Get-JsonValue (Get-JsonValue $checkedProc $checkProc.ObjName $null) 'hash' '')
+                            if (-not $byNameHash -or [string](Get-JsonValue $thenItem 'hash' '') -ne $byNameHash) {
+                                $mismatch.Add(("{0}: в снимке прогона не подтверждено, что эта карточка действовала" -f $checkProc.ObjName)); continue
+                            }
+                        }
+                    }
+                }
                 if ([string]$nowItem[0].Hash -ne [string](Get-JsonValue $thenItem 'hash' '')) { $mismatch.Add(("{0}: в temp не та обработка, что проверял прогон" -f $checkProc.ObjName)) }
             }
             if ($mismatch.Count -gt 0) {
