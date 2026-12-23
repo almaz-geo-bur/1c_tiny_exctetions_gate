@@ -5567,6 +5567,15 @@ exit 0
             Check (-not $body.Contains('»')) 'Не воспроизведено повторное маскирование'
             $legacy = @{ run='20000102-010203'; stage='crash'; title='ОСТАНОВЛЕН'; verdict='RED'; body=($body + ('x' * 64000)) }
             [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)
+            $ordinary = 'Не удалось открыть окно «Печать»'
+            Check (-not (Test-LegacyModalContent $ordinary)) 'Пропущено обычное описание ошибки'
+            $masked = $body.Replace('окно', '***')
+            Check (Test-LegacyModalContent $masked) 'Маска в сообщении скрыла старый формат'
+            Check (Test-LegacyModalContent ('Таймаут, обнаружен модальный диалог: ' + $masked)) 'Не обнаружен текст в сообщении таймаута'
+            Check (Test-LegacyModalContent ('Модальный диалог на скрытом рабочем столе (шаг, 10 с): ' + $masked)) 'Не обнаружен текст в предупреждении'
+            [IO.File]::WriteAllText((Join-Path $dir 'run.log'), ('Таймаут, обнаружен модальный диалог: ' + $body), $utf8Bom)
+            $packet = New-PublishPacket $dir 'crash' 'отмена' '' @(@{Name='UnlockCode'; Value='окно'})
+            Check ($packet.body -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Диагностика попала в новый пакет до отправки'
             $state = Get-PublishState $dir
             $state['sentPart'] = 1
             $before = $env:CI_FAKE_HTTP
@@ -5580,6 +5589,9 @@ exit 0
                 Check $interrupted 'Отправка без связи не должна считаться успешной'
                 Remove-Item -LiteralPath $offline -Force
                 Send-ReportParts $dir 'crash' '' '' 'owner/repo' 'fake-token' @() $state
+                # Возврат после сохранения номера части, но до отметки о завершении.
+                $reloaded = Get-PublishState $dir
+                Send-ReportParts $dir 'crash' '' '' 'owner/repo' 'fake-token' @() $reloaded
                 $sent = @(Get-ChildItem -LiteralPath $http.FullName -Filter 'dispatch-*.json')
                 Check ($sent.Count -eq 1) 'Ожидался один краткий итог'
                 foreach ($item in $sent) {
@@ -5608,7 +5620,7 @@ exit 0
             [System.IO.File]::WriteAllText((Join-Path $broken 'run.log'), "00:00:01 загрузка`r`n", $utf8Bom)
             # В очереди старой версии мог остаться пакет с многострочным текстом окна.
             $dispatch = New-Item -ItemType Directory -Path (Join-Path $broken 'dispatch')
-            $oldBody = "ОБОРВАЛСЯ`r`nТаймаут, обнаружен модальный диалог: окно «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
+            $oldBody = "ОБОРВАЛСЯ`r`nТаймаут, обнаружен модальный диалог: *** «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
             $legacy = @{ run='20000101-000000'; stage='broken'; title='ОБОРВАЛСЯ'; verdict='RED'; body=$oldBody }
             $saved = Join-Path $dispatch.FullName 'broken.json'
             [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)

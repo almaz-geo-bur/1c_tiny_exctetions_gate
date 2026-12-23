@@ -1211,7 +1211,7 @@ function Wait-UiProcess {
                     $modalWarned = $true
                     $script:UiLastModalBlocker = [string]$blocker.Summary
                     $stage = Get-UiTelemetryStage $Title
-                    $msg = ('Модальный диалог на скрытом рабочем столе ({0}, {1} с) {2}' -f $stage, [int]($elapsed - $modalFirstAt), $script:UiLastModalBlocker)
+                    $msg = ('Скрытый диалог ({0}, {1} с) {2}' -f $stage, [int]($elapsed - $modalFirstAt), $script:UiLastModalBlocker)
                     if (Get-Command Write-RunLog -CommandType Function -ErrorAction SilentlyContinue) {
                         try { Write-RunLog ('[WARN] ' + $msg) } catch { }
                     }

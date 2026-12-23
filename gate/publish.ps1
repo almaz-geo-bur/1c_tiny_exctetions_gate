@@ -99,12 +99,12 @@ function Get-PublishState {
     # Что хотели отправить (wanted) и что ушло (sent): verdict, final, crash, broken; message - причина остановки.
     # filesWanted, filesSent, filesError - то же для файлов прогона в git (RunFilesRepo).
     param([string]$Dir)
-    $state = [ordered]@{ wanted = ''; sent = ''; message = ''; error = ''; time = ''; filesWanted = ''; filesSent = ''; filesError = ''; filesRoute = ''; sentPart = 0 }
+    $state = [ordered]@{ wanted = ''; sent = ''; message = ''; error = ''; time = ''; filesWanted = ''; filesSent = ''; filesError = ''; filesRoute = ''; sentPart = 0; shortReportKind = '' }
     $text = Read-TextFile (Join-Path $Dir 'publish.json')
     if ($text) {
         try {
             $read = $text | ConvertFrom-Json
-            foreach ($name in @('wanted', 'sent', 'message', 'error', 'time', 'filesWanted', 'filesSent', 'filesError', 'filesRoute', 'sentPart')) {
+            foreach ($name in @('wanted', 'sent', 'message', 'error', 'time', 'filesWanted', 'filesSent', 'filesError', 'filesRoute', 'sentPart', 'shortReportKind')) {
                 if ($null -ne $read.PSObject.Properties[$name]) { $state[$name] = [string]$read.$name }
             }
         }
@@ -363,11 +363,15 @@ function Read-RunFileText {
 }
 
 function Test-LegacyModalContent {
-    # До обезличивания в журнал попадало «окно «заголовок» (класс)» и текст
-    # произвольной длины с переводами строк. Удалять только одну строку опасно.
+    # В старой версии диалог встречается в предупреждении, таймауте и списке окон.
+    # Маскирование могло заменить слово «окно» или поглотить закрывающую кавычку.
     param([string]$Text)
-    # При повторном маскировании параметра URL закрывающая кавычка могла исчезнуть.
-    return $Text.Contains('окно «') -or $Text.Contains('окно \u00ab') -or $Text.Contains('окно \u00AB')
+    if (-not $Text) { return $false }
+    if ($Text.Contains('Модальный диалог на скрытом рабочем столе (')) { return $true }
+    if ($Text -match 'Таймаут, обнаружен модальный диалог: (?!modal-dialog/blocked)') { return $true }
+    if (-not ($Text.Contains('«') -or $Text.Contains('\u00'))) { return $false }
+    if ($Text -notmatch '(?:окно|\*{3}) (?:«|\\u00ab)') { return $false }
+    return $Text -match '(?:»|\\u00bb|\*{3}) \('
 }
 
 function Get-RunFileList {
@@ -721,6 +725,9 @@ function New-PublishPacket {
     if ($isOperation) {
         $body = "### $title`n$($meta.started) · $user · гейт $($meta.gateVersion) · $duration с`n`n$body"
     }
+    # Проверяем до маскирования. В старом многострочном диалоге нельзя надёжно
+    # определить конец текста, поэтому вместо подробностей публикуем только итог.
+    if (Test-LegacyModalContent $body) { $body = $title + ' · Подробности скрытого диалога оставлены в локальном отчёте.' }
     return [ordered]@{
         run = $id; stage = $Kind; verdict = $verdict; title = (Protect-GateReportText $title $Secrets)
         body = (Protect-GateReportText $body $Secrets); operation = $launch.operation; outcome = $outcome; launch = $meta
@@ -741,7 +748,10 @@ function Send-ReportParts {
     # Локальный оригинал остаётся неизменным, исход передаётся в полях пакета.
     if (Test-LegacyModalContent ([string]$packet.body)) {
         # Номер части старой версии к новому одночастному итогу не относится.
-        $State['sentPart'] = 0
+        if ($State['shortReportKind'] -ne $Kind) {
+            $State['sentPart'] = 0
+            $State['shortReportKind'] = $Kind
+        }
         $packet.body = ([string]$packet.title + ' · Подробности скрытого диалога оставлены в локальном отчёте.')
     }
     $body = [string]$packet.body
