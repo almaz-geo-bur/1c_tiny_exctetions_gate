@@ -5568,6 +5568,7 @@ exit 0
             $legacy = @{ run='20000102-010203'; stage='crash'; title='ОСТАНОВЛЕН'; verdict='RED'; body=($body + ('x' * 64000)) }
             [IO.File]::WriteAllText($saved, ($legacy | ConvertTo-Json -Compress), $utf8Bom)
             $ordinary = 'Не удалось открыть окно «Печать»'
+            $ordinary += "`r`nЗадание «Проверка» (12 с)"
             Check (-not (Test-LegacyModalContent $ordinary)) 'Пропущено обычное описание ошибки'
             $masked = $body.Replace('окно', '***')
             Check (Test-LegacyModalContent $masked) 'Маска в сообщении скрыла старый формат'
@@ -5576,6 +5577,18 @@ exit 0
             [IO.File]::WriteAllText((Join-Path $dir 'run.log'), ('Таймаут, обнаружен модальный диалог: ' + $body), $utf8Bom)
             $packet = New-PublishPacket $dir 'crash' 'отмена' '' @(@{Name='UnlockCode'; Value='окно'})
             Check ($packet.body -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Диагностика попала в новый пакет до отправки'
+            $maskedPwd = Protect-GateReportText 'окно «PII-MODAL Pwd=» (#32770): BUSINESS-MODAL'
+            Check (Test-LegacyModalContent $maskedPwd) 'Не распознано замаскированное поле пароля'
+            Check (Test-LegacyModalContent (@{msg=$maskedPwd} | ConvertTo-Json -Compress)) 'Не распознано маскирование в JSON'
+            Check (Test-LegacyModalContent 'Окна клиента: ***но «PII-MODAL» (#32770): BUSINESS-MODAL') 'Не распознана частичная маска'
+            $verdictPath = Join-Path $dir 'verdict.json'
+            foreach ($decision in @('kept','rolledBack','rollbackFailed')) {
+                $verdict = @{ verdict='RED'; baseKey='sample'; kit='demo'; kitDecision=$decision }
+                [IO.File]::WriteAllText($verdictPath, ($verdict | ConvertTo-Json), $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $dir 'summary.txt'), $maskedPwd, $utf8Bom)
+                $short = New-PublishPacket $dir 'final' '' '' @()
+                Check ($short.body.Contains($decision) -and $short.body -notmatch 'PII-MODAL|BUSINESS-MODAL') 'В кратком отчёте нужно сохранить решение по комплекту без текста окна'
+            }
             $state = Get-PublishState $dir
             $state['sentPart'] = 1
             $before = $env:CI_FAKE_HTTP
@@ -5597,6 +5610,7 @@ exit 0
                 foreach ($item in $sent) {
                     $raw = [IO.File]::ReadAllText($item.FullName)
                     $part = ($raw | ConvertFrom-Json).client_payload
+                    Check ($part.body.Contains('rollbackFailed')) 'Досылка не сообщает о неполном откате'
                     Check ($part.part -eq 1 -and $part.parts -eq 1 -and $raw -notmatch 'PII-MODAL|BUSINESS-MODAL') 'Утечка или нарушение нумерации частей'
                 }
             } finally { $env:CI_FAKE_HTTP = $before }
@@ -5893,6 +5907,8 @@ exit 0
                 [System.IO.File]::WriteAllBytes((Join-Path $r.RunDir 'saved.cfe'), [byte[]]@(0, 1, 2, 3))
             }
             if ($r.RunDir) {
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-pwd.txt'), 'окно «PII-MODAL Pwd="***" (#32770): BUSINESS-MODAL', $utf8Bom)
+                [IO.File]::WriteAllText((Join-Path $r.RunDir 'ordinary-window.txt'), "Не удалось открыть окно «Печать»`r`nЗадание «Проверка» (12 с)", $utf8Bom)
                 $legacyText = "[WARN] Модальный диалог на скрытом рабочем столе (шаг, 10 с): окно «PII-MODAL» (#32770):`r`nBUSINESS-MODAL"
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-dialog.log'), $legacyText, $utf8Bom)
                 [IO.File]::WriteAllText((Join-Path $r.RunDir 'legacy-ansi.txt'), $legacyText.Replace('PII-MODAL»','PII-MODAL ?token=***'), $ansi)
@@ -5906,7 +5922,8 @@ exit 0
             $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
             if ($head -and $id) {
                 $files = (Read-GhFakeCommit $gh $head).Files
-                foreach ($oldName in @('legacy-dialog.log','legacy-ansi.txt')) {
+                Check ($files.ContainsKey(('runs/{0}/ordinary-window.txt' -f $id))) 'Исключён обычный файл с упоминанием окна'
+                foreach ($oldName in @('legacy-dialog.log','legacy-ansi.txt','legacy-pwd.txt')) {
                     Check (-not $files.ContainsKey(('runs/{0}/{1}' -f $id, $oldName))) 'Старый журнал с текстом окна попал в публикацию'
                 }
                 $retryLog = $utf8.GetString((Get-GhBlob $gh $files[('runs/{0}/run.log' -f $id)]))

@@ -370,8 +370,28 @@ function Test-LegacyModalContent {
     if ($Text.Contains('Модальный диалог на скрытом рабочем столе (')) { return $true }
     if ($Text -match 'Таймаут, обнаружен модальный диалог: (?!modal-dialog/blocked)') { return $true }
     if (-not ($Text.Contains('«') -or $Text.Contains('\u00'))) { return $false }
-    if ($Text -notmatch '(?:окно|\*{3}) (?:«|\\u00ab)') { return $false }
-    return $Text -match '(?:»|\\u00bb|\*{3}) \('
+    # Отдельная запись Save-ProcessWindows возможна без строки предупреждения.
+    # Определяем начало по месту записи, без поиска закрывающей кавычки после заголовка.
+    if ($Text -match 'окна клиента:\s+(?!modal-dialog/blocked)[^\r\n]{0,80}(?:«|\\u00ab)') { return $true }
+    return $Text -match '(?im)(?:^\s*|[:;|]\s+|"\s*:\s*")(?:(?:окно|[окн]{0,3}(?:\*{3}[окн]{0,3}){1,4})\s+)(?:«|\\u00ab)'
+}
+
+function Get-ShortModalReport {
+    # В ответе остаются только сформированный гейтом заголовок и решение из verdict.json.
+    param([string]$Dir, [string]$Title)
+    $decision = ''
+    try {
+        $raw = Read-TextFile (Join-Path $Dir 'verdict.json')
+        if ($raw) { $decision = [string](($raw | ConvertFrom-Json).kitDecision) }
+    }
+    catch { $decision = '' }
+    $result = switch -CaseSensitive ($decision) {
+        'kept' { 'kept. Комплект оставлен в базе.' }
+        'rolledBack' { 'rolledBack. Комплект откачен.' }
+        'rollbackFailed' { 'rollbackFailed. **Откат не удался**. Состояние базы требует проверки.' }
+        default { 'Решение по комплекту не подтверждено.' }
+    }
+    return "$Title · $result Подробности скрытого диалога оставлены в локальном отчёте."
 }
 
 function Get-RunFileList {
@@ -727,7 +747,7 @@ function New-PublishPacket {
     }
     # Проверяем до маскирования. В старом многострочном диалоге нельзя надёжно
     # определить конец текста, поэтому вместо подробностей публикуем только итог.
-    if (Test-LegacyModalContent $body) { $body = $title + ' · Подробности скрытого диалога оставлены в локальном отчёте.' }
+    if (Test-LegacyModalContent $body) { $body = Get-ShortModalReport $Dir $title }
     return [ordered]@{
         run = $id; stage = $Kind; verdict = $verdict; title = (Protect-GateReportText $title $Secrets)
         body = (Protect-GateReportText $body $Secrets); operation = $launch.operation; outcome = $outcome; launch = $meta
@@ -752,7 +772,7 @@ function Send-ReportParts {
             $State['sentPart'] = 0
             $State['shortReportKind'] = $Kind
         }
-        $packet.body = ([string]$packet.title + ' · Подробности скрытого диалога оставлены в локальном отчёте.')
+        $packet.body = Get-ShortModalReport $Dir ([string]$packet.title)
     }
     $body = [string]$packet.body
     # Один символ UTF-16 в JSON занимает не более 6 байт. Запас оставлен под метаданные.
