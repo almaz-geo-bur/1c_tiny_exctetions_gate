@@ -453,7 +453,9 @@ foreach ($mode in @('fresh', 'cached')) {
                 $hash = [System.Security.Cryptography.SHA256]::Create()
                 try { $known = [BitConverter]::ToString($hash.ComputeHash($utf8.GetBytes('sample'))).Replace('-', '').ToLowerInvariant() }
                 finally { $hash.Dispose() }
-                [IO.File]::WriteAllText((Join-Path $root 'selfcheck.last.txt'), ('fingerprint=' + $known), $utf8Bom)
+                foreach ($namePart in @('last', 'info')) {
+                    [IO.File]::WriteAllLines((Join-Path $root ("selfcheck.{0}.txt" -f $namePart)), [string[]]@(('fingerprint=' + $known), 'run=sample'), $utf8Bom)
+                }
                 $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Fake $fake
                 Check-Common $r
                 Check-Verdict $r 'GREEN' 0
@@ -556,6 +558,74 @@ foreach ($mode in @('fresh', 'cached')) {
         Check-Verdict $valid 'YELLOW' 2
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $valid.RunDir | Out-Null
         Check ($LASTEXITCODE -eq 0 -and [IO.File]::ReadAllText($snap, $utf8).Contains('Количество=2')) 'подтверждённое изменение содержимого должно приниматься вручную'
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец
+
+# ** Хлебников С.Ю. 20261223 После отката нельзя пропускать полный замер по отпечатку от других записей.
+@{
+    Name = 'gate-snapshot-version-rollback'
+    Text = 'повтор установки без явного замера после отката выявляет вернувшуюся ошибку'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        [void][IO.Directory]::CreateDirectory($root)
+        $knownError = '[ОШИБКА] ' + $errorTasks[1].key + ' :: ' + $errorTasks[1].lines[0].Substring('[ОШИБКА] '.Length)
+        [IO.File]::WriteAllLines((Join-Path $root 'selfcheck.norm.txt'), [string[]]@($knownError), $utf8Bom)
+        $fake = @{ selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $errorTasks; fingerprint = 'после' }) }
+        $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Rollback' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
+        Check-Common $r
+        Check-Verdict $r 'RED' 1
+        Check ($r.Verdict.kitDecision -eq 'rolledBack') 'не выполнен откат тестового комплекта'
+        Reset-FakeState $sb
+        $repeat = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
+        Check-Common $repeat
+        Check-Verdict $repeat 'RED' 1
+        Check-Step $repeat 'Самопроверка после загрузки' 'FAIL'
+        Check ((Get-Step $repeat 'Самопроверка до загрузки').detail -notmatch 'не запускалась') 'отпечаток другого набора отменил нужную проверку'
+    }
+}
+
+foreach ($defect in @('missing', 'incomplete')) {
+    @{
+        Name = "gate-snapshot-version-resume-$defect"
+        Text = 'потерянный или повреждённый файл полного замера при продолжении не даёт перейти на старый эталон'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $root = Join-Path $sb 'baseline\erp_temp_test'
+            [void][IO.Directory]::CreateDirectory($root)
+            $norm = Join-Path $root 'selfcheck.norm.txt'
+            $snap = Join-Path $root 'selfcheck.snapshots.txt'
+            [IO.File]::WriteAllText($norm, '[ОК] эталон', $utf8Bom)
+            [IO.File]::WriteAllLines($snap, [string[]]@('@@snap печать|Образец', '|Количество=1', '@@snap-end'), $utf8Bom)
+            $original = [IO.File]::ReadAllText($snap, $utf8)
+            $before = New-ExchangeTasks 'Количество=1'
+            $after = New-ExchangeTasks 'Количество=2'
+            $fake = @{ selfcheck = @(@{ tasks = $before }, @{ tasks = $after; fingerprint = 'после' }) }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
+            Check-Common $r
+            Check-Verdict $r 'YELLOW' 2
+            $sample = Join-Path $r.RunDir 'selfcheck-before.snapshots.txt'
+            if ($Name.EndsWith('-missing')) {
+                Rename-Item -LiteralPath $sample -NewName 'sample-missing.txt'
+            }
+            else {
+                [IO.File]::WriteAllText($sample, [IO.File]::ReadAllText($sample, $utf8).Replace('Количество=1', 'Количество=2'), $utf8Bom)
+            }
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+            Check ($LASTEXITCODE -ne 0) 'повреждённые файлы полного замера нельзя принять вручную'
+            Reset-FakeState $sb
+            $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
+                selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
+            }
+            Check-Common $repeat
+            Check-Verdict $repeat 'YELLOW' 2
+            Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
+            Check ((Get-Step $repeat 'Самопроверка после загрузки').detail -match 'полного замера') 'нет причины отказа от сравнения'
+            Check ([IO.File]::ReadAllText($snap, $utf8) -ceq $original -and [IO.File]::ReadAllText($norm, $utf8) -ceq '[ОК] эталон') 'изменён прежний эталон'
+        }
     }
 }
 # ** Хлебников С.Ю. 20261223 конец
