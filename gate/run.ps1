@@ -2809,18 +2809,36 @@ function Get-SelfCheckSampleStamp {
     return ($stamps -join '|')
 }
 
+function Test-SelfCheckStampRecord {
+    # У завершённого прогона сведения о замерах должны совпадать в двух независимых файлах.
+    # В прежнем формате контрольных сумм нет в обоих файлах.
+    param($State, $Verdict)
+    $stamps = $Verdict.PSObject.Properties['sampleStamps']
+    if ($null -eq $stamps) {
+        return ($null -eq $State -or ($null -eq $State.PSObject.Properties['beforeStamp'] -and $null -eq $State.PSObject.Properties['afterStamp']))
+    }
+    if ($null -eq $State -or $null -eq $stamps.Value) { return $false }
+    foreach ($key in @('fullBefore', 'beforeStamp', 'afterStamp')) {
+        $actual = $State.PSObject.Properties[$key]
+        $expected = $stamps.Value.PSObject.Properties[$key]
+        if ($null -eq $actual -or $null -eq $expected -or $actual.Value -cne $expected.Value) { return $false }
+    }
+    return (-not $State.fullBefore -or [bool]$State.beforeStamp)
+}
+
 function Assert-AcceptedSnapshotVersions {
-    param([string]$RunPath, [string]$Baseline)
+    param([string]$RunPath, [string]$Baseline, $Verdict)
     $resumePath = Join-Path $RunPath 'resume.json'
-    if (Test-Path -LiteralPath $resumePath) {
-        $state = Get-Content -LiteralPath $resumePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $state = $null
+    if (Test-Path -LiteralPath $resumePath) { $state = Get-Content -LiteralPath $resumePath -Raw -Encoding UTF8 | ConvertFrom-Json }
+    if (-not (Test-SelfCheckStampRecord $state $Verdict)) {
+        throw 'Сведения полного замера утрачены. Нужен новый замер. Эталоны не изменены.'
+    }
+    if ($null -ne $Verdict.PSObject.Properties['sampleStamps']) {
         foreach ($label in @('before', 'after')) {
-            $stamp = $state.PSObject.Properties[($label + 'Stamp')]
-            $full = $state.PSObject.Properties['fullBefore']
-            if ($label -eq 'before' -and $null -ne $full -and $full.Value -and ($null -eq $stamp -or -not $stamp.Value)) {
-                throw 'Сведения полного замера утрачены. Нужен новый замер. Эталоны не изменены.'
-            }
-            if ($null -ne $stamp -and $stamp.Value -and $stamp.Value -cne (Get-SelfCheckSampleStamp $RunPath $label)) {
+            $stamp = [string]$state.PSObject.Properties[($label + 'Stamp')].Value
+            $required = $stamp -or ($label -eq 'after' -and (Test-Path -LiteralPath (Join-Path $RunPath 'selfcheck-after.norm.txt')))
+            if ($required -and $stamp -cne (Get-SelfCheckSampleStamp $RunPath $label)) {
                 throw 'Файлы полного замера утрачены или изменены. Нужен новый замер. Эталоны не изменены.'
             }
         }
@@ -2867,7 +2885,7 @@ function Set-AcceptedBaseline {
         throw "Комплект прогона $($acceptMeta.runId) откатывали: его замечания принять как известные нельзя, в базе стоит не он."
     }
     $baselineTarget = Join-Path (Join-Path $Root 'baseline') $acceptMeta.baseKey
-    Assert-AcceptedSnapshotVersions -RunPath $acceptDir -Baseline $baselineTarget
+    Assert-AcceptedSnapshotVersions -RunPath $acceptDir -Baseline $baselineTarget -Verdict $acceptMeta
     if (-not (Test-Path -LiteralPath $baselineTarget)) {
         New-Item -ItemType Directory -Path $baselineTarget | Out-Null
     }
@@ -4024,6 +4042,10 @@ function Get-ResumePlan {
     $plan.Record = $record
     $state = $record.State
     if ($null -eq $state) { $plan.Reason = 'прогон сделан версией гейта без продолжения (в папке нет resume.json): только новый прогон'; return $plan }
+    if ($null -ne $record.Verdict -and -not (Test-SelfCheckStampRecord $state $record.Verdict)) {
+        $plan.Reason = 'сведения полного замера утрачены или изменены: нужен новый прогон'
+        return $plan
+    }
     if ([string](Get-UiField $state 'baseKey' '') -ne $baseKey) { $plan.Reason = ('прогон другой базы ({0})' -f (Get-UiField $state 'baseKey' '')); return $plan }
     $targetDir = Get-ResumeTargetDir
     if (-not $targetDir -or [System.IO.Path]::GetFullPath($targetDir).TrimEnd('\') -ne [System.IO.Path]::GetFullPath($Dir).TrimEnd('\')) {
@@ -11995,11 +12017,14 @@ $snapshotSource = $selfCheckSnapshotsFile
 $recordSource = $selfCheckReferenceFile
 # При State = same файл записей пуст. При полном замере он является источником даже без снимков.
 $beforeFilesInvalid = $false
-if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore -and -not $script:RunState.accepted) {
-    $recordSource = Join-Path $RunDir 'selfcheck-before.norm.txt'
-    $beforeSnapshots = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
+if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore) {
+    # Даже после принятия исходный файл обменов задаёт набор объектов для повторной выгрузки.
     $beforeFilesInvalid = $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')
-    if ($beforeFilesInvalid -or (Test-Path -LiteralPath $beforeSnapshots)) { $snapshotSource = $beforeSnapshots }
+    if (-not $script:RunState.accepted) {
+        $recordSource = Join-Path $RunDir 'selfcheck-before.norm.txt'
+        $beforeSnapshots = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
+        if ($beforeFilesInvalid -or (Test-Path -LiteralPath $beforeSnapshots)) { $snapshotSource = $beforeSnapshots }
+    }
 }
 # ** Хлебников С.Ю. 20261223 конец
 
@@ -12381,6 +12406,11 @@ function Write-RunSummary {
         verifiedActions = $script:VerifiedActionPackage
         requestedActionIds = @($script:GateActions | ForEach-Object { $_.Id })
         checkedState = $script:CheckedState
+    }
+    if ($null -ne $script:RunState) {
+        $summary | Add-Member -NotePropertyName sampleStamps -NotePropertyValue ([ordered]@{
+            fullBefore = $script:RunState.fullBefore; beforeStamp = $script:RunState.beforeStamp; afterStamp = $script:RunState.afterStamp
+        })
     }
     [System.IO.File]::WriteAllText((Join-Path $RunDir 'verdict.json'), ($summary | ConvertTo-Json -Depth 6), $Utf8Bom)
 

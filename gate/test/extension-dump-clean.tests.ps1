@@ -629,3 +629,78 @@ foreach ($defect in @('missing', 'incomplete')) {
     }
 }
 # ** Хлебников С.Ю. 20261223 конец
+
+# ** Хлебников С.Ю. 20261223 Приёмка и продолжение проверяют состояние обоих замеров.
+foreach ($defect in @('state', 'stamp')) {
+    @{
+        Name = "gate-snapshot-version-accept-missing-$defect"
+        Text = 'пропажа сведений о замере не разрешает принять подменённые движения'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $root = Join-Path $sb 'baseline\erp_temp_test'
+            $before = New-ExchangeTasks ''
+            $after = New-ExchangeTasks ''
+            $key = 'движения|Документ.Тест|11111111-2222-3333-4444-555555555555|v=0000000000000001'
+            $before[1].snapshots = @{ $key = 'Количество=1' }
+            $after[1].snapshots = @{ $key = 'Количество=2' }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+                selfcheck = @(@{ tasks = $before }, @{ tasks = $after; fingerprint = 'после' })
+            }
+            Check-Common $r
+            Check-Verdict $r 'YELLOW' 2
+            $snap = Join-Path $root 'selfcheck.snapshots.txt'
+            $original = [IO.File]::ReadAllText($snap, $utf8)
+            $sample = Join-Path $r.RunDir 'selfcheck-after.snapshots.txt'
+            [IO.File]::WriteAllText($sample, [IO.File]::ReadAllText($sample, $utf8).Replace('Количество=2', 'Количество=3'), $utf8Bom)
+            $resume = Join-Path $r.RunDir 'resume.json'
+            if ($Name.EndsWith('-state')) {
+                Rename-Item -LiteralPath $resume -NewName 'sample-missing.json'
+            }
+            else {
+                $saved = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
+                $saved.PSObject.Properties.Remove('afterStamp')
+                [IO.File]::WriteAllText($resume, (ConvertTo-Json $saved -Depth 10), $utf8Bom)
+            }
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+            Check ($LASTEXITCODE -ne 0) 'изменённый после проверки снимок принят вручную'
+            Check ([IO.File]::ReadAllText($snap, $utf8) -ceq $original) 'перезаписан эталон движений'
+        }
+    }
+}
+
+@{
+    Name = 'gate-snapshot-version-accepted-exchange'
+    Text = 'после ручного принятия продолжение выявляет повреждение исходного набора обменов'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $before = New-ExchangeResultTasks 'ok'
+        $after = New-ExchangeResultTasks 'ok'
+        $key = 'обмен|Бухгалтерия|Документ.СписаниеДС|' + $exchangeUid
+        $before[1].snapshots[$key] = 'Количество=1'
+        $after[1].snapshots[$key] = 'Количество=2'
+        $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+            selfcheck = @(@{ tasks = $before }, @{ tasks = $after; fingerprint = 'после' })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir | Out-Null
+        Check ($LASTEXITCODE -eq 0) 'не принято проверенное изменение'
+        $info = Join-Path $sb 'baseline\erp_temp_test\selfcheck.info.txt'
+        $accepted = [IO.File]::ReadAllText($info, $utf8)
+        $sample = Join-Path $r.RunDir 'selfcheck-before.exchange.txt'
+        Check ([IO.File]::ReadAllText($sample, $utf8).Contains($exchangeUid)) 'в выгрузке отсутствует объект проверки'
+        [IO.File]::WriteAllText($sample, '', $utf8Bom)
+        Reset-FakeState $sb
+        $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
+        }
+        Check-Common $repeat
+        Check-Verdict $repeat 'YELLOW' 2
+        Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
+        Check ((Get-Step $repeat 'Самопроверка после загрузки').detail -match 'полного замера') 'нет причины отказа от сравнения'
+        Check ([IO.File]::ReadAllText($info, $utf8) -ceq $accepted) 'принятый эталон изменился'
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец
