@@ -2703,20 +2703,20 @@ function Get-SelfCheckSnapshotIndex {
             continue
         }
         $version = ''
+        $size = 0
         if ($key -match '^((?:движения|печать|обмен)\|.+)\|v=([^|]*)$') {
             $key = $Matches[1]
             $version = $Matches[2]
             # Ошибка чтения, правка в ходе операции либо испорченная метка. Старые версии были в Base64.
-            if ($version -cnotmatch '^(?:(?:[0-9a-f]{2})+|(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==))$') {
-                [void]$Invalid.Add([string]$wireKey)
+            if ($version -cmatch '^(?:[0-9a-f]{2})+$') { $size = $version.Length / 2 }
+            elseif ($version -cmatch '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)$') {
+                $size = [Convert]::FromBase64String($version).Length
             }
+            else { [void]$Invalid.Add([string]$wireKey) }
         }
-        # Маркер зарезервирован для единственного суффикса. Если после разбора
-        # он остался в ключе, это повреждённая или повторная метка, а не новый объект.
-        # У реального ключа после разбора версии последним остаётся УИД объекта.
-        $idPart = '\|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+        # В этих трёх видах ключа последним остаётся УИД объекта. У отчётов УИД нет.
         if ($key -match '^(?:движения|печать|обмен)\|' -and
-            ($key -match '\|v(?:=|[0-9a-z+/]*$)' -or ($key -match $idPart -and $key -notmatch ($idPart + '$')))) {
+            ($key -match '\|v=' -or $key -notmatch '\|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$')) {
             [void]$Invalid.Add([string]$wireKey)
             continue
         }
@@ -2725,7 +2725,7 @@ function Get-SelfCheckSnapshotIndex {
             [void]$Invalid.Add($key)
             continue
         }
-        $index[$key] = [pscustomobject]@{ Version = $version; Lines = $Snapshots[$wireKey] }
+        $index[$key] = [pscustomobject]@{ Version = $version; Size = $size; Lines = $Snapshots[$wireKey] }
     }
     return $index
 }
@@ -2763,7 +2763,8 @@ function Compare-SelfCheckSnapshots {
         # ** Хлебников С.Ю. 20261223 Даже при смене версии или формата сравниваем всё содержимое.
         if ($reference[$key].Version -cne $currentMap[$key].Version) {
             $versionChanges.Add($key)
-            if (-not $currentMap[$key].Version) { [void]$invalid.Add($key) }
+            # Сверяем размер с тем же объектом. Конкретную длину кодировки платформы не предполагаем.
+            if ($reference[$key].Size -and $reference[$key].Size -ne $currentMap[$key].Size) { [void]$invalid.Add($key) }
         }
         $was = @(@($reference[$key].Lines) | ForEach-Object { Get-MaskedSnapshotLine -Line ([string]$_) -Masks $masks })
         $now = @(@($currentMap[$key].Lines) | ForEach-Object { Get-MaskedSnapshotLine -Line ([string]$_) -Masks $masks })
@@ -2962,7 +2963,7 @@ function Assert-AcceptedSnapshotVersions {
         }
     }
     $invalid = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
-    $versioned = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $versioned = New-Object 'System.Collections.Hashtable' ([System.StringComparer]::OrdinalIgnoreCase)
     # Отсутствие версии проверяем и относительно эталона на момент прогона, и относительно текущего.
     # Старые метки сбоя не мешают вручную заменить испорченный эталон исправным после повторной проверки.
     $priorCopy = Join-Path $RunPath 'before-selfcheck'
@@ -2974,7 +2975,7 @@ function Assert-AcceptedSnapshotVersions {
         $prior = Read-SelfCheckSnapshots (Join-Path $directory 'selfcheck.snapshots.txt')
         $index = Get-SelfCheckSnapshotIndex -Snapshots $prior -Invalid $invalid
         foreach ($key in $index.Keys) {
-            if ($index[$key].Version) { [void]$versioned.Add($key) }
+            if ($index[$key].Size) { $versioned[$key] = $index[$key].Size }
         }
     }
     $invalid.Clear()
@@ -2982,8 +2983,8 @@ function Assert-AcceptedSnapshotVersions {
         $snapshots = Read-SelfCheckSnapshots (Join-Path $RunPath ("selfcheck-{0}.snapshots.txt" -f $phase))
         $index = Get-SelfCheckSnapshotIndex -Snapshots $snapshots -Invalid $invalid
         foreach ($key in $index.Keys) {
-            if ($index[$key].Version) { [void]$versioned.Add($key) }
-            elseif ($versioned.Contains($key)) { [void]$invalid.Add($key) }
+            if ($versioned.ContainsKey($key) -and $versioned[$key] -ne $index[$key].Size) { [void]$invalid.Add($key) }
+            if ($index[$key].Size) { $versioned[$key] = $index[$key].Size }
         }
     }
     if ($invalid.Count -gt 0) {
@@ -12540,8 +12541,11 @@ else {
             $scCode = if ($scReasons.Count -eq 0) { 'passed' } elseif ($scReasons.Count -eq 1) { $scReasons[0] } else { 'multiple' }
 
             # Эталон двигается сам, только когда нового нет совсем. Иначе - после просмотра, ключом -AcceptBaseline.
+            # Если принятый объект временно выпал из выборки, оставляем его для следующих продолжений.
+            # Сама смена выборки остаётся справочной.
+            $keepAccepted = $useAcceptedSample -and $null -ne $snapshotComparison -and $snapshotComparison.Gone.Count -gt 0
             if ($status -eq 'OK' -and $afterComplete -and -not $snapshotBlocked -and $snapshotChanged -eq 0 -and
-                -not (Save-SelfCheckReference -Sample $after -Label 'after')) {
+                -not $keepAccepted -and -not (Save-SelfCheckReference -Sample $after -Label 'after')) {
                 $status = 'WARN'
                 $detail += '. Не подтверждена запись эталона самопроверки.'
                 $scCode = 'incomplete'
