@@ -196,5 +196,49 @@
         }
         $cmpDiff = Compare-SelfCheckSnapshots -Current $changedCurrent -ReferenceFile $refFile -DiffPath (Join-Path $sb 'diff2.txt')
         Check ($cmpDiff.Changed.Count -eq 1) 'реальное изменение количества в движениях должно фиксироваться как изменение снимка'
+
+        # 7. Снимки с суффиксом |v=<ВерсияДанных> (ALM-141): та же версия ловит регресс, новая версия даёт +1/-1 ключ в keys.txt.
+        $snapKeyV1 = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAAE='
+        $snapKeyV2 = 'движения|Документ.ТестДвижений|11111111-2222-3333-4444-555555555555|v=AAAAAAAAAAI='
+        $refVerFile = Join-Path $sb 'refVer.snapshots.txt'
+        $refVerLines = @(
+            ('@@snap ' + $snapKeyV1)
+            '|РегистрНакопления.СебестоимостьТоваров | Период=20261203095235; НомерСтроки=8; Номенклатура=ДетальА; Количество=1; ИдентификаторФинЗаписи=aaaaaaaa-1111-2222-3333-444444444444'
+            '|РегистрНакопления.СебестоимостьТоваров | Период=20261203095235; НомерСтроки=9; Номенклатура=ДетальА; Количество=2; ИдентификаторФинЗаписи=bbbbbbbb-1111-2222-3333-444444444444'
+            '@@snap-end'
+        )
+        [System.IO.File]::WriteAllLines($refVerFile, $refVerLines, $Utf8Bom)
+
+        $reorderedV1 = @{
+            $snapKeyV1 = @(
+                'РегистрНакопления.СебестоимостьТоваров | Период=20261203095235; НомерСтроки=8; Номенклатура=ДетальА; Количество=2; ИдентификаторФинЗаписи=cccccccc-1111-2222-3333-444444444444'
+                'РегистрНакопления.СебестоимостьТоваров | Период=20261203095235; НомерСтроки=9; Номенклатура=ДетальА; Количество=1; ИдентификаторФинЗаписи=dddddddd-1111-2222-3333-444444444444'
+            )
+        }
+        $cmpV1Same = Compare-SelfCheckSnapshots -Current $reorderedV1 -ReferenceFile $refVerFile -DiffPath (Join-Path $sb 'diffV1Same.snapshots.diff.txt')
+        Check ($cmpV1Same.Changed.Count -eq 0 -and $cmpV1Same.Added.Count -eq 0 -and $cmpV1Same.Gone.Count -eq 0) 'перестановка строк при той же ВерсияДанных не должна считаться изменением снимка'
+
+        $changedV1 = @{
+            $snapKeyV1 = @(
+                'РегистрНакопления.СебестоимостьТоваров | Период=20261203095235; НомерСтроки=8; Номенклатура=ДетальА; Количество=5; ИдентификаторФинЗаписи=cccccccc-1111-2222-3333-444444444444'
+                'РегистрНакопления.СебестоимостьТоваров | Период=20261203095235; НомерСтроки=9; Номенклатура=ДетальА; Количество=1; ИдентификаторФинЗаписи=dddddddd-1111-2222-3333-444444444444'
+            )
+        }
+        $cmpV1Diff = Compare-SelfCheckSnapshots -Current $changedV1 -ReferenceFile $refVerFile -DiffPath (Join-Path $sb 'diffV1Diff.snapshots.diff.txt')
+        Check ($cmpV1Diff.Changed.Count -eq 1) 'изменение движений при той же ВерсияДанных должно фиксироваться как изменение снимка'
+
+        $editedV2 = @{
+            $snapKeyV2 = @(
+                'РегистрНакопления.СебестоимостьТоваров | Период=20261203095235; НомерСтроки=8; Номенклатура=ДетальА; Количество=9; ИдентификаторФинЗаписи=eeeeeeee-1111-2222-3333-444444444444'
+                'РегистрНакопления.СебестоимостьТоваров | Период=20261203095235; НомерСтроки=9; Номенклатура=ДетальА; Количество=1; ИдентификаторФинЗаписи=ffffffff-1111-2222-3333-444444444444'
+            )
+        }
+        $diff3Path = Join-Path $sb 'diff3.snapshots.diff.txt'
+        $keys3Path = Join-Path $sb 'diff3.snapshots.keys.txt'
+        $cmpV2 = Compare-SelfCheckSnapshots -Current $editedV2 -ReferenceFile $refVerFile -DiffPath $diff3Path
+        Check ($cmpV2.Changed.Count -eq 0 -and $cmpV2.Added.Count -eq 1 -and $cmpV2.Gone.Count -eq 1) 'правка исходного документа со сменой ВерсияДанных должна давать +1/-1 ключ вместо изменения снимка'
+        Check (Test-Path -LiteralPath $keys3Path) 'для смены ВерсияДанных должен создаваться файл diff3.snapshots.keys.txt'
+        $keys3Text = [System.IO.File]::ReadAllText($keys3Path, $utf8)
+        Check ($keys3Text.Contains("+`t" + $snapKeyV2) -and $keys3Text.Contains("-`t" + $snapKeyV1)) 'в diff3.snapshots.keys.txt должны быть оба ключа (+v2 и -v1)'
     }
 }
