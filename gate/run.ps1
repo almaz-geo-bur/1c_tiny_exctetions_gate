@@ -2738,16 +2738,15 @@ function Compare-SelfCheckSnapshots {
     # Разница по изменённым снимкам пишется в DiffPath: строки, которые ушли («-») и появились («+»).
     # SnapshotMasks - регулярные выражения: что они находят в строке снимка, заменяется на «*» с обеих сторон
     # (дата создания сообщения обмена, идентификаторы, которые 1С создаёт заново при каждом проведении).
-    param($Current, [string]$ReferenceFile, [string]$DiffPath, [string[]]$HistoricalFile = @())
+    param($Current, [string]$ReferenceFile, [string]$DiffPath, [string]$HistoricalFile = '')
     # ** Хлебников С.Ю. 20261223 Изменение входа не должно уводить сравнение в «новый / пропавший».
     $invalid = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
     $versionChanges = New-Object System.Collections.Generic.List[string]
     $reference = Get-SelfCheckSnapshotIndex -Snapshots (Read-SelfCheckSnapshots $ReferenceFile) -Invalid $invalid
     $currentMap = Get-SelfCheckSnapshotIndex -Snapshots $Current -Invalid $invalid
-    foreach ($sourceFile in $HistoricalFile) {
-        if (-not $sourceFile -or $sourceFile -eq $ReferenceFile) { continue }
-        # Для отсутствующих в принятом замере ключей приоритет у полного «до», затем у копии эталона.
-        $historical = Get-SelfCheckSnapshotIndex -Snapshots (Read-SelfCheckSnapshots $sourceFile) -Invalid $invalid
+    if ($HistoricalFile -and $HistoricalFile -ne $ReferenceFile) {
+        # Если объект отсутствовал в замере до загрузки, пробуем исходную копию эталона.
+        $historical = Get-SelfCheckSnapshotIndex -Snapshots (Read-SelfCheckSnapshots $HistoricalFile) -Invalid $invalid
         foreach ($key in $currentMap.Keys) {
             if (-not $reference.ContainsKey($key) -and $historical.ContainsKey($key)) { $reference[$key] = $historical[$key] }
         }
@@ -2898,14 +2897,14 @@ function Test-SelfCheckStampRecord {
     $stamps = $null
     if ($null -ne $Verdict) { $stamps = $Verdict.PSObject.Properties['sampleStamps'] }
     if ($null -eq $State) { return ($null -eq $stamps) }
-    $keys = @('fullBefore', 'beforeComplete', 'beforeStamp', 'afterStamp', 'referenceStamp', 'acceptedSample')
+    $keys = @('fullBefore', 'beforeComplete', 'beforeStamp', 'afterStamp', 'referenceStamp')
     $present = @($keys | Where-Object { $null -ne $State.PSObject.Properties[$_] }).Count
     $format = $State.PSObject.Properties['version']
     if ($null -eq $format) { return $false }
     if ($format.Value -eq 1) { return ($present -eq 0 -and $null -eq $stamps) }
     if ($format.Value -ne 2) { return $false }
     if ($present -ne $keys.Count -or $State.fullBefore -isnot [bool] -or $State.beforeComplete -isnot [bool] -or
-        $State.acceptedSample -isnot [string] -or $State.beforeStamp -isnot [string] -or
+        $State.beforeStamp -isnot [string] -or
         $State.afterStamp -isnot [string] -or $State.fullBefore -ne [bool]$State.beforeStamp) { return $false }
     # В том числе при совпадении отпечатка нельзя восстанавливать изменённую копию.
     if ($null -eq $State.PSObject.Properties['referenceSnapshotDir'] -or $State.referenceStamp -isnot [string] -or
@@ -4189,7 +4188,6 @@ function Get-ResumePlan {
     $plan = [pscustomobject]@{
         Ok = $false; Reason = ''; Dir = $Dir; Name = (Split-Path -Leaf $Dir); Record = $null; Rows = @(); Default = ''
         Sources = @(); Notes = @(); Target = $null; Decision = ''; WithKit = $false; Touched = $false; Root = ''
-        AcceptedSample = ''
     }
     $record = Read-RunRecord $Dir
     $plan.Record = $record
@@ -4213,18 +4211,13 @@ function Get-ResumePlan {
         $plan.Reason = 'продолжить можно только последний прогон: после этого были другие'
         return $plan
     }
-    # Принять можно и одни журналы конфигуратора. Сменить точку сравнения самопроверки
-    # разрешает только принятие её собственного подтверждённого результата в этой цепочке.
-    $plan.AcceptedSample = $state.acceptedSample
-    if ($record.Accepted -and $state.afterStamp -and
-        (Test-Path -LiteralPath (Join-Path $Dir 'selfcheck-after.norm.txt') -PathType Leaf)) {
-        $plan.AcceptedSample = $state.afterStamp
-    }
-    if ($plan.AcceptedSample) {
+    # Ручное принятие самопроверки завершает цепочку. Её предупреждение остаётся в исходном прогоне.
+    # Проверяем обе отметки до восстановления копии. Отдельное принятие журналов не меняет самопроверку.
+    if ($state.afterStamp) {
         $sampleRoot = Join-Path (Join-Path $Root 'baseline') $baseKey
-        if ($plan.AcceptedSample -cne (Get-SelfCheckSampleStamp $sampleRoot '' -DataOnly) -or
-            -not (Test-SelfCheckStoredSample $sampleRoot -RequireStamp)) {
-            $plan.Reason = 'принятый эталон утрачен или изменён, нужен новый прогон'
+        $acceptedInfo = Read-KeyValueFile (Join-Path $sampleRoot 'selfcheck.info.txt')
+        if ($record.Accepted -or ($acceptedInfo['label'] -eq 'accepted' -and $acceptedInfo['run'] -eq $plan.Name)) {
+            $plan.Reason = 'самопроверка принята в эталон, нужен новый полный прогон'
             return $plan
         }
     }
@@ -4255,11 +4248,6 @@ function Get-ResumePlan {
     $missing = @($sources | Where-Object { $_.Missing })
     if ($missing.Count -gt 0) { $plan.Reason = ('нет обновления комплекта: ' + (@($missing | ForEach-Object { $_.Note }) -join '; ')); return $plan }
     $plan.WithKit = ($sources.Count -gt 0)
-    if (-not $plan.WithKit -and $plan.AcceptedSample) {
-        # У проверки без комплекта нет защищённой копии эталона до принятия.
-        $plan.Reason = 'после принятия самопроверки без комплекта нужен новый полный прогон'
-        return $plan
-    }
     $plan.Touched = ($touchedCount -gt 0 -and $decision -ne 'rolledBack')
     $changedKit = @($sources | Where-Object { $_.Changed })
 
@@ -4519,7 +4507,6 @@ function Initialize-Resume {
         $script:RunState.exchangeBefore = [string](Get-UiField $state 'exchangeBefore' '')
         $script:RunState.fullBefore = [bool](Get-UiField $state 'fullBefore' $false)
         $script:RunState.beforeComplete = [bool]$state.beforeComplete
-        $script:RunState.acceptedSample = $plan.AcceptedSample
         $script:RunState.beforeStamp = [string](Get-UiField $state 'beforeStamp' '')
         $script:RunState.metricsBeforeSaved = [bool](Get-UiField $state 'metricsBeforeSaved' $false)
     }
@@ -6763,7 +6750,7 @@ if (-not ($Tests -or $SelfCheckGroup)) {
         root = $runId; from = ''; start = ''
         phases = [ordered]@{}; kit = $null
         referenceSnapshotDir = ''; exchangeBefore = ''; fullBefore = $false; metricsBeforeSaved = $false; accepted = $false
-        beforeStamp = ''; afterStamp = ''; referenceStamp = ''; beforeComplete = $false; acceptedSample = ''
+        beforeStamp = ''; afterStamp = ''; referenceStamp = ''; beforeComplete = $false
     }
     # Итог в GitHub: какой процесс ведёт прогон - чтобы потом отличить живой прогон от оборвавшегося.
     if ([string](Get-Setting $cfg 'RunReportRepo' '')) {
@@ -8302,10 +8289,6 @@ function Save-SelfCheckReference {
         return $false
     }
     Save-SelfCheckLastState -Fingerprint $Sample.Fingerprint -Parts $Sample.FingerprintParts
-    if ($Label -eq 'after' -and $script:RunState.acceptedSample) {
-        # При следующем продолжении сверяем подтверждённый замер, которым гейт сам заменил принятый.
-        $script:RunState.acceptedSample = $script:RunState.afterStamp
-    }
     Write-RunLog ("Эталон самопроверки обновлён: {0}, записей {1}" -f $Label, @($Records).Count)
     return $true
 }
@@ -12291,27 +12274,19 @@ $recordSource = $selfCheckReferenceFile
 $beforeFilesInvalid = $false
 $historicalSource = $selfCheckSnapshotsFile
 $sampleDirectory = $baselineDir
-$useAcceptedSample = [bool]$script:RunState.acceptedSample
 if ($kitItems.Count -gt 0) {
     $beforeFilesInvalid = -not (Test-SelfCheckReferenceCopy $referenceSnapshotDir $script:RunState.referenceStamp)
     $historicalSource = Join-Path $referenceSnapshotDir 'selfcheck.snapshots.txt'
-    # Ранее принятые данные имеют приоритет. Во всех остальных случаях используем копию до загрузки.
-    if (-not $useAcceptedSample) {
-        $sampleDirectory = $referenceSnapshotDir
-        $snapshotSource = $historicalSource
-        $recordSource = Join-Path $referenceSnapshotDir 'selfcheck.norm.txt'
-    }
+    $sampleDirectory = $referenceSnapshotDir
+    $snapshotSource = $historicalSource
+    $recordSource = Join-Path $referenceSnapshotDir 'selfcheck.norm.txt'
 }
 if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore) {
-    # Даже после принятия исходный файл обменов задаёт набор объектов для повторной выгрузки.
     $beforeFilesInvalid = $beforeFilesInvalid -or -not $script:RunState.beforeComplete -or
         $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')
     $beforeSnapshots = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
-    if ($useAcceptedSample) { $historicalSource = @($beforeSnapshots, $historicalSource) }
-    else {
-        $recordSource = Join-Path $RunDir 'selfcheck-before.norm.txt'
-        if ($beforeFilesInvalid -or (Test-Path -LiteralPath $beforeSnapshots)) { $snapshotSource = $beforeSnapshots }
-    }
+    $recordSource = Join-Path $RunDir 'selfcheck-before.norm.txt'
+    if ($beforeFilesInvalid -or (Test-Path -LiteralPath $beforeSnapshots)) { $snapshotSource = $beforeSnapshots }
 }
 # ** Хлебников С.Ю. 20261223 конец
 
@@ -12406,8 +12381,7 @@ else {
     $after = Invoke-SelfCheck -Label 'after' -Known '' -Title $afterName -ExchangeSetFile $exchangeSetFile
     $minutes = [int][Math]::Ceiling($after.Seconds / 60)
 
-    if (-not (Test-SelfCheckStoredSample $sampleDirectory -RequireStamp:$useAcceptedSample) -or
-        ($useAcceptedSample -and $script:RunState.acceptedSample -cne (Get-SelfCheckSampleStamp $baselineDir '' -DataOnly))) {
+    if (-not (Test-SelfCheckStoredSample $sampleDirectory)) {
         $after.Problems += 'Не совпадает состав или содержимое сохранённого эталона. Восстановите его файлы и повторите замер.'
     }
     # Между формированием списка обменов и сравнением может пройти несколько минут.
@@ -12547,11 +12521,8 @@ else {
             $scCode = if ($scReasons.Count -eq 0) { 'passed' } elseif ($scReasons.Count -eq 1) { $scReasons[0] } else { 'multiple' }
 
             # Эталон двигается сам, только когда нового нет совсем. Иначе - после просмотра, ключом -AcceptBaseline.
-            # Если принятый объект временно выпал из выборки, оставляем его для следующих продолжений.
-            # Сама смена выборки остаётся справочной.
-            $keepAccepted = $useAcceptedSample -and $null -ne $snapshotComparison -and $snapshotComparison.Gone.Count -gt 0
             if ($status -eq 'OK' -and $afterComplete -and -not $snapshotBlocked -and $snapshotChanged -eq 0 -and
-                -not $keepAccepted -and -not (Save-SelfCheckReference -Sample $after -Label 'after')) {
+                -not (Save-SelfCheckReference -Sample $after -Label 'after')) {
                 $status = 'WARN'
                 $detail += '. Не подтверждена запись эталона самопроверки.'
                 $scCode = 'incomplete'
@@ -12742,7 +12713,7 @@ function Write-RunSummary {
         $summary | Add-Member -NotePropertyName sampleStamps -NotePropertyValue ([ordered]@{
             fullBefore = $script:RunState.fullBefore; beforeStamp = $script:RunState.beforeStamp; afterStamp = $script:RunState.afterStamp
             referenceStamp = $script:RunState.referenceStamp; beforeComplete = $script:RunState.beforeComplete
-            exchangeBefore = $script:RunState.exchangeBefore; acceptedSample = $script:RunState.acceptedSample
+            exchangeBefore = $script:RunState.exchangeBefore
         })
     }
     [System.IO.File]::WriteAllText((Join-Path $RunDir 'verdict.json'), ($summary | ConvertTo-Json -Depth 6), $Utf8Bom)

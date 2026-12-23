@@ -506,11 +506,11 @@ foreach ($sourceCase in @('changed', 'error', 'casing', 'interrupted', 'accepted
                 $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
                     selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $afterTasks; fingerprint = 'повтор' })
                 }
-                Check-Common $repeat
-                # Принято только изменение содержимого. Предупреждение старой цепочки остаётся до нового полного прогона.
-                Check-Verdict $repeat 'YELLOW' 2
-                Check-Step $repeat 'Самопроверка до загрузки' 'WARN'
-                Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
+                Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'новый полный прогон') 'разрешено продолжение после ручного принятия'
+                Check ((Get-Calls $repeat @('selfcheck')).Count -eq 0) 'после принятия повтор запущен'
+                $oldVerdict = [IO.File]::ReadAllText((Join-Path $r.RunDir 'verdict.json'), $utf8) | ConvertFrom-Json
+                Check ($oldVerdict.verdict -eq 'YELLOW') 'предупреждение старой цепочки потеряно'
+                Check-Step $r 'Самопроверка до загрузки' 'WARN'
                 Check ([IO.File]::ReadAllText($reference, $utf8).Contains('Количество=9')) 'после повторной проверки потеряно принятое изменение'
                 Reset-FakeState $sb
                 $fresh = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake $fake
@@ -824,7 +824,7 @@ foreach ($defect in @('missing', 'incomplete', 'after', 'empty', 'legacy', 'sour
                     $resume = Join-Path $r.RunDir 'resume.json'
                     $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
                     $state.version = 1
-                    foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'beforeComplete', 'referenceStamp', 'acceptedSample')) { $state.PSObject.Properties.Remove($key) }
+                    foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'beforeComplete', 'referenceStamp')) { $state.PSObject.Properties.Remove($key) }
                     [IO.File]::WriteAllText($resume, (ConvertTo-Json $state -Depth 10), $utf8Bom)
                     $verdictPath = Join-Path $r.RunDir 'verdict.json'
                     $oldVerdict = [IO.File]::ReadAllText($verdictPath, $utf8) | ConvertFrom-Json
@@ -1115,7 +1115,7 @@ foreach ($scope in @('empty', 'legacy')) {
                 $resume = Join-Path $r.RunDir 'resume.json'
                 $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
                 $state.version = 1
-                foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'beforeComplete', 'referenceStamp', 'acceptedSample')) { $state.PSObject.Properties.Remove($key) }
+                foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'beforeComplete', 'referenceStamp')) { $state.PSObject.Properties.Remove($key) }
                 [IO.File]::WriteAllText($resume, (ConvertTo-Json $state -Depth 10), $utf8Bom)
                 $verdictPath = Join-Path $r.RunDir 'verdict.json'
                 $oldVerdict = [IO.File]::ReadAllText($verdictPath, $utf8) | ConvertFrom-Json
@@ -1269,7 +1269,7 @@ foreach ($fault in @('truncated','missingcounts')) {
         $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
             selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $tasks; fingerprint = 'новый' })
         }
-        Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'без комплекта') 'без исходной копии разрешено продолжение после принятия'
+        Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'новый полный прогон') 'без исходной копии разрешено продолжение после принятия'
         Check (-not [IO.File]::ReadAllText($ref, $utf8).Contains('Количество=9')) 'возврат изменённого объекта перезаписал эталон'
     }
 }
@@ -1300,7 +1300,7 @@ foreach ($fault in @('truncated','missingcounts')) {
 foreach ($point in @('before', 'after', 'return', 'version')) {
     @{
         Name = "gate-snapshot-version-stamp-$point"
-        Text = 'Сравнение с полным замером при потере файла сразу после записи и при возврате объекта после принятия'
+        Text = 'Сравнение с полным замером при потере файла сразу после записи и при возврате объекта в выборку'
         Run = {
             param($Name)
             $sb = New-Sandbox $Name
@@ -1334,16 +1334,15 @@ foreach ($point in @('before', 'after', 'return', 'version')) {
             }
             Check-Common $r
             Check-Verdict $r 'YELLOW' 2
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
             if (-not $version -and -not $Name.EndsWith('-return')) {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
                 Check ($LASTEXITCODE -ne 0) 'принят замер с потерянным файлом'
                 Check ((Test-Path -LiteralPath $ref) -and [IO.File]::ReadAllText($ref, $utf8).Contains('движения|А|11111111-2222-3333-4444-555555555555')) 'эталон изменился после потери файла'
                 return
             }
-            Check ($LASTEXITCODE -eq 0) 'достоверный замер не принят'
             $back = New-ExchangeTasks ''
-            $back[1].snapshots = @{ 'движения|Б|22222222-2222-3333-4444-555555555555|v=0000000000000002' = 'Количество=2'; 'печать|Образец|Команда|Макет|eeeeeeee-2222-3333-4444-555555555555' = 'Строка=2' }
-            if ($version) { $back[1].snapshots = @{ 'движения|А|11111111-2222-3333-4444-555555555555' = 'Количество=1'; 'печать|Образец|Команда|Макет|eeeeeeee-2222-3333-4444-555555555555' = 'Строка=2' } }
+            $back[1].snapshots = @{ 'движения|Б|22222222-2222-3333-4444-555555555555|v=0000000000000002' = 'Количество=2'; 'печать|Образец|Команда|Макет|eeeeeeee-2222-3333-4444-555555555555' = 'Строка=1' }
+            if ($version) { $back[1].snapshots = @{ 'движения|А|11111111-2222-3333-4444-555555555555' = 'Количество=1'; 'печать|Образец|Команда|Макет|eeeeeeee-2222-3333-4444-555555555555' = 'Строка=1' } }
             Reset-FakeState $sb
             $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
                 selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $back; fingerprint = 'повтор' })
@@ -1359,7 +1358,7 @@ foreach ($point in @('before', 'after', 'return', 'version')) {
                 Check (($actual -join '|') -ceq ($saved -join '|')) 'при потере версии файлы эталона изменились'
                 return
             }
-            Check ([IO.File]::ReadAllText($ref, $utf8).Contains('движения|В|33333333-2222-3333-4444-555555555555')) 'возврат изменённого объекта затёр принятый снимок'
+            Check ([IO.File]::ReadAllText($ref, $utf8).Contains('движения|А|11111111-2222-3333-4444-555555555555')) 'возврат изменённого объекта затёр исходный снимок'
             $diff = Join-Path $repeat.RunDir 'selfcheck-after.snapshots.diff.txt'
             Check ((Test-Path -LiteralPath $diff) -and [IO.File]::ReadAllText($diff, $utf8).Contains('движения|Б|22222222-2222-3333-4444-555555555555') -and
                 -not [IO.File]::ReadAllText($diff, $utf8).Contains('печать|Образец|Команда|Макет|eeeeeeee-2222-3333-4444-555555555555')) 'нет точной разницы по вернувшемуся объекту'
@@ -1500,39 +1499,19 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
                 Check ($LASTEXITCODE -eq 0) 'корректный результат не принят'
             }
             if ($update) {
-                Reset-FakeState $sb
-                $after[1].snapshots.Remove($key)
                 if ($gone) {
-                    $after[1].snapshots[$key.Replace($exchangeUid, 'bbbbbbbb-1111-2222-3333-444444444444')] = 'Количество=3'
+                    Rename-Item -LiteralPath (Join-Path $r.RunDir 'accepted.txt') -NewName 'lost.txt'
+                    $after = $before
                 }
-                else { $after[1].snapshots[$key + '|v=0000000000000002'] = 'Количество=2' }
+                else { Rename-Item -LiteralPath (Join-Path $root 'selfcheck.info.txt') -NewName 'lost.txt' }
+                Reset-FakeState $sb
                 $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
                     selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
-                    unittests = @($unitMinusFails)
-                }
-                Check-Common $repeat
-                Check-Verdict $repeat 'RED' 1
-                Check-Step $repeat 'Самопроверка после загрузки' 'OK'
-                if ($gone) {
-                    Reset-FakeState $sb
-                    $last = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
-                        selfcheck = @(@{ fingerprint = 'повтор' }, @{ tasks = $before; fingerprint = 'возврат' })
-                        unittests = @($unitAllOk)
-                    }
-                    Check-Common $last
-                    Check-Verdict $last 'YELLOW' 2
-                    Check-Step $last 'Самопроверка после загрузки' 'WARN'
-                    Check ([IO.File]::ReadAllText((Join-Path $root 'selfcheck.snapshots.txt'), $utf8).Contains('Количество=2')) 'вернувшийся объект затёр последнее принятое значение'
-                    return
-                }
-                Check ([IO.File]::ReadAllText((Join-Path $root 'selfcheck.snapshots.txt'), $utf8).Contains('|v=0000000000000002')) 'версия эталона не обновилась'
-                Reset-FakeState $sb
-                $last = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep unittests -OnNotGreen Keep' -Fake @{
-                    selfcheck = @(@{ fingerprint = 'повтор' })
                     unittests = @($unitAllOk)
                 }
-                Check-Common $last
-                Check-Verdict $last 'GREEN' 0
+                Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'новый полный прогон') 'при потере одной из отметок продолжение разрешено'
+                Check ((Get-Calls $repeat @('selfcheck')).Count -eq 0) 'при потере отметки начат повтор'
+                Check ([IO.File]::ReadAllText((Join-Path $root 'selfcheck.snapshots.txt'), $utf8).Contains('Количество=2')) 'утрачено принятое значение'
                 return
             }
             $stored = Join-Path $root 'selfcheck.exchange.txt'
@@ -1574,7 +1553,7 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
                 selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
             }
             if ($Name.EndsWith('-acceptedlost')) {
-                Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'принятый эталон') ("нет отказа после потери принятого эталона, код {0}" -f $repeat.ExitCode)
+                Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'новый полный прогон') ("нет отказа после потери принятого эталона, код {0}" -f $repeat.ExitCode)
                 Check (-not (Test-Path -LiteralPath (Join-Path $root 'selfcheck.snapshots.txt'))) 'исходный снимок восстановлен вместо принятого'
                 Check ((Get-Calls $repeat @('selfcheck')).Count -eq 0) 'повтор начат при потере принятого эталона'
                 return
