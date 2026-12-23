@@ -382,7 +382,8 @@ function Test-LegacyModalContent {
     if ($normalized -match ('\*{3}[^\r\n]{0,128}' + $label + '[ \t]+«')) { return $true }
     # У обычного сообщения об окне после заголовка нет класса. В самом
     # заголовке бывают вложенные кавычки, например название документа.
-    return $normalized -match ($label + '[ \t]+«[^\r\n]{0,4096}?(?:» \([^\r\n()]{1,256}\)(?:[:;|.\s]|$)|\*{3})')
+    $class = '\((?!\d+(?:[.,]\d+)?[ \t]+(?:с|сек|мин|мс)\))[^\r\n()]{1,256}\)'
+    return $normalized -match ($label + '[ \t]+«[^\r\n]{0,4096}?(?:» ' + $class + '|\*{3})')
 }
 
 function Get-ShortModalReport {
@@ -400,7 +401,7 @@ function Get-ShortModalReport {
         'rollbackFailed' { 'rollbackFailed. **Откат не удался**. Состояние базы требует проверки.' }
         default { 'Решение по комплекту не подтверждено.' }
     }
-    return "$Title · $result Подробности скрытого диалога оставлены в локальном отчёте."
+    return "$Title · $result Подробности об окнах оставлены в локальном отчёте."
 }
 
 function Get-RunFileList {
@@ -455,10 +456,12 @@ function Get-RunFileList {
             $secretHits.Add(('{0} ({1})' -f $relative, $leak))
             continue
         }
-        # В отдельных списках окон возможны вложенные кавычки и переносы строк.
-        $oldWindowList = $relative -match '_windows\.txt$' -and ($text -match '(?m)^окно «' -or $ansiText -match '(?m)^окно «')
-        if ($oldWindowList -or (Test-LegacyModalContent $text) -or (Test-LegacyModalContent $ansiText)) {
-            $skipped.Add(('{0}: старый формат диагностики окна, файл оставлен локально' -f $relative))
+        # В файлах Save-ProcessWindows возможны также заголовки видимых окон.
+        # Оставляем локально всё, кроме известных безопасных одиночных сообщений.
+        $privateWindowList = $relative -match '_windows\.txt$' -and
+            $text.Trim() -cnotin @('modal-dialog/blocked','видимых окон у клиента нет','окна перечислить не удалось')
+        if ($privateWindowList -or (Test-LegacyModalContent $text) -or (Test-LegacyModalContent $ansiText)) {
+            $skipped.Add(('{0}: диагностика окна, файл оставлен локально' -f $relative))
             continue
         }
         $total += $file.Length
