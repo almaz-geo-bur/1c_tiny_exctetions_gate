@@ -200,4 +200,38 @@ if (-not [bool]$ans.yes) { throw 'не прочитан ответ вложен�
             Check ($joined2.Contains('"id":2') -and $joined2.Contains('"kind":"answered"')) ("вопрос во вложенном скрипте должен получить id=2: {0}" -f $joined2)
         }
     }
+    @{
+        Name = 'bg-tests-no-console-window-contract'
+        Text = 'Контракт тестов без окон: fake1c.exe собран с подсистемой GUI, а все ProcessStartInfo в gate/test/*.ps1 задают CreateNoWindow = $true.'
+        Run = {
+            param($Name)
+            $testDir = Join-Path $ciRoot 'test'
+            $violations = New-Object System.Collections.Generic.List[string]
+            foreach ($file in @(Get-ChildItem -LiteralPath $testDir -Filter '*.ps1' -File)) {
+                if ($file.Name -eq 'background-no-focus.tests.ps1') { continue }
+                $lines = [IO.File]::ReadAllLines($file.FullName, $utf8)
+                for ($i = 0; $i -lt $lines.Count; $i++) {
+                    if ($lines[$i] -notmatch 'New-Object\s+(?:System\.)?Diagnostics\.ProcessStartInfo|\[(?:System\.)?Diagnostics\.ProcessStartInfo\]::new') { continue }
+                    $end = [Math]::Min($lines.Count - 1, $i + 25)
+                    $hasUseShellFalse = $false
+                    $hasNoWindow = $false
+                    for ($j = $i; $j -le $end; $j++) {
+                        if ($lines[$j] -match 'UseShellExecute\s*=\s*\$false') { $hasUseShellFalse = $true }
+                        if ($lines[$j] -match 'CreateNoWindow\s*=\s*\$true') { $hasNoWindow = $true }
+                        if ($j -gt $i -and $lines[$j] -match 'Process\]::Start|\.Start\(') { break }
+                    }
+                    if ($hasUseShellFalse -and -not $hasNoWindow) {
+                        $violations.Add(('{0}:{1}' -f $file.Name, ($i + 1)))
+                    }
+                }
+            }
+            Check ($violations.Count -eq 0) ('ProcessStartInfo без CreateNoWindow = $true: ' + ($violations -join ', '))
+            if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and (Test-Path -LiteralPath $fakeExe)) {
+                $bytes = [IO.File]::ReadAllBytes($fakeExe)
+                $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+                $subsystem = [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+                Check ($subsystem -eq 2) ("fake1c.exe должен иметь PE Subsystem=2 (WINDOWS_GUI), получено {0}. Собирай с -ldflags='-H=windowsgui'." -f $subsystem)
+            }
+        }
+    }
 )

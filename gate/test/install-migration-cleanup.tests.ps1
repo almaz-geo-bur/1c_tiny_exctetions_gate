@@ -433,6 +433,7 @@
                 $psi.FileName = 'powershell.exe'
                 $psi.Arguments = ('-NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & ''{0}'' -Latest; exit $LASTEXITCODE"' -f $UpdatePath.Replace("'", "''"))
                 $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
                 $psi.RedirectStandardOutput = $true
                 $psi.RedirectStandardError = $true
                 $psi.StandardOutputEncoding = $utf8

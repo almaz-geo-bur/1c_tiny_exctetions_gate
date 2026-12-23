@@ -18,7 +18,7 @@
 Для тестов с подставной 1С собери обе программы в каталог, из которого их берёт тестовый скрипт. Параметр `-C` у Go задаёт каталог модуля.
 
 ```powershell
-go -C src/fake1c build -o ../../gate/test/fake1c.exe .
+go -C src/fake1c build -ldflags="-H=windowsgui" -o ../../gate/test/fake1c.exe .
 go -C src/merge1c build -o ../../gate/test/merge1c.exe .
 .\gate\test.cmd
 ```
