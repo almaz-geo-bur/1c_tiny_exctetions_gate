@@ -1989,7 +1989,7 @@ function New-ActionsKit {
                 if ($null -ne $astFn) { . ([scriptblock]::Create($astFn.Extent.Text)) }
             }
             $Utf8Bom = New-Object System.Text.UTF8Encoding($true)
-            $cfg = @{ StatsDir = 'stats'; MetricSlowFactor = 1.5; MetricMinDeltaMs = 500; MetricMinHistory = 3; MetricHistory = 10 }
+            $cfg = @{ StatsDir = 'stats' }
             $baseKey = 'erp_temp_test'
             $runId = '20261223-150000'
             $RunDir = Join-Path $sb 'run-out'
@@ -2002,23 +2002,30 @@ function New-ActionsKit {
 
             $statsDir = Join-Path $sb 'stats'
             New-Item -ItemType Directory -Path $statsDir -Force | Out-Null
-            $slowKey = 'печать|Документ.ТестА|Форма1|11111111-1111-1111-1111-111111111111'
-            $warmKey = 'печать|Документ.ТестБ|Форма2|22222222-2222-2222-2222-222222222222'
-            $hist = @(
-                "2026-12-20 10:00:00`t$baseKey`t20261220-100000`tafter`t$slowKey`t100"
-                "2026-12-21 10:00:00`t$baseKey`t20261221-100000`tafter`t$slowKey`t100"
-                "2026-12-22 10:00:00`t$baseKey`t20261222-100000`tafter`t$slowKey`t100"
-                "2026-12-20 10:00:00`t$baseKey`t20261220-100000`tafter`t$warmKey`t1600"
-                "2026-12-21 10:00:00`t$baseKey`t20261221-100000`tafter`t$warmKey`t1600"
-                "2026-12-22 10:00:00`t$baseKey`t20261222-100000`tafter`t$warmKey`t1600"
+            # У каждого примера своя история, иначе предыдущий замер меняет медиану.
+            $cases = @(
+                @{ Key = 'рост';      Prior = 100;  Now = 900;  Expect = 'WARN' }
+                @{ Key = 'снижение';  Prior = 1600; Now = 600;  Expect = 'OK' }
+                @{ Key = 'ровно1.5';  Prior = 2000; Now = 3000; Expect = 'OK' }
+                @{ Key = 'выше1.5';   Prior = 2000; Now = 3001; Expect = 'WARN' }
+                @{ Key = 'прирост499'; Prior = 100; Now = 599;  Expect = 'OK' }
+                @{ Key = 'прирост500'; Prior = 100; Now = 600;  Expect = 'WARN' }
             )
+            $hist = foreach ($case in $cases) {
+                $case.FullKey = 'печать|Документ.Тест|' + $case.Key + '|11111111-1111-1111-1111-111111111111'
+                foreach ($day in 20..22) {
+                    "2026-12-$day 10:00:00`t$baseKey`t202612$day-100000`tafter`t$($case.FullKey)`t$($case.Prior)"
+                }
+            }
             [System.IO.File]::WriteAllLines((Join-Path $statsDir 'metrics.csv'), [string[]]$hist, $Utf8Bom)
 
-            Invoke-MetricsStep -Before @{} -After @{ $slowKey = 900 }
-            Check ($script:MetricSteps.Count -eq 1 -and $script:MetricSteps[0].Status -eq 'WARN') 'реальное замедление (100 -> 900 мс) должно давать WARN'
-            $script:MetricSteps.Clear()
-            Invoke-MetricsStep -Before @{} -After @{ $warmKey = 600 }
-            Check ($script:MetricSteps.Count -eq 1 -and $script:MetricSteps[0].Status -eq 'OK') 'снижение прогретого времени ниже прежней медианы (1600 -> 600 мс) должно давать OK'
+            foreach ($case in $cases) {
+                $script:MetricSteps.Clear()
+                $key = $case.FullKey
+                Invoke-MetricsStep -Before @{} -After @{ $key = $case.Now }
+                Check ($script:MetricSteps.Count -eq 1 -and $script:MetricSteps[0].Status -eq $case.Expect) (
+                    'при изменении времени с {0} до {1} мс ожидается {2}' -f $case.Prior, $case.Now, $case.Expect)
+            }
         }
     },
     @{
