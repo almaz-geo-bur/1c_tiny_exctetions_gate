@@ -688,7 +688,7 @@ foreach ($mode in @('fresh', 'cached', 'unstamped', 'interrupted', 'lost')) {
     }
 }
 
-foreach ($fault in @('missing', 'changed')) {
+foreach ($fault in @('missing', 'changed', 'copy')) {
     @{
         Name = "gate-snapshot-version-rollback-$fault"
         Text = 'повреждённая копия до отката не может заменить действующий эталон'
@@ -701,6 +701,19 @@ foreach ($fault in @('missing', 'changed')) {
             [IO.File]::WriteAllText($norm, '[ОК] оригинал', $utf8Bom)
             $file = Join-Path $sb 'run.ps1'
             $code = [IO.File]::ReadAllText($file, $utf8)
+            if ($Name.EndsWith('-copy')) {
+                $where = $code.IndexOf('$copyStamp = Get-SelfCheckSampleStamp $referenceSnapshotDir')
+                Check ($where -ge 0) 'не найдено место сверки копии'
+                $alter = 'Rename-Item -LiteralPath (Join-Path $referenceSnapshotDir "selfcheck.norm.txt") -NewName "lost.txt"'
+                [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+                $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Rollback' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+                    selfcheck = @(@{}, @{ tasks = $errorTasks; fingerprint = 'после' })
+                }
+                Check ($r.ExitCode -ne 0 -and ($r.Output -join ' ') -match 'исходный эталон') 'нет отказа в загрузке при неполной копии'
+                Check ((Get-Calls $r @('/LoadCfg')).Count -eq 0) 'начата загрузка с неполной копией'
+                Check ((Test-Path -LiteralPath $norm) -and [IO.File]::ReadAllText($norm, $utf8) -ceq '[ОК] оригинал') 'неполная копия затёрла оригинал'
+                return
+            }
             $where = $code.IndexOf('try { $outcome = Invoke-KitRollback')
             Check ($where -ge 0) 'не найдено место начала отката'
             $alter = '[IO.File]::WriteAllText((Join-Path $referenceSnapshotDir "selfcheck.norm.txt"), "повреждено", $Utf8Bom)'
@@ -1191,7 +1204,7 @@ foreach ($fault in @('truncated','missingcounts')) {
             Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'неполный журнал принят вручную'
         }
 }
-foreach ($point in @('before', 'after', 'return')) {
+foreach ($point in @('before', 'after', 'return', 'version')) {
     @{
         Name = "gate-snapshot-version-stamp-$point"
         Text = 'Сравнение с полным замером при потере файла сразу после записи и при возврате объекта после принятия'
@@ -1202,12 +1215,13 @@ foreach ($point in @('before', 'after', 'return')) {
             [void][IO.Directory]::CreateDirectory($root)
             $ref = Join-Path $root 'selfcheck.snapshots.txt'
             [IO.File]::WriteAllLines((Join-Path $root 'selfcheck.norm.txt'), [string[]]@('[ОК] эталон'), $utf8Bom)
-            [IO.File]::WriteAllLines($ref, [string[]]@('@@snap движения|А', '|Количество=1', '@@snap-end'), $utf8Bom)
+            [IO.File]::WriteAllLines($ref, [string[]]@('@@snap движения|А|v=0000000000000001', '|Количество=1', '@@snap-end'), $utf8Bom)
             $before = New-ExchangeTasks ''
             $before[1].snapshots = @{ 'движения|Б|v=0000000000000001' = 'Количество=1' }
             $after = New-ExchangeTasks ''
             $after[1].snapshots = @{ 'движения|Б|v=0000000000000002' = 'Количество=2' }
-            if ($Name.EndsWith('-return')) {
+            $version = $Name.EndsWith('-version')
+            if ($version -or $Name.EndsWith('-return')) {
                 # Другой общий объект даёт подтверждаемое замечание, объект Б виден только в полном «до».
                 $before[1].snapshots['печать|Образец'] = 'Строка=1'
                 $after[1].snapshots = @{ 'движения|В' = 'Количество=1'; 'печать|Образец' = 'Строка=2' }
@@ -1228,7 +1242,7 @@ foreach ($point in @('before', 'after', 'return')) {
             Check-Common $r
             Check-Verdict $r 'YELLOW' 2
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
-            if (-not $Name.EndsWith('-return')) {
+            if (-not $version -and -not $Name.EndsWith('-return')) {
                 Check ($LASTEXITCODE -ne 0) 'принят замер с потерянным файлом'
                 Check ((Test-Path -LiteralPath $ref) -and [IO.File]::ReadAllText($ref, $utf8).Contains('движения|А')) 'эталон изменился после потери файла'
                 return
@@ -1236,6 +1250,7 @@ foreach ($point in @('before', 'after', 'return')) {
             Check ($LASTEXITCODE -eq 0) 'достоверный замер не принят'
             $back = New-ExchangeTasks ''
             $back[1].snapshots = @{ 'движения|Б|v=0000000000000002' = 'Количество=2'; 'печать|Образец' = 'Строка=2' }
+            if ($version) { $back[1].snapshots = @{ 'движения|А' = 'Количество=1'; 'печать|Образец' = 'Строка=2' } }
             Reset-FakeState $sb
             $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
                 selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $back; fingerprint = 'повтор' })
@@ -1243,6 +1258,14 @@ foreach ($point in @('before', 'after', 'return')) {
             Check-Common $repeat
             Check-Verdict $repeat 'YELLOW' 2
             Check-Step $repeat 'Самопроверка после загрузки' 'WARN'
+            if ($version) {
+                $saved = @(Get-ChildItem -LiteralPath $root -File | Sort-Object Name | ForEach-Object { $_.Name + (Get-FileHash -LiteralPath $_.FullName).Hash })
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $repeat.RunDir *> $null
+                Check ($LASTEXITCODE -ne 0) 'после продолжения принят снимок без версии из первого замера'
+                $actual = @(Get-ChildItem -LiteralPath $root -File | Sort-Object Name | ForEach-Object { $_.Name + (Get-FileHash -LiteralPath $_.FullName).Hash })
+                Check (($actual -join '|') -ceq ($saved -join '|')) 'при потере версии файлы эталона изменились'
+                return
+            }
             Check ([IO.File]::ReadAllText($ref, $utf8).Contains('движения|В')) 'возврат изменённого объекта затёр принятый снимок'
             $diff = Join-Path $repeat.RunDir 'selfcheck-after.snapshots.diff.txt'
             Check ((Test-Path -LiteralPath $diff) -and [IO.File]::ReadAllText($diff, $utf8).Contains('движения|Б') -and
@@ -1362,7 +1385,7 @@ foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'cur
                 # Меняем действующий файл в песочнице сразу после сохранения копии эталона.
                 $file = Join-Path $sb 'run.ps1'
                 $code = [IO.File]::ReadAllText($file, $utf8)
-                $hook = '$script:RunState.referenceStamp = Get-SelfCheckSampleStamp $referenceSnapshotDir'
+                $hook = '$script:RunState.referenceStamp = $copyStamp'
                 $where = $code.IndexOf($hook)
                 Check ($where -ge 0) 'не найдено место сохранения копии'
                 $where = $code.IndexOf([Environment]::NewLine, $where)

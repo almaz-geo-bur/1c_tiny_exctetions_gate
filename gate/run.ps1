@@ -2956,7 +2956,12 @@ function Assert-AcceptedSnapshotVersions {
     $versioned = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     # Отсутствие версии проверяем и относительно эталона на момент прогона, и относительно текущего.
     # Старые метки сбоя не мешают вручную заменить испорченный эталон исправным после повторной проверки.
-    foreach ($directory in @($Baseline, (Join-Path $RunPath 'before-selfcheck'), (Join-Path $RunPath 'reference'))) {
+    $priorCopy = Join-Path $RunPath 'before-selfcheck'
+    if ($null -ne $Verdict.PSObject.Properties['sampleStamps'] -and $state.referenceStamp) {
+        # При продолжении исходная копия остаётся в первом прогоне. Путь и сумма проверены выше.
+        $priorCopy = $state.referenceSnapshotDir
+    }
+    foreach ($directory in @($Baseline, $priorCopy, (Join-Path $RunPath 'reference'))) {
         $prior = Read-SelfCheckSnapshots (Join-Path $directory 'selfcheck.snapshots.txt')
         $index = Get-SelfCheckSnapshotIndex -Snapshots $prior -Invalid $invalid
         foreach ($key in $index.Keys) {
@@ -11528,19 +11533,22 @@ elseif ($kitItems.Count -gt 0) {
         }
     }
 
+    # Полный замер мог штатно обновить эталон или сбросить отпечаток.
+    $sourceStamp = Get-SelfCheckSampleStamp $baselineDir ''
     New-Item -ItemType Directory -Path $referenceSnapshotDir -Force | Out-Null
     foreach ($file in @($selfCheckReferenceFile, $selfCheckReferenceInfoFile, $selfCheckLastFile, $selfCheckSnapshotsFile, $selfCheckExchangeFile, $coverageReferenceFile, $exchangeRulesStateFile, $exchangeRulesFindingsFile, $unitBaselineFile)) {
         if (Test-Path -LiteralPath $file) { Copy-Item -LiteralPath $file -Destination $referenceSnapshotDir -Force }
     }
 
     # При совпадении отпечатка подтверждаем именно те файлы, которые проверены до первого вызова 1С.
-    $script:RunState.referenceSnapshotDir = $referenceSnapshotDir
-    $script:RunState.referenceStamp = Get-SelfCheckSampleStamp $referenceSnapshotDir ''
-    if (-not $script:RunState.fullBefore -and $script:RunState.beforeComplete -and
-        ($cachedReferenceStamp -cne $script:RunState.referenceStamp -or
-        -not (Test-SelfCheckStoredSample $referenceSnapshotDir -RequireStamp))) {
-        throw 'Исходный эталон изменился до сохранения копии. Загрузка не начата. Нужен новый прогон.'
+    $copyStamp = Get-SelfCheckSampleStamp $referenceSnapshotDir ''
+    if ($copyStamp -cne $sourceStamp -or
+        (-not $script:RunState.fullBefore -and $script:RunState.beforeComplete -and
+        ($cachedReferenceStamp -cne $copyStamp -or -not (Test-SelfCheckStoredSample $referenceSnapshotDir -RequireStamp)))) {
+        throw 'Исходный эталон изменился или скопирован не полностью. Загрузка не начата. Нужен новый прогон.'
     }
+    $script:RunState.referenceSnapshotDir = $referenceSnapshotDir
+    $script:RunState.referenceStamp = $copyStamp
 
     $beforeDir = Join-Path $RunDir 'before'
     New-Item -ItemType Directory -Path $beforeDir -Force | Out-Null
