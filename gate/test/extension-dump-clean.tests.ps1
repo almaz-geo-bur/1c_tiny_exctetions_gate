@@ -364,8 +364,8 @@
 
 # ** Хлебников С.Ю. 20261223 Проверяем итог запуска и файлы эталона через настоящий run.ps1 с подставной 1С.
 foreach ($mode in @('kit', 'asis')) {
-    foreach ($case in @('legacy', 'changed', 'same', 'equal', 'unstable', 'error', 'suffix', 'repeat', 'substitute', 'remove')) {
-        if ($mode -eq 'kit' -and $case -in @('suffix', 'repeat', 'substitute', 'remove')) { continue }
+    foreach ($case in @('legacy', 'changed', 'same', 'equal', 'unstable', 'error', 'suffix', 'repeat', 'substitute', 'remove', 'tail', 'truncated')) {
+        if ($mode -eq 'kit' -and $case -in @('suffix', 'repeat', 'substitute', 'remove', 'tail', 'truncated')) { continue }
         @{
             Name = "gate-snapshot-version-$mode-$case"
             Text = 'различия тела, сбой или смена версии во время чтения блокируют принятие эталона'
@@ -384,6 +384,8 @@ foreach ($mode in @('kit', 'asis')) {
                     'unstable' { $key + '|v=!changed' }
                     'suffix' { $key + '|v=0000000000000002|' }
                     'repeat' { $key + '|v=!error|v=0000000000000002' }
+                    'tail' { $key + '|v0000000000000002' }
+                    'truncated' { $key + '|v' }
                     'error' { $key + '|v=!error' }
                     default { $key + '|v=0000000000000002' }
                 }
@@ -417,7 +419,7 @@ foreach ($mode in @('kit', 'asis')) {
                 else {
                     Check-Verdict $r 'YELLOW' 2
                     Check-Step $r $step 'WARN'
-                    if ($scenario -in @('suffix', 'repeat', 'substitute', 'remove')) {
+                    if ($scenario -in @('suffix', 'repeat', 'substitute', 'remove', 'tail', 'truncated')) {
                         if ($scenario -in @('substitute', 'remove')) {
                             # Файл меняется после первоначальной проверки и до первой записи эталона.
                             $file = Join-Path $sb 'run.ps1'
@@ -1226,6 +1228,59 @@ foreach ($fault in @('truncated','missingcounts')) {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
             Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'неполный журнал принят вручную'
         }
+}
+@{
+    Name = 'gate-snapshot-version-asis-continue'
+    Text = 'принятие самопроверки без комплекта не разрешает пропустить возврат изменённого объекта'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        [void][IO.Directory]::CreateDirectory($root)
+        $ref = Join-Path $root 'selfcheck.snapshots.txt'
+        [IO.File]::WriteAllLines((Join-Path $root 'selfcheck.norm.txt'), [string[]]@('[ОК] эталон'), $utf8Bom)
+        [IO.File]::WriteAllLines($ref, [string[]]@('@@snap движения|А|v=0001', '|Количество=1', '@@snap-end', '@@snap движения|Б|v=0001', '|Количество=1', '@@snap-end'), $utf8Bom)
+        $tasks = New-ExchangeTasks ''
+        $tasks[1].snapshots = @{ 'движения|Б|v=0002' = 'Количество=2' }
+        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ tasks = $tasks; fingerprint = 'после' })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+        Check ($LASTEXITCODE -eq 0) 'проверенный результат не принят'
+        Reset-FakeState $sb
+        $tasks[1].snapshots['движения|А|v=0002'] = 'Количество=9'
+        $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $tasks; fingerprint = 'новый' })
+        }
+        Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'без комплекта') 'без исходной копии разрешено продолжение после принятия'
+        Check (-not [IO.File]::ReadAllText($ref, $utf8).Contains('Количество=9')) 'возврат изменённого объекта перезаписал эталон'
+    }
+}
+@{
+    Name = 'gate-snapshot-version-asis-written'
+    Text = 'исчезновение снимков при сохранении не удостоверяет неполный эталон'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        $file = Join-Path $sb 'run.ps1'
+        $code = [IO.File]::ReadAllText($file, $utf8)
+        $where = $code.IndexOf('$info = @(', $code.IndexOf('function Save-SelfCheckReference'))
+        Check ($where -ge 0) 'не найдено место сохранения сведений'
+        $alter = 'Rename-Item -LiteralPath $selfCheckSnapshotsFile -NewName "lost.txt"'
+        [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ tasks = (New-ExchangeTasks 'Количество=1'); fingerprint = 'после' })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        Check-Step $r 'Самопроверка' 'WARN'
+        Check (-not (Test-Path -LiteralPath (Join-Path $root 'selfcheck.last.txt'))) 'после утраты снимка остался отпечаток'
+        $info = [IO.File]::ReadAllText((Join-Path $root 'selfcheck.info.txt'), $utf8)
+        Check ($info.Contains('sampleStamp=' + $r.Verdict.sampleStamps.afterStamp)) 'повторно вычислена сумма уже неполного эталона'
+    }
 }
 foreach ($point in @('before', 'after', 'return', 'version')) {
     @{

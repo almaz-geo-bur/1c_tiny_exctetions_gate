@@ -2713,7 +2713,10 @@ function Get-SelfCheckSnapshotIndex {
         }
         # Маркер зарезервирован для единственного суффикса. Если после разбора
         # он остался в ключе, это повреждённая или повторная метка, а не новый объект.
-        if ($key -match '^(?:движения|печать|обмен)\|.*\|v=') {
+        # У реального ключа после разбора версии последним остаётся УИД объекта.
+        $idPart = '\|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+        if ($key -match '^(?:движения|печать|обмен)\|' -and
+            ($key -match '\|v(?:=|[0-9a-z+/]*$)' -or ($key -match $idPart -and $key -notmatch ($idPart + '$')))) {
             [void]$Invalid.Add([string]$wireKey)
             continue
         }
@@ -4245,6 +4248,11 @@ function Get-ResumePlan {
     $missing = @($sources | Where-Object { $_.Missing })
     if ($missing.Count -gt 0) { $plan.Reason = ('нет обновления комплекта: ' + (@($missing | ForEach-Object { $_.Note }) -join '; ')); return $plan }
     $plan.WithKit = ($sources.Count -gt 0)
+    if (-not $plan.WithKit -and $plan.AcceptedSample) {
+        # У проверки без комплекта нет защищённой копии эталона до принятия.
+        $plan.Reason = 'после принятия самопроверки без комплекта нужен новый полный прогон'
+        return $plan
+    }
     $plan.Touched = ($touchedCount -gt 0 -and $decision -ne 'rolledBack')
     $changedKit = @($sources | Where-Object { $_.Changed })
 
@@ -8262,7 +8270,10 @@ function Save-SelfCheckReference {
     # Записи прогона становятся эталоном самопроверки этой базы.
     # Снимки шагов становятся эталонными вместе с записями. Снимков нет - эталонных снимков тоже нет.
     # Итоги пробной выгрузки шага «Обмены» - тоже: с ними сравнивается следующий прогон, когда «до» не снимается.
-    param([string[]]$Records, [string]$Label, [string]$Fingerprint, $Snapshots = $null, $Exchange = $null)
+    param($Sample, [string]$Label)
+    $Records = $Sample.Records
+    $Snapshots = $Sample.Snapshots
+    $Exchange = $Sample.Exchange
     if (-not (Test-Path -LiteralPath $baselineDir)) { New-Item -ItemType Directory -Path $baselineDir -Force | Out-Null }
     [System.IO.File]::WriteAllLines($selfCheckReferenceFile, [string[]]@($Records), $Utf8Bom)
     if ($null -ne $Snapshots -and $Snapshots.Count -gt 0) { Write-SelfCheckSnapshots -Snapshots $Snapshots -Path $selfCheckSnapshotsFile }
@@ -8272,16 +8283,24 @@ function Save-SelfCheckReference {
     $info = @(
         ("run={0}" -f $runId),
         ("label={0}" -f $Label),
-        ("sampleStamp={0}" -f (Get-SelfCheckSampleStamp $baselineDir '' -DataOnly)),
-        ("fingerprint={0}" -f $Fingerprint),
+        ("sampleStamp={0}" -f $Sample.SampleStamp),
+        ("fingerprint={0}" -f $Sample.Fingerprint),
         ("time={0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
     )
     [System.IO.File]::WriteAllLines($selfCheckReferenceInfoFile, [string[]]$info, $Utf8Bom)
+    # Не выдаём новую сумму тому, что случайно осталось на диске после записи.
+    if (-not (Test-SelfCheckStoredSample $baselineDir -RequireStamp) -or
+        $Sample.SampleStamp -cne (Get-SelfCheckSampleStamp $baselineDir '' -DataOnly)) {
+        Save-SelfCheckLastState -Fingerprint ''
+        return $false
+    }
+    Save-SelfCheckLastState -Fingerprint $Sample.Fingerprint -Parts $Sample.FingerprintParts
     if ($Label -eq 'after' -and $script:RunState.acceptedSample) {
         # При следующем продолжении сверяем подтверждённый замер, которым гейт сам заменил принятый.
         $script:RunState.acceptedSample = $script:RunState.afterStamp
     }
     Write-RunLog ("Эталон самопроверки обновлён: {0}, записей {1}" -f $Label, @($Records).Count)
+    return $true
 }
 
 function Save-SelfCheckLastState {
@@ -11491,8 +11510,11 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
             (Test-Path -LiteralPath $selfCheckReferenceInfoFile) -or (Test-Path -LiteralPath $selfCheckExchangeFile)
         $saveBefore = -not $hasBeforeReference -and $before.Problems.Count -eq 0 -and $before.State -eq 'done'
         if ($saveBefore) {
-            Save-SelfCheckReference -Records $before.Records -Label 'before' -Fingerprint $before.Fingerprint -Snapshots $before.Snapshots -Exchange $before.Exchange
-            Save-SelfCheckLastState -Fingerprint $before.Fingerprint -Parts $before.FingerprintParts
+            $saveBefore = Save-SelfCheckReference -Sample $before -Label 'before'
+            if (-not $saveBefore) {
+                $before.Problems += 'Не подтверждена запись эталона самопроверки.'
+                $script:RunState.beforeComplete = $false
+            }
         }
         # Прежние записи после полного замера могли устареть даже при том же составе.
         # После отката их можно вернуть, но для пропуска замера прежний отпечаток уже небезопасен.
@@ -12478,9 +12500,8 @@ else {
         }
 
         if (-not $comparison.HasReference) {
-            if ($kitItems.Count -eq 0 -and $afterComplete -and -not $snapshotBlocked -and $snapshotChanged -eq 0) {
-                Save-SelfCheckReference -Records $after.Records -Label 'after' -Fingerprint $after.Fingerprint -Snapshots $after.Snapshots -Exchange $after.Exchange
-                Save-SelfCheckLastState -Fingerprint $after.Fingerprint -Parts $after.FingerprintParts
+            if ($kitItems.Count -eq 0 -and $afterComplete -and -not $snapshotBlocked -and $snapshotChanged -eq 0 -and
+                (Save-SelfCheckReference -Sample $after -Label 'after')) {
                 $status = 'OK'
                 if ($comparison.ErrorsTotal -gt 0) { $status = 'WARN' }
                 $detail = "эталона самопроверки не было: этот прогон стал эталоном, дальше красным будет только новое. Ошибки этого прогона посмотри в selfcheck-after.norm.txt. {0}" -f $tail
@@ -12519,9 +12540,11 @@ else {
             $scCode = if ($scReasons.Count -eq 0) { 'passed' } elseif ($scReasons.Count -eq 1) { $scReasons[0] } else { 'multiple' }
 
             # Эталон двигается сам, только когда нового нет совсем. Иначе - после просмотра, ключом -AcceptBaseline.
-            if ($status -eq 'OK' -and $afterComplete -and -not $snapshotBlocked -and $snapshotChanged -eq 0) {
-                Save-SelfCheckReference -Records $after.Records -Label 'after' -Fingerprint $after.Fingerprint -Snapshots $after.Snapshots -Exchange $after.Exchange
-                Save-SelfCheckLastState -Fingerprint $after.Fingerprint -Parts $after.FingerprintParts
+            if ($status -eq 'OK' -and $afterComplete -and -not $snapshotBlocked -and $snapshotChanged -eq 0 -and
+                -not (Save-SelfCheckReference -Sample $after -Label 'after')) {
+                $status = 'WARN'
+                $detail += '. Не подтверждена запись эталона самопроверки.'
+                $scCode = 'incomplete'
             }
         }
         $scDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code $scCode -Counts $scCounts -Items $scItems.ToArray()
