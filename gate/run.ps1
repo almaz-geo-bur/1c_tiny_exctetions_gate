@@ -2844,13 +2844,14 @@ function Test-SelfCheckStampRecord {
     $stamps = $null
     if ($null -ne $Verdict) { $stamps = $Verdict.PSObject.Properties['sampleStamps'] }
     if ($null -eq $State) { return ($null -eq $stamps) }
-    $keys = @('fullBefore', 'beforeStamp', 'afterStamp', 'referenceStamp')
+    $keys = @('fullBefore', 'beforeComplete', 'beforeStamp', 'afterStamp', 'referenceStamp')
     $present = @($keys | Where-Object { $null -ne $State.PSObject.Properties[$_] }).Count
     $format = $State.PSObject.Properties['version']
     if ($null -eq $format) { return $false }
     if ($format.Value -eq 1) { return ($present -eq 0 -and $null -eq $stamps) }
     if ($format.Value -ne 2) { return $false }
-    if ($present -ne $keys.Count -or $State.fullBefore -isnot [bool] -or $State.beforeStamp -isnot [string] -or
+    if ($present -ne $keys.Count -or $State.fullBefore -isnot [bool] -or $State.beforeComplete -isnot [bool] -or
+        $State.beforeStamp -isnot [string] -or
         $State.afterStamp -isnot [string] -or $State.fullBefore -ne [bool]$State.beforeStamp) { return $false }
     # В том числе при совпадении отпечатка нельзя восстанавливать изменённую копию.
     if ($null -eq $State.PSObject.Properties['referenceSnapshotDir'] -or $State.referenceStamp -isnot [string] -or
@@ -2863,6 +2864,19 @@ function Test-SelfCheckStampRecord {
         if ([IO.Path]::GetDirectoryName($source) -ne $parent -or [IO.Path]::GetFileName($saved) -ne 'before-selfcheck' -or
             [IO.Path]::GetFileName($source) -notmatch '^\d{8}-\d{6}$' -or -not (Test-Path -LiteralPath $saved -PathType Container) -or
             $State.referenceStamp -cne (Get-SelfCheckSampleStamp $saved '')) { return $false }
+    }
+    # Для обменов важен исходный набор и тогда, когда замер взят по отпечатку.
+    if ($null -eq $State.PSObject.Properties['exchangeBefore'] -or $State.exchangeBefore -isnot [string] -or
+        $State.exchangeBefore -cnotin @('', 'run', 'baseline')) { return $false }
+    $keys += 'exchangeBefore'
+    if ($State.fullBefore) {
+        $hasExchange = Test-Path -LiteralPath (Join-Path $RunPath 'selfcheck-before.exchange.txt') -PathType Leaf
+        if ($State.exchangeBefore -eq 'baseline' -or ($State.exchangeBefore -eq 'run') -ne $hasExchange) { return $false }
+    }
+    elseif ($State.exchangeBefore -eq 'run' -or ($State.exchangeBefore -eq 'baseline' -and -not $State.beforeComplete)) { return $false }
+    elseif ($State.referenceStamp -and $State.beforeComplete) {
+        $hasExchange = Test-Path -LiteralPath (Join-Path $saved 'selfcheck.exchange.txt') -PathType Leaf
+        if (($State.exchangeBefore -eq 'baseline') -ne $hasExchange) { return $false }
     }
     # До записи verdict.json проверяем собственную согласованность полного замера.
     if ($null -eq $Verdict) { return $true }
@@ -2883,6 +2897,9 @@ function Assert-AcceptedSnapshotVersions {
         throw 'Сведения полного замера утрачены. Нужен новый замер. Эталоны не изменены.'
     }
     if ($null -ne $Verdict.PSObject.Properties['sampleStamps']) {
+        if (-not $state.beforeComplete -and ($state.fullBefore -or ($state.referenceStamp -and $state.afterStamp))) {
+            throw 'Исходный журнал самопроверки записан не полностью. Нужен новый замер. Эталоны не изменены.'
+        }
         foreach ($label in @('before', 'after')) {
             $stamp = [string]$state.PSObject.Properties[($label + 'Stamp')].Value
             $required = $stamp -or ($label -eq 'after' -and (Test-Path -LiteralPath (Join-Path $RunPath 'selfcheck-after.norm.txt')))
@@ -4388,6 +4405,7 @@ function Initialize-Resume {
     if ($reused.ContainsKey('before')) {
         $script:RunState.exchangeBefore = [string](Get-UiField $state 'exchangeBefore' '')
         $script:RunState.fullBefore = [bool](Get-UiField $state 'fullBefore' $false)
+        $script:RunState.beforeComplete = [bool]$state.beforeComplete
         $script:RunState.beforeStamp = [string](Get-UiField $state 'beforeStamp' '')
         $script:RunState.metricsBeforeSaved = [bool](Get-UiField $state 'metricsBeforeSaved' $false)
     }
@@ -6631,7 +6649,7 @@ if (-not ($Tests -or $SelfCheckGroup)) {
         root = $runId; from = ''; start = ''
         phases = [ordered]@{}; kit = $null
         referenceSnapshotDir = ''; exchangeBefore = ''; fullBefore = $false; metricsBeforeSaved = $false; accepted = $false
-        beforeStamp = ''; afterStamp = ''; referenceStamp = ''
+        beforeStamp = ''; afterStamp = ''; referenceStamp = ''; beforeComplete = $false
     }
     # Итог в GitHub: какой процесс ведёт прогон - чтобы потом отличить живой прогон от оборвавшегося.
     if ([string](Get-Setting $cfg 'RunReportRepo' '')) {
@@ -11285,7 +11303,6 @@ if (Restore-Phase 'before') {
         throw 'Не удалось перенести файлы полного замера. Нужен новый прогон.'
     }
     # «До» - из первого прогона цепочки: итоги выгрузки обменов и замеры (если их ещё не записали в историю).
-    $exchangeBeforeFile = Get-ResumeExchangeBefore
     $beforeMetrics = Get-ResumeBeforeMetrics
 }
 elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
@@ -11303,8 +11320,10 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
     $errorsBefore = @($before.Records | Where-Object { $_.StartsWith('[ОШИБКА]') }).Count
     $minutes = [int][Math]::Ceiling($before.Seconds / 60)
 
+    # Полнота исходного журнала не зависит от дальнейшего сравнения с прежними данными.
+    $script:RunState.beforeComplete = $before.State -eq 'same' -or ($before.State -eq 'done' -and $before.Problems.Count -eq 0)
     if ($before.State -eq 'same') {
-        if (Test-Path -LiteralPath $selfCheckExchangeFile) { $exchangeBeforeFile = $selfCheckExchangeFile }
+        if (Test-Path -LiteralPath $selfCheckExchangeFile) { $script:RunState.exchangeBefore = 'baseline' }
         $referenceInfo = Read-KeyValueFile $selfCheckReferenceInfoFile
         $detail = "не запускалась: расширения и параметры те же, что после прошлой самопроверки гейта. Сравнение будет с эталоном самопроверки от прогона {0}" -f (Get-Setting $referenceInfo 'run' 'неизвестно')
         Add-StepResult -Name $stepName -Status 'OK' -Detail $detail -Seconds $before.Seconds
@@ -11337,7 +11356,7 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
         else { Save-SelfCheckLastState -Fingerprint '' }
         # ** Хлебников С.Ю. 20261223 конец
         $beforeMetrics = $before.Metrics
-        if ($before.Exchange.Count -gt 0) { $exchangeBeforeFile = Join-Path $RunDir 'selfcheck-before.exchange.txt' }
+        if ($before.Exchange.Count -gt 0) { $script:RunState.exchangeBefore = 'run' }
         $referenceNote = if ($saveBefore) { 'стало эталоном самопроверки' } else { 'сохранено в папке прогона без изменения эталона' }
         $detail = "состояние до загрузки снято и {0}: записей {1}, из них ошибок {2}; {3} мин" -f $referenceNote, $before.Records.Count, $errorsBefore, $minutes
         $detail += ('; снималось заново, потому что ' + $fullReason) # ** Хлебников С.Ю. 20261120
@@ -11358,8 +11377,6 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
         $beforeFailDiag = New-StepTelemetryDiagnostic -Kind 'selfcheck' -Code 'failed'
         Add-StepResult -Name $stepName -Status 'WARN' -Detail $detail -Log $before.Journal -Seconds $before.Seconds -Diagnostic $beforeFailDiag
     }
-    if ($exchangeBeforeFile -and $exchangeBeforeFile -eq $selfCheckExchangeFile) { $script:RunState.exchangeBefore = 'baseline' }
-    elseif ($exchangeBeforeFile) { $script:RunState.exchangeBefore = 'run' }
     Set-PhaseState 'before' 'done'
 }
 else { Set-PhaseState 'before' 'na' }
@@ -12101,16 +12118,24 @@ if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore) {
 }
 # ** Хлебников С.Ю. 20261223 конец
 
+# При пропуске замера список объектов и ключи снимков читаются из одной проверенной копии.
+if ($kitItems.Count -gt 0 -and $script:RunState.exchangeBefore) {
+    $exchangeBeforeFile = Get-ResumeExchangeBefore
+    if (-not $exchangeBeforeFile) { $beforeFilesInvalid = $true }
+    if ($script:RunState.exchangeBefore -eq 'baseline' -and
+        $script:RunState.referenceStamp -cne (Get-SelfCheckSampleStamp $referenceSnapshotDir '')) { $beforeFilesInvalid = $true }
+}
+
 # Набор объектов для шага «Обмены» после загрузки - из прогона «до» (с комплектом). Без комплекта набор
 # собирается заново: очередь узла и срезы - то, что уйдёт ближайшим обменом, - а итоги сравниваются с эталоном.
 if ($kitItems.Count -gt 0 -and $exchangeBeforeFile -and -not $beforeFilesInvalid) {
     $exchangeSetFile = Join-Path $RunDir 'exchange-set.txt'
     $beforeExchange = Read-ExchangeResults $exchangeBeforeFile
     if ($null -ne $beforeExchange -and $beforeExchange.Count -gt 0) {
-        $exchangeKeysSource = $snapshotSource
-        if ($script:RunState.exchangeBefore -eq 'baseline') {
-            $exchangeKeysSource = Join-Path $referenceSnapshotDir 'selfcheck.snapshots.txt'
+        $exchangeKeysSource = if ($script:RunState.exchangeBefore -eq 'baseline') {
+            Join-Path $referenceSnapshotDir 'selfcheck.snapshots.txt'
         }
+        else { Join-Path $RunDir 'selfcheck-before.snapshots.txt' }
         $exchangeSnapshotKeys = Read-ExchangeSnapshotKeys $exchangeKeysSource
         Write-ExchangeSetFile -Results $beforeExchange -Path $exchangeSetFile -SnapshotKeys $exchangeSnapshotKeys
     }
@@ -12502,7 +12527,8 @@ function Write-RunSummary {
     if ($null -ne $script:RunState) {
         $summary | Add-Member -NotePropertyName sampleStamps -NotePropertyValue ([ordered]@{
             fullBefore = $script:RunState.fullBefore; beforeStamp = $script:RunState.beforeStamp; afterStamp = $script:RunState.afterStamp
-            referenceStamp = $script:RunState.referenceStamp
+            referenceStamp = $script:RunState.referenceStamp; beforeComplete = $script:RunState.beforeComplete
+            exchangeBefore = $script:RunState.exchangeBefore
         })
     }
     [System.IO.File]::WriteAllText((Join-Path $RunDir 'verdict.json'), ($summary | ConvertTo-Json -Depth 6), $Utf8Bom)

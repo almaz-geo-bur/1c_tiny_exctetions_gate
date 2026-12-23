@@ -710,7 +710,7 @@ foreach ($defect in @('missing', 'incomplete', 'after', 'empty', 'legacy', 'sour
                     $resume = Join-Path $r.RunDir 'resume.json'
                     $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
                     $state.version = 1
-                    foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'referenceStamp')) { $state.PSObject.Properties.Remove($key) }
+                    foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'beforeComplete', 'referenceStamp')) { $state.PSObject.Properties.Remove($key) }
                     [IO.File]::WriteAllText($resume, (ConvertTo-Json $state -Depth 10), $utf8Bom)
                     $verdictPath = Join-Path $r.RunDir 'verdict.json'
                     $oldVerdict = [IO.File]::ReadAllText($verdictPath, $utf8) | ConvertFrom-Json
@@ -928,7 +928,29 @@ foreach ($defect in @('state', 'stamp')) {
         Check ([IO.File]::ReadAllText($snap, $utf8).Contains('Количество=1')) 'потерян прежний снимок'
     }
 }
-foreach ($fault in @('altered', 'missing', 'keys')) {
+@{
+    Name = 'gate-snapshot-version-incomplete-before'
+    Text = 'повреждённый журнал до загрузки нельзя принять даже при успешной проверке после'
+    Run = {
+        param($Name)
+        $sb = New-Sandbox $Name
+        $tasks = New-ExchangeTasks 'Количество=1'
+        $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+            selfcheck = @(@{ tasks = $tasks; writeErrors = 1 }, @{ tasks = $tasks; fingerprint = 'после' })
+        }
+        Check-Common $r
+        Check-Verdict $r 'YELLOW' 2
+        Check-Step $r 'Самопроверка до загрузки' 'WARN'
+        Check ((Get-Step $r 'Самопроверка до загрузки').detail -match 'журнал записан не полностью') 'нет причины неполноты'
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        $file = Join-Path $root 'selfcheck.info.txt'
+        Check (-not (Test-Path -LiteralPath $file)) 'принято автоматически при неполном замере до загрузки'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+        Check (-not (Test-Path -LiteralPath $file)) 'неполный журнал до загрузки позволил записать эталон вручную'
+        Check ($LASTEXITCODE -ne 0) 'разрешено принятие при неполном журнале до загрузки'
+    }
+}
+foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current')) {
     @{
         Name = "gate-snapshot-version-cached-$fault"
         Text = 'защита исходного набора обменов в продолжении проверки по сохранённому отпечатку'
@@ -947,6 +969,17 @@ foreach ($fault in @('altered', 'missing', 'keys')) {
             Check-Common $init
             Check-Verdict $init 'GREEN' 0
             Reset-FakeState $sb
+            if ($Name.EndsWith('-current')) {
+                # Меняем действующий файл в песочнице сразу после сохранения копии эталона.
+                $file = Join-Path $sb 'run.ps1'
+                $code = [IO.File]::ReadAllText($file, $utf8)
+                $hook = '$script:RunState.referenceStamp = Get-SelfCheckSampleStamp $referenceSnapshotDir'
+                $where = $code.IndexOf($hook)
+                Check ($where -ge 0) 'не найдено место сохранения копии'
+                $where = $code.IndexOf([Environment]::NewLine, $where)
+                $alter = '[IO.File]::WriteAllText($selfCheckExchangeFile, [IO.File]::ReadAllText($selfCheckExchangeFile).Replace("' + $exchangeUid + '", "bbbbbbbb-1111-2222-3333-444444444444"), $Utf8Bom)'
+                [IO.File]::WriteAllText($file, $code.Insert($where, [Environment]::NewLine + $alter), $utf8Bom)
+            }
             $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
                 selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $after; fingerprint = 'после' })
             }
@@ -960,7 +993,22 @@ foreach ($fault in @('altered', 'missing', 'keys')) {
             $stored = Join-Path $root 'selfcheck.exchange.txt'
             $known = [IO.File]::ReadAllText($stored, $utf8)
             $copy = Join-Path $r.RunDir 'before-selfcheck\selfcheck.exchange.txt'
-            if ($Name.EndsWith('-missing')) {
+            if ($Name.EndsWith('-current')) {
+                $exch = [IO.File]::ReadAllText((Join-Path $r.RunDir 'exchange-set.txt'), $utf8)
+                Check ($known.Contains('bbbbbbbb-1111-2222-3333-444444444444')) 'изменение действующего файла не воспроизведено'
+                Check ($exch.Contains($exchangeUid) -and -not $exch.Contains('bbbbbbbb-1111-2222-3333-444444444444')) 'список обменов получен из изменённого файла'
+                return
+            }
+            if ($Name.EndsWith('kind')) {
+                $resume = Join-Path $r.RunDir 'resume.json'
+                $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
+                Check ($state.exchangeBefore -eq 'baseline') 'ожидалась копия эталона'
+                if ($Name.EndsWith('-lostkind')) { $state.PSObject.Properties.Remove('exchangeBefore') }
+                else { $state.exchangeBefore = 'run' }
+                [IO.File]::WriteAllText($resume, (ConvertTo-Json $state -Depth 10), $utf8Bom)
+                $after = $before
+            }
+            elseif ($Name.EndsWith('-missing')) {
                 Rename-Item -LiteralPath $copy -NewName 'sample-missing.txt'
             }
             else {
@@ -971,7 +1019,7 @@ foreach ($fault in @('altered', 'missing', 'keys')) {
             $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -FromStep selfcheck -OnNotGreen Keep' -Fake @{
                 selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $after; fingerprint = 'повтор' })
             }
-            Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'сведения полного замера') 'использована повреждённая копия исходного набора'
+            Check ($repeat.ExitCode -ne 0 -and ($repeat.Output -join ' ') -match 'сведения полного замера') ("использована повреждённая копия исходного набора, код {0}" -f $repeat.ExitCode)
             Check ((Get-Calls $repeat @('selfcheck', 'exch=')).Count -eq 0) 'повреждённый набор обменов передан в проверку'
             Check ([IO.File]::ReadAllText($stored, $utf8) -ceq $known) 'утрачены исходные данные обмена'
         }
