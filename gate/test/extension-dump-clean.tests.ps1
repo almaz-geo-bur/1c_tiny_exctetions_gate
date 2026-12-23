@@ -771,7 +771,7 @@ foreach ($defect in @('missing', 'incomplete', 'after', 'empty', 'legacy', 'sour
                     $resume = Join-Path $r.RunDir 'resume.json'
                     $state = [IO.File]::ReadAllText($resume, $utf8) | ConvertFrom-Json
                     $state.version = 1
-                    foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'beforeComplete', 'referenceStamp')) { $state.PSObject.Properties.Remove($key) }
+                    foreach ($key in @('beforeStamp', 'afterStamp', 'fullBefore', 'beforeComplete', 'referenceStamp', 'acceptedSample')) { $state.PSObject.Properties.Remove($key) }
                     [IO.File]::WriteAllText($resume, (ConvertTo-Json $state -Depth 10), $utf8Bom)
                     $verdictPath = Join-Path $r.RunDir 'verdict.json'
                     $oldVerdict = [IO.File]::ReadAllText($verdictPath, $utf8) | ConvertFrom-Json
@@ -1065,54 +1065,113 @@ foreach ($defect in @('state', 'stamp')) {
     }
 }
 @{
-    Name = 'gate-snapshot-version-truncated'
-    Text = 'часть журнала с сохранённым маркером, но пропавшей ошибкой не даёт подтвердить успех'
+    Name = 'gate-snapshot-version-accept-checks'
+    Text = 'принятие журналов конфигуратора отдельно от самопроверки не скрывает возврат ошибки'
     Run = {
         param($Name)
         $sb = New-Sandbox $Name
-        $file = Join-Path $sb 'run.ps1'
-        $code = [IO.File]::ReadAllText($file, $utf8)
-        $where = $code.IndexOf('# Журнал и записи собираются из частей всех сеансов.')
-        Check ($where -ge 0) 'не найдено место итогового чтения журнала'
-        $alter = '$last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; [IO.File]::WriteAllText($last.FullName, "@@journal", $Utf8Bom)'
-        [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
-        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
-            selfcheck = @(@{ tasks = $errorTasks })
+        $root = Join-Path $sb 'baseline\erp_temp_test'
+        [void][IO.Directory]::CreateDirectory($root)
+        $knownError = '[ОШИБКА] ' + $errorTasks[1].key + ' :: ' + $errorTasks[1].lines[0].Substring('[ОШИБКА] '.Length)
+        [IO.File]::WriteAllLines((Join-Path $root 'selfcheck.norm.txt'), [string[]]@($knownError), $utf8Bom)
+        $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+            canary = @(@{ status = 'fail' })
         }
         Check-Common $r
-        Check-Verdict $r 'YELLOW' 2
-        Check-Step $r 'Самопроверка' 'WARN'
-        Check ((Get-Step $r 'Самопроверка').detail -match 'журнал записан не полностью') 'нет причины неполноты'
-        $info = Join-Path $sb 'baseline\erp_temp_test\selfcheck.info.txt'
-        Check (-not (Test-Path -LiteralPath $info)) 'потеря ошибки не помешала автоматической записи'
+        Check-Verdict $r 'RED' 1
+        Check-Step $r 'Канареечный вход' 'FAIL'
+        Check (-not (Test-Path -LiteralPath (Join-Path $r.RunDir 'selfcheck-after.norm.txt'))) 'после отказа входа замера быть не должно'
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
-        Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'потеря ошибки не помешала ручной записи'
+        Check ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $r.RunDir 'accepted.txt'))) 'остальные проверки не приняты'
+        Reset-FakeState $sb
+        $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -OnNotGreen Keep' -Fake @{
+            selfcheck = @(@{ tasks = $errorTasks; fingerprint = 'повтор' })
+        } -Answers @(@{ Kind = 'confirm'; Header = 'Проверить базу не с чем'; Yes = $true })
+        Check-Common $repeat
+        Check-Verdict $repeat 'RED' 1
+        Check-Step $repeat 'Самопроверка после загрузки' 'FAIL'
+        Check ((Get-Step $repeat 'Самопроверка после загрузки').detail -match 'новых ошибок: 1') 'возврат ошибки скрыт после принятия других проверок'
     }
 }
 @{
-    Name = 'gate-snapshot-version-piece'
-    Text = 'часть журнала без маркера не даёт принять неполный результат при совпадении числа файлов'
+    Name = 'gate-snapshot-version-incomplete-block'
+    Text = 'обрыв второго блока обмена не разрешает повторную выгрузку по первому объекту'
     Run = {
         param($Name)
         $sb = New-Sandbox $Name
+        $tasks = New-ExchangeResultTasks 'ok'
+        $tasks[1].snapshots['выгрузка|Бухгалтерия|Документ.СписаниеДС|bbbbbbbb-1111-2222-3333-444444444444'] = 'ok'
         $file = Join-Path $sb 'run.ps1'
         $code = [IO.File]::ReadAllText($file, $utf8)
         $where = $code.IndexOf('# Журнал и записи собираются из частей всех сеансов.')
         Check ($where -ge 0) 'не найдено место итогового чтения журнала'
-        $alter = '$last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; [IO.File]::WriteAllText($last.FullName, "@@n=1", $Utf8Bom)'
+        $alter = 'if ($Label -eq "before") { $last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; $text = [IO.File]::ReadAllText($last.FullName); [IO.File]::WriteAllText($last.FullName, $text.Substring(0,$text.LastIndexOf("@@snap-end")), $Utf8Bom) }'
         [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
-        $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
-            selfcheck = @(@{ tasks = (New-ExchangeTasks 'Количество=1') })
+        $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f (Add-InboxFile $sb $cfeName)) -Fake @{
+            selfcheck = @(@{ tasks = $tasks }, @{ tasks = $tasks; fingerprint = 'после' })
         }
         Check-Common $r
         Check-Verdict $r 'YELLOW' 2
-        Check-Step $r 'Самопроверка' 'WARN'
-        Check ((Get-Step $r 'Самопроверка').detail -match 'журнал записан не полностью') 'нет причины неполноты'
-        $info = Join-Path $sb 'baseline\erp_temp_test\selfcheck.info.txt'
-        Check (-not (Test-Path -LiteralPath $info)) 'неполный журнал принят автоматически'
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
-        Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'неполный журнал принят вручную'
+        Check-Step $r 'Самопроверка до загрузки' 'WARN'
+        Check (Test-Path -LiteralPath (Join-Path $r.RunDir 'selfcheck-before.exchange.txt')) 'не сохранился первый блок'
+        Check (-not (Test-Path -LiteralPath (Join-Path $r.RunDir 'exchange-set.txt'))) 'обрыв блока не помешал подготовке набора'
+        Check ((Get-Calls $r @('selfcheck')).Count -eq 1) 'выполнялась повторная выгрузка по остатку списка'
     }
+}
+foreach ($fault in @('truncated','missingcounts')) {
+    @{
+        Name = "gate-snapshot-version-$fault"
+        Text = 'часть журнала с сохранённым маркером, но пропавшей ошибкой не даёт подтвердить успех'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $file = Join-Path $sb 'run.ps1'
+            $code = [IO.File]::ReadAllText($file, $utf8)
+            $where = $code.IndexOf('# Журнал и записи собираются из частей всех сеансов.')
+            Check ($where -ge 0) 'не найдено место итогового чтения журнала'
+            $alter = '$last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; [IO.File]::WriteAllText($last.FullName, "@@journal", $Utf8Bom)'
+            if ($Name.EndsWith('-missingcounts')) {
+                $alter += '; $sessions[0].Result.Remove("errors")'
+            }
+            [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+            $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                selfcheck = @(@{ tasks = $errorTasks })
+            }
+            Check-Common $r
+            Check-Verdict $r 'YELLOW' 2
+            Check-Step $r 'Самопроверка' 'WARN'
+            Check ((Get-Step $r 'Самопроверка').detail -match 'журнал записан не полностью') 'нет причины неполноты'
+            $info = Join-Path $sb 'baseline\erp_temp_test\selfcheck.info.txt'
+            Check (-not (Test-Path -LiteralPath $info)) 'потеря ошибки не помешала автоматической записи'
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+            Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'потеря ошибки не помешала ручной записи'
+        }
+    }
+    }
+    @{
+        Name = 'gate-snapshot-version-piece'
+        Text = 'часть журнала без маркера не даёт принять неполный результат при совпадении числа файлов'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $file = Join-Path $sb 'run.ps1'
+            $code = [IO.File]::ReadAllText($file, $utf8)
+            $where = $code.IndexOf('# Журнал и записи собираются из частей всех сеансов.')
+            Check ($where -ge 0) 'не найдено место итогового чтения журнала'
+            $alter = '$last = @(Get-SelfCheckPieceFiles $sessions[0].Dir)[-1]; [IO.File]::WriteAllText($last.FullName, "@@n=1", $Utf8Bom)'
+            [IO.File]::WriteAllText($file, $code.Insert($where, $alter + [Environment]::NewLine), $utf8Bom)
+            $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{
+                selfcheck = @(@{ tasks = (New-ExchangeTasks 'Количество=1') })
+            }
+            Check-Common $r
+            Check-Verdict $r 'YELLOW' 2
+            Check-Step $r 'Самопроверка' 'WARN'
+            Check ((Get-Step $r 'Самопроверка').detail -match 'журнал записан не полностью') 'нет причины неполноты'
+            $info = Join-Path $sb 'baseline\erp_temp_test\selfcheck.info.txt'
+            Check (-not (Test-Path -LiteralPath $info)) 'неполный журнал принят автоматически'
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+            Check ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $info)) 'неполный журнал принят вручную'
+        }
 }
 foreach ($fault in @('altered', 'missing', 'keys', 'lostkind', 'wrongkind', 'current', 'snapshot', 'lostsnap', 'lostset', 'lostnorm', 'asis', 'beforecopy')) {
     @{

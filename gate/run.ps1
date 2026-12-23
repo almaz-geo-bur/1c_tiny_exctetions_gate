@@ -2864,14 +2864,14 @@ function Test-SelfCheckStampRecord {
     $stamps = $null
     if ($null -ne $Verdict) { $stamps = $Verdict.PSObject.Properties['sampleStamps'] }
     if ($null -eq $State) { return ($null -eq $stamps) }
-    $keys = @('fullBefore', 'beforeComplete', 'beforeStamp', 'afterStamp', 'referenceStamp')
+    $keys = @('fullBefore', 'beforeComplete', 'beforeStamp', 'afterStamp', 'referenceStamp', 'acceptedSample')
     $present = @($keys | Where-Object { $null -ne $State.PSObject.Properties[$_] }).Count
     $format = $State.PSObject.Properties['version']
     if ($null -eq $format) { return $false }
     if ($format.Value -eq 1) { return ($present -eq 0 -and $null -eq $stamps) }
     if ($format.Value -ne 2) { return $false }
     if ($present -ne $keys.Count -or $State.fullBefore -isnot [bool] -or $State.beforeComplete -isnot [bool] -or
-        $State.beforeStamp -isnot [string] -or
+        $State.acceptedSample -isnot [string] -or $State.beforeStamp -isnot [string] -or
         $State.afterStamp -isnot [string] -or $State.fullBefore -ne [bool]$State.beforeStamp) { return $false }
     # В том числе при совпадении отпечатка нельзя восстанавливать изменённую копию.
     if ($null -eq $State.PSObject.Properties['referenceSnapshotDir'] -or $State.referenceStamp -isnot [string] -or
@@ -4435,6 +4435,15 @@ function Initialize-Resume {
         $script:RunState.metricsBeforeSaved = [bool](Get-UiField $state 'metricsBeforeSaved' $false)
     }
     $script:RunState.accepted = ([bool](Get-UiField $state 'accepted' $false) -or $plan.Record.Accepted)
+    # Принять можно и одни журналы конфигуратора. Сменить точку сравнения самопроверки
+    # разрешает только принятие её собственного подтверждённого результата в этой цепочке.
+    if ($reused.ContainsKey('before') -and $script:RunState.accepted) {
+        $script:RunState.acceptedSample = [string](Get-UiField $state 'acceptedSample' '')
+        if ($plan.Record.Accepted -and $state.afterStamp -and
+            (Test-Path -LiteralPath (Join-Path $plan.Dir 'selfcheck-after.norm.txt') -PathType Leaf)) {
+            $script:RunState.acceptedSample = $state.afterStamp
+        }
+    }
     $script:ResumeActionsDir = [string](Get-UiField $state 'actionsDir' '')
     $found = New-Object System.Collections.Generic.List[object]
     foreach ($source in $plan.Sources) {
@@ -6674,7 +6683,7 @@ if (-not ($Tests -or $SelfCheckGroup)) {
         root = $runId; from = ''; start = ''
         phases = [ordered]@{}; kit = $null
         referenceSnapshotDir = ''; exchangeBefore = ''; fullBefore = $false; metricsBeforeSaved = $false; accepted = $false
-        beforeStamp = ''; afterStamp = ''; referenceStamp = ''; beforeComplete = $false
+        beforeStamp = ''; afterStamp = ''; referenceStamp = ''; beforeComplete = $false; acceptedSample = ''
     }
     # Итог в GitHub: какой процесс ведёт прогон - чтобы потом отличить живой прогон от оборвавшегося.
     if ([string](Get-Setting $cfg 'RunReportRepo' '')) {
@@ -9061,7 +9070,8 @@ function Invoke-SelfCheck {
             foreach ($field in $counters.Keys) {
                 $expected = Get-Setting $session.Result $field $null
                 $actual = $observed[$counters[$field]]
-                if ($null -ne $expected -and [string]$expected -ne [string]$actual) {
+                if (($null -ne $expected -or (Get-Setting $session.Result 'status' '') -eq 'done') -and
+                    [string]$expected -ne [string]$actual) {
                     $problems.Add(("сеанс {0}: журнал записан не полностью, {1} по итогу обработки {2}, прочитано {3}" -f $number, $field, $expected, $actual))
                 }
             }
@@ -9073,6 +9083,10 @@ function Invoke-SelfCheck {
         }
     }
 
+    # Полнота блоков проверяется до разрешения повторной выгрузки по исходному списку.
+    if (@($snapshots.Keys | Where-Object { $_ -cmatch '^!(?:broken|duplicate)\|' }).Count -gt 0) {
+        $problems.Add('Журнал записан не полностью, найден оборванный или повторный блок снимка.')
+    }
     $journalPath = Join-Path $RunDir ("selfcheck-{0}.journal.txt" -f $Label)
     [System.IO.File]::WriteAllLines($journalPath, $journal.ToArray(), $Utf8Bom)
     [System.IO.File]::WriteAllLines((Join-Path $RunDir ("selfcheck-{0}.norm.txt" -f $Label)), $records.ToArray(), $Utf8Bom)
@@ -12169,11 +12183,13 @@ $recordSource = $selfCheckReferenceFile
 $beforeFilesInvalid = $false
 $historicalSource = $selfCheckSnapshotsFile
 $sampleDirectory = $baselineDir
+$useAcceptedSample = $script:RunState.acceptedSample -and
+    $script:RunState.acceptedSample -ceq (Get-SelfCheckSampleStamp $baselineDir '' -DataOnly)
 if ($kitItems.Count -gt 0) {
     $beforeFilesInvalid = -not (Test-SelfCheckReferenceCopy $referenceSnapshotDir $script:RunState.referenceStamp)
     $historicalSource = Join-Path $referenceSnapshotDir 'selfcheck.snapshots.txt'
     # Ранее принятые данные имеют приоритет. Во всех остальных случаях используем копию до загрузки.
-    if (-not $script:RunState.accepted) {
+    if (-not $useAcceptedSample) {
         $sampleDirectory = $referenceSnapshotDir
         $snapshotSource = $historicalSource
         $recordSource = Join-Path $referenceSnapshotDir 'selfcheck.norm.txt'
@@ -12183,7 +12199,7 @@ if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore) {
     # Даже после принятия исходный файл обменов задаёт набор объектов для повторной выгрузки.
     $beforeFilesInvalid = $beforeFilesInvalid -or -not $script:RunState.beforeComplete -or
         $script:RunState.beforeStamp -cne (Get-SelfCheckSampleStamp $RunDir 'before')
-    if (-not $script:RunState.accepted) {
+    if (-not $useAcceptedSample) {
         $recordSource = Join-Path $RunDir 'selfcheck-before.norm.txt'
         $beforeSnapshots = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
         if ($beforeFilesInvalid -or (Test-Path -LiteralPath $beforeSnapshots)) { $snapshotSource = $beforeSnapshots }
@@ -12607,7 +12623,7 @@ function Write-RunSummary {
         $summary | Add-Member -NotePropertyName sampleStamps -NotePropertyValue ([ordered]@{
             fullBefore = $script:RunState.fullBefore; beforeStamp = $script:RunState.beforeStamp; afterStamp = $script:RunState.afterStamp
             referenceStamp = $script:RunState.referenceStamp; beforeComplete = $script:RunState.beforeComplete
-            exchangeBefore = $script:RunState.exchangeBefore
+            exchangeBefore = $script:RunState.exchangeBefore; acceptedSample = $script:RunState.acceptedSample
         })
     }
     [System.IO.File]::WriteAllText((Join-Path $RunDir 'verdict.json'), ($summary | ConvertTo-Json -Depth 6), $Utf8Bom)
