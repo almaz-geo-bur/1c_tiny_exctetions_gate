@@ -3294,13 +3294,18 @@ function Resolve-CheckedProcessingCard {
             if ($legacyAmbiguous) {
                 return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона несколько карточек без признака публикации — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
             }
-            return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = ($sameNameCards.Count -gt 1) }
+            return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = ($sameNameCards.Count -gt 1 -or ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem))) }
         }
         $cardUse = [string](Get-JsonValue $card 'use' '')
         if ($cardUse) {
             if ($cardUse -eq 'Отключена') {
                 return [pscustomobject]@{ Item = $null; Reason = ("{0}: карточка была отключена во время прогона" -f $ObjName); HardStop = $true }
             }
+        }
+        if ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem)) {
+            return [pscustomobject]@{ Item = $null; Reason = ("{0}: карточка отключена или помечена на удаление после прогона" -f $ObjName); HardStop = $true }
+        }
+        if ($cardUse) {
             return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
         if ($sameNameCards.Count -le 1) {
@@ -3315,19 +3320,22 @@ function Resolve-CheckedProcessingCard {
         return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона несколько карточек без признака публикации — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
     }
 
+    $sameTemp = @(if ($null -ne $TempExport) { $TempExport.Items | Where-Object { $_.ObjName -eq $ObjName } })
+    $distinctTempHashes = @($sameTemp | ForEach-Object { ([string]$_.Hash).Replace('-', '').ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique)
+    $anyEmptyTempHash = @($sameTemp | Where-Object { -not [string]$_.Hash }).Count -gt 0
+    $tempAmbiguous = ($sameTemp.Count -gt 1 -and ($anyEmptyTempHash -or $distinctTempHashes.Count -gt 1))
     $thenItem = if ($null -ne $checkedProc) { Get-JsonValue $checkedProc $ObjName $null } else { $null }
     if ($null -eq $thenItem) {
-        return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = $false }
-    }
-    $sameTemp = @(if ($null -ne $TempExport) { $TempExport.Items | Where-Object { $_.ObjName -eq $ObjName } })
-    if ($sameTemp.Count -gt 1) {
-        $distinctTempHashes = @($sameTemp | ForEach-Object { ([string]$_.Hash).Replace('-', '').ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique)
-        $anyEmptyTempHash = @($sameTemp | Where-Object { -not [string]$_.Hash }).Count -gt 0
-        if ($anyEmptyTempHash -or $distinctTempHashes.Count -gt 1) {
-            if (-not (& $testKitProof $thenItem)) {
-                return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
-            }
+        if ($tempAmbiguous) {
+            return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
         }
+        return [pscustomobject]@{ Item = $null; Reason = ("{0}: прогон эту обработку не проверял" -f $ObjName); HardStop = ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem)) }
+    }
+    if ($null -ne $NowItem -and -not (Test-ProcessingCardActive $NowItem)) {
+        return [pscustomobject]@{ Item = $null; Reason = ("{0}: карточка отключена или помечена на удаление после прогона" -f $ObjName); HardStop = $true }
+    }
+    if ($tempAmbiguous -and -not (& $testKitProof $thenItem)) {
+        return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
     }
     return [pscustomobject]@{ Item = $thenItem; Reason = ''; HardStop = $false }
 }

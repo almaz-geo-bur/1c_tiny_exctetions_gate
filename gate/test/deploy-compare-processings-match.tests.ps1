@@ -403,6 +403,21 @@
             Check ($r4b.ExitCode -ne 0) 'сценарий 4б: старый снимок без processingCards при дублях с разными хешами должен останавливать выкладку'
             Check ($out4b -match 'нет ссылок карточек при нескольких одноимённых карточках' -and $out4b -match 'Изменился проверенный комплект') 'сценарий 4б: нет ожидаемого сообщения'
 
+            # Сценарий 4в: старый снимок без processingCards и с пустым processings при двух дублях и без checkedExtensionNames -> обязательная остановка даже при согласии с риском.
+            $checkedLegacyEmpty = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $checkedLegacyEmpty.PSObject.Properties.Remove('processingCards')
+            $checkedLegacyEmpty.processings = [pscustomobject]@{}
+            $sb4c = New-Sandbox ($Name + '-s4c') -Config $deployConfig
+            & $writeVerdict $sb4c $checkedLegacyEmpty @() $false
+            $com4c = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com4c.useRegistrationReceipt = $true
+            $r4c = Invoke-Script -Sandbox $sb4c -Script 'deploy.ps1' -Com $com4c -Fake $deployFake -Answers ($deployAnswers + @($deployRiskAnswer))
+            $out4c = $r4c.Output -join "`n"
+            Check ($r4c.ExitCode -ne 0) 'сценарий 4в: пустой processings без processingCards при дублях с разными хешами обязан останавливать выкладку'
+            Check ($out4c -match 'нет ссылок карточек при нескольких одноимённых карточках' -and $out4c -match 'Изменился проверенный комплект') 'сценарий 4в: нет ожидаемого сообщения'
+            $prodCard4c = @($r4c.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
+            Check ($prodCard4c.Count -eq 1 -and [string]$prodCard4c[0].content -ceq 'prod-old') 'сценарий 4в: рабочая карточка не должна была перезаписаться'
+
             # Сценарий 5: перестановка статусов двух существующих карточек при неизменных ссылках и файлах.
             $swappedA = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.0'; kind = 'Дополнительный отчет'; content = $printOld; deleted = $false; use = 'Используется'; ref = $refDisabled }
             $swappedB = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '2.0'; kind = 'Дополнительный отчет'; content = $printNew; deleted = $false; use = 'Отключена'; ref = $refActive }
@@ -427,6 +442,28 @@
             Check ($out5b -match 'карточка была отключена во время прогона' -and $out5b -match 'Изменился проверенный комплект') 'сценарий 5б: нет ожидаемого сообщения об отключённой карточке'
             $prodCard5b = @($r5b.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refDisabled })
             Check ($prodCard5b.Count -eq 1 -and [string]$prodCard5b[0].content -ceq 'prod-old') 'сценарий 5б: рабочая карточка не должна была перезаписаться'
+
+            # Сценарий 5в: единственная карточка действовала во время прогона, после снимка переведена в «Отключена» при тех же ссылке и файле.
+            $sbSnapSingle = New-Sandbox ($Name + '-snap-single') -Config $deployConfig
+            $comSnapSingle = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $snapFileSingle = Join-Path $sbSnapSingle 'snapshot-single.json'
+            $snapSingle = Invoke-Script -Sandbox $sbSnapSingle -Script 'deploy.ps1' -Arguments ('-SnapshotTemp "{0}"' -f $snapFileSingle) -Com $comSnapSingle
+            Check ($snapSingle.ExitCode -eq 0 -and (Test-Path -LiteralPath $snapFileSingle)) 'снимок единственной действующей карточки не снялся'
+            if (Test-Path -LiteralPath $snapFileSingle) {
+                $checkedSingleActive = [IO.File]::ReadAllText($snapFileSingle, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                $tempTurnedOff = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '2.0'; kind = 'Дополнительный отчет'; content = $printNew; deleted = $false; use = 'Отключена'; ref = $refActive }
+                $prodActiveSameRef = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.5'; kind = 'Дополнительный отчет'; content = 'prod-old'; deleted = $false; use = 'Используется'; ref = $refActive }
+                $sb5c = New-Sandbox ($Name + '-s5c') -Config $deployConfig
+                & $writeVerdict $sb5c $checkedSingleActive @() $false
+                $com5c = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($tempTurnedOff) -ProdProcessings @($prodActiveSameRef)
+                $com5c.useRegistrationReceipt = $true
+                $r5c = Invoke-Script -Sandbox $sb5c -Script 'deploy.ps1' -Com $com5c -Fake $deployFake -Answers ($deployAnswers + @($deployRiskAnswer))
+                $out5c = $r5c.Output -join "`n"
+                Check ($r5c.ExitCode -ne 0) 'сценарий 5в: карточка, отключённая после прогона, обязана останавливать выкладку'
+                Check ($out5c -match 'отключена или помечена на удаление после прогона' -and $out5c -match 'Изменился проверенный комплект') 'сценарий 5в: нет ожидаемого сообщения об отключении после прогона'
+                $prodCard5c = @($r5c.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refActive })
+                Check ($prodCard5c.Count -eq 1 -and [string]$prodCard5c[0].content -ceq 'prod-old') 'сценарий 5в: рабочая карточка не должна была перезаписаться'
+            }
 
             # Сценарий 6а: старый снимок без use, где processings содержит хеш ОТКЛЮЧЁННОЙ карточки + перестановка статусов -> fail-closed.
             $checkedNoUseDisabled = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
