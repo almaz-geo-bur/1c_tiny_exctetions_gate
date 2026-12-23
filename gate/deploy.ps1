@@ -3257,21 +3257,35 @@ function Resolve-CheckedProcessingCard {
     $checkedCards = Get-JsonValue $Checked 'processingCards' $null
     $checkedProc = Get-JsonValue $Checked 'processings' $null
 
+    $verifiedKitEntries = @(
+        if ($null -ne $Verdict) {
+            foreach ($kp in @(Get-JsonValue $Verdict 'kitProcessings' @() | Where-Object { $_ })) {
+                if ([string](Get-JsonValue $kp 'objectName' '') -ne $ObjName) { continue }
+                if (-not [bool](Get-JsonValue $kp 'loaded' $false)) { continue }
+                $kpRef = [string](Get-JsonValue $kp 'targetRef' '')
+                if (-not $kpRef) { $kpRef = [string](Get-JsonValue $kp 'ref' '') }
+                if (-not $kpRef) { continue }
+                $kpSha = ([string](Get-JsonValue $kp 'loadedSha256' '')).Replace('-', '').ToLowerInvariant()
+                if ($kpSha -notmatch '^[0-9a-f]{64}$') { continue }
+                $kp
+            }
+        }
+    )
+    $hasVerifiedKitEntry = ($verifiedKitEntries.Count -gt 0)
+
     $testKitProof = {
         param($CandidateItem)
-        if ($null -eq $Verdict -or -not $TempRef -or $null -eq $CandidateItem) { return $false }
+        if (-not $hasVerifiedKitEntry -or -not $TempRef -or $null -eq $CandidateItem) { return $false }
         $candRef = [string](Get-JsonValue $CandidateItem 'Ref' '')
         if ($candRef -and $candRef -ine $TempRef) { return $false }
         $itemSha = ([string](Get-JsonValue $CandidateItem 'hash' '')).Replace('-', '').ToLowerInvariant()
         if ($itemSha -notmatch '^[0-9a-f]{64}$') { return $false }
-        foreach ($kp in @(Get-JsonValue $Verdict 'kitProcessings' @() | Where-Object { $_ })) {
-            if ([string](Get-JsonValue $kp 'objectName' '') -ne $ObjName) { continue }
-            if (-not [bool](Get-JsonValue $kp 'loaded' $false)) { continue }
+        foreach ($kp in $verifiedKitEntries) {
             $kpRef = [string](Get-JsonValue $kp 'targetRef' '')
             if (-not $kpRef) { $kpRef = [string](Get-JsonValue $kp 'ref' '') }
             if ($kpRef -ine $TempRef) { continue }
             $kpSha = ([string](Get-JsonValue $kp 'loadedSha256' '')).Replace('-', '').ToLowerInvariant()
-            if ($kpSha -notmatch '^[0-9a-f]{64}$' -or $kpSha -ne $itemSha) { continue }
+            if ($kpSha -ne $itemSha) { continue }
             $regCardRaw = [string](Get-JsonValue $kp 'registeredCard' '')
             if ($regCardRaw) {
                 try {
@@ -3319,7 +3333,7 @@ function Resolve-CheckedProcessingCard {
             return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
         }
         if (-not $anyEmptyHash -and $distinctHashes.Count -eq 1) {
-            if ($nowSha -and $nowSha -eq $cardSha) {
+            if ($nowSha -and $nowSha -eq $cardSha -and (-not $hasVerifiedKitEntry -or (& $testKitProof $NowItem))) {
                 return [pscustomobject]@{ Item = $card; Reason = ''; HardStop = $false }
             }
             return [pscustomobject]@{ Item = $null; Reason = ("{0}: в temp не та обработка, что проверял прогон" -f $ObjName); HardStop = $true }
@@ -3334,9 +3348,7 @@ function Resolve-CheckedProcessingCard {
     }
 
     $sameTemp = @(if ($null -ne $TempExport) { $TempExport.Items | Where-Object { $_.ObjName -eq $ObjName } })
-    $distinctTempHashes = @($sameTemp | ForEach-Object { ([string]$_.Hash).Replace('-', '').ToLowerInvariant() } | Where-Object { $_ } | Sort-Object -Unique)
-    $anyEmptyTempHash = @($sameTemp | Where-Object { -not [string]$_.Hash }).Count -gt 0
-    $tempAmbiguous = ($sameTemp.Count -gt 1 -and ($anyEmptyTempHash -or $distinctTempHashes.Count -gt 1))
+    $tempAmbiguous = ($sameTemp.Count -gt 1)
     $thenItem = if ($null -ne $checkedProc) { Get-JsonValue $checkedProc $ObjName $null } else { $null }
     if ($null -eq $thenItem) {
         if ($tempAmbiguous) {
@@ -3358,14 +3370,13 @@ function Resolve-CheckedProcessingCard {
                 HardStop = $false
             }
         }
-        return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
-    }
-    if ($sameTemp.Count -gt 1) {
-        $thenSha = ([string](Get-JsonValue $thenItem 'hash' '')).Replace('-', '').ToLowerInvariant()
-        $nowSha = if ($null -ne $NowItem) { ([string](Get-JsonValue $NowItem 'Hash' '')).Replace('-', '').ToLowerInvariant() } else { '' }
-        if (-not $thenSha -or -not $nowSha -or $nowSha -ne $thenSha) {
+        if ($hasVerifiedKitEntry) {
             return [pscustomobject]@{ Item = $null; Reason = ("{0}: в temp не та обработка, что проверял прогон" -f $ObjName); HardStop = $true }
         }
+        return [pscustomobject]@{ Item = $null; Reason = ("{0}: в старом снимке прогона нет ссылок карточек при нескольких одноимённых карточках — повтори прогон актуальным гейтом" -f $ObjName); HardStop = $true }
+    }
+    if ($hasVerifiedKitEntry -and -not (& $testKitProof $NowItem)) {
+        return [pscustomobject]@{ Item = $null; Reason = ("{0}: в temp не та обработка, что проверял прогон" -f $ObjName); HardStop = $true }
     }
     return [pscustomobject]@{ Item = $thenItem; Reason = ''; HardStop = $false }
 }
