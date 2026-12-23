@@ -4254,6 +4254,7 @@ function Initialize-Resume {
     if ($reused.ContainsKey('backup')) { $script:RunState.referenceSnapshotDir = [string](Get-UiField $state 'referenceSnapshotDir' '') }
     if ($reused.ContainsKey('before')) {
         $script:RunState.exchangeBefore = [string](Get-UiField $state 'exchangeBefore' '')
+        $script:RunState.fullBefore = [bool](Get-UiField $state 'fullBefore' $false)
         $script:RunState.metricsBeforeSaved = [bool](Get-UiField $state 'metricsBeforeSaved' $false)
     }
     $script:RunState.accepted = ([bool](Get-UiField $state 'accepted' $false) -or $plan.Record.Accepted)
@@ -6490,7 +6491,7 @@ if (-not ($Tests -or $SelfCheckGroup)) {
         version = 1; runId = $runId; baseKey = $baseKey; gateVersion = $script:GateVersion
         root = $runId; from = ''; start = ''
         phases = [ordered]@{}; kit = $null
-        referenceSnapshotDir = ''; exchangeBefore = ''; metricsBeforeSaved = $false; accepted = $false
+        referenceSnapshotDir = ''; exchangeBefore = ''; fullBefore = $false; metricsBeforeSaved = $false; accepted = $false
     }
     # Итог в GitHub: какой процесс ведёт прогон - чтобы потом отличить живой прогон от оборвавшегося.
     if ([string](Get-Setting $cfg 'RunReportRepo' '')) {
@@ -11166,6 +11167,7 @@ elseif ($kitItems.Count -gt 0 -and -not $selfCheckOff) {
         Write-RunLog ('Самопроверка до загрузки выполнялась полностью: ' + $fullReason)
         # ** Хлебников С.Ю. 20261120 конец
         # ** Хлебников С.Ю. 20261223 Сверяем «до» с прежним эталоном до любой его записи.
+        $script:RunState.fullBefore = $true
         $beforeCheck = Compare-SelfCheckSnapshots -Current $before.Snapshots -ReferenceFile $selfCheckSnapshotsFile -DiffPath (Join-Path $RunDir 'selfcheck-before.snapshots.diff.txt')
         if ($beforeCheck.Invalid.Count -gt 0) {
             $before.Problems += ('Версия входа не подтверждена для снимков: ' + (@($beforeCheck.Invalid | Select-Object -First 3) -join ', '))
@@ -11927,9 +11929,11 @@ else { Set-PhaseState 'dumps' 'skipped' }
 $beforeUnreliable = @($script:Steps | Where-Object { $_.name -eq 'Самопроверка до загрузки' -and $_.status -ne 'OK' }).Count -gt 0
 $snapshotSource = $selfCheckSnapshotsFile
 $recordSource = $selfCheckReferenceFile
-if ($kitItems.Count -gt 0 -and (Test-Path -LiteralPath (Join-Path $RunDir 'selfcheck-before.snapshots.txt'))) {
-    $snapshotSource = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
+# При State = same файл записей пуст. При полном замере он является источником даже без снимков.
+if ($kitItems.Count -gt 0 -and $script:RunState.fullBefore -and -not $script:RunState.accepted) {
     $recordSource = Join-Path $RunDir 'selfcheck-before.norm.txt'
+    $beforeSnapshots = Join-Path $RunDir 'selfcheck-before.snapshots.txt'
+    if (Test-Path -LiteralPath $beforeSnapshots) { $snapshotSource = $beforeSnapshots }
 }
 # ** Хлебников С.Ю. 20261223 конец
 

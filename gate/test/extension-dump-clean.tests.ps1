@@ -429,3 +429,52 @@ foreach ($sourceCase in @('changed', 'error')) {
     }
 }
 # ** Хлебников С.Ю. 20261223 конец
+
+# ** Хлебников С.Ю. 20261223 Возврат ошибки сверяем с полным «до» и при отсутствии снимков.
+foreach ($mode in @('fresh', 'cached')) {
+    @{
+        Name = "gate-snapshot-version-records-$mode"
+        Text = 'выбор эталона записей при нуле снимков зависит от факта полного замера и сохраняется в продолжении'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name
+            $root = Join-Path $sb 'baseline\erp_temp_test'
+            [void][IO.Directory]::CreateDirectory($root)
+            $reference = Join-Path $root 'selfcheck.snapshots.txt'
+            $norm = Join-Path $root 'selfcheck.norm.txt'
+            $knownError = '[ОШИБКА] ' + $errorTasks[1].key + ' :: ' + $errorTasks[1].lines[0].Substring('[ОШИБКА] '.Length)
+            [IO.File]::WriteAllLines($norm, [string[]]@($knownError), $utf8Bom)
+            [IO.File]::WriteAllLines($reference, [string[]]@('@@snap печать|Образец', '|Количество=1', '@@snap-end'), $utf8Bom)
+            $oldRecord = [IO.File]::ReadAllText($norm, $utf8)
+            $oldSnapshot = [IO.File]::ReadAllText($reference, $utf8)
+            $file = Add-InboxFile $sb $cfeName
+            $fake = @{ selfcheck = @(@{ fingerprint = 'sample' }, @{ tasks = $errorTasks; fingerprint = 'после' }) }
+            if ($Name.EndsWith('-cached')) {
+                $hash = [System.Security.Cryptography.SHA256]::Create()
+                try { $known = [BitConverter]::ToString($hash.ComputeHash($utf8.GetBytes('sample'))).Replace('-', '').ToLowerInvariant() }
+                finally { $hash.Dispose() }
+                [IO.File]::WriteAllText((Join-Path $root 'selfcheck.last.txt'), ('fingerprint=' + $known), $utf8Bom)
+                $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -OnNotGreen Keep' -f $file) -Fake $fake
+                Check-Common $r
+                Check-Verdict $r 'GREEN' 0
+                Check ((Get-Step $r 'Самопроверка до загрузки').detail -match 'не запускалась') 'прежний отпечаток не был использован'
+                Check ((Get-Step $r 'Самопроверка после загрузки').detail -match 'известных ошибок: 1') 'при совпадении отпечатка ошибку из эталона нужно считать известной'
+                return
+            }
+            $r = Invoke-Script -Sandbox $sb -Arguments ('-Kit "{0}" -FreshBefore -OnNotGreen Keep' -f $file) -Fake $fake
+            Check-Common $r
+            Check-Verdict $r 'RED' 1
+            Check-Step $r 'Самопроверка после загрузки' 'FAIL'
+            Check ([IO.File]::ReadAllText($norm, $utf8) -ceq $oldRecord -and [IO.File]::ReadAllText($reference, $utf8) -ceq $oldSnapshot) 'исходный эталон сдвинулся при возврате ошибки'
+            Reset-FakeState $sb
+            $repeat = Invoke-Script -Sandbox $sb -Arguments '-Resume last -OnNotGreen Keep' -Fake @{
+                selfcheck = @(@{ fingerprint = 'проверка' }, @{ tasks = $errorTasks; fingerprint = 'повтор' })
+            }
+            Check-Common $repeat
+            Check-Verdict $repeat 'RED' 1
+            Check-Step $repeat 'Самопроверка после загрузки' 'FAIL'
+            Check ([IO.File]::ReadAllText($norm, $utf8) -ceq $oldRecord -and [IO.File]::ReadAllText($reference, $utf8) -ceq $oldSnapshot) 'продолжение не сохранило прежний эталон'
+        }
+    }
+}
+# ** Хлебников С.Ю. 20261223 конец
