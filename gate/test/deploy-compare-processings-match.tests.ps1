@@ -276,6 +276,7 @@
             $sha256 = [Security.Cryptography.SHA256]::Create()
             try {
                 $activeHash = [BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($printNew)))
+                $disabledHash = [BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($printOld)))
             }
             finally {
                 $sha256.Dispose()
@@ -290,7 +291,7 @@
             $newProdActive = { @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.5'; kind = 'Дополнительный отчет'; content = 'prod-old'; deleted = $false; use = 'Используется'; ref = $refProd } }
 
             $writeVerdict = {
-                param([string]$Sandbox, $Checked)
+                param([string]$Sandbox, $Checked, [array]$KitProcessings = @())
                 $runDir = Join-Path $Sandbox 'runs\20261223-090000'
                 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
                 $verdict = @{
@@ -303,7 +304,7 @@
                     gateVersion = 'test'
                     checkedExtensionNames = @('*')
                     processingOnly = $false
-                    kitProcessings = @()
+                    kitProcessings = @($KitProcessings)
                     checkedState = $Checked
                 }
                 [IO.File]::WriteAllText((Join-Path $runDir 'verdict.json'), (ConvertTo-Json -InputObject $verdict -Depth 10), $utf8)
@@ -378,17 +379,27 @@
             Check ($r3.ExitCode -ne 0) 'сценарий 3: замена ссылки карточки должна останавливать выкладку'
             Check ($out3 -match 'прогон эту обработку не проверял' -and $out3 -match 'Изменился проверенный комплект') 'сценарий 3: нет ожидаемого сообщения о непроверенной карточке'
 
-            # Сценарий 4: совместимость со старым снимком без processingCards.
-            $checkedLegacy = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-            $checkedLegacy.PSObject.Properties.Remove('processingCards')
-            $sb4 = New-Sandbox ($Name + '-s4') -Config $deployConfig
-            & $writeVerdict $sb4 $checkedLegacy
-            $com4 = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
-            $com4.useRegistrationReceipt = $true
-            $r4 = Invoke-Script -Sandbox $sb4 -Script 'deploy.ps1' -Com $com4 -Fake $deployFake -Answers $deployAnswers
-            Check ($r4.ExitCode -eq 0 -and $r4.Unexpected.Count -eq 0) ("сценарий 4: старый снимок без processingCards завершился с кодом {0}, unexpected: {1}" -f $r4.ExitCode, ($r4.Unexpected -join ', '))
-            $rec4 = Get-DeployRecord $sb4
-            Check ($null -ne $rec4 -and $rec4.outcome -eq 'updated') 'сценарий 4: нет итога updated'
+            # Сценарий 4а: старый снимок без processingCards при единственной карточке в temp (совместимость сохранена).
+            $checkedLegacySingle = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            $checkedLegacySingle.PSObject.Properties.Remove('processingCards')
+            $sb4a = New-Sandbox ($Name + '-s4a') -Config $deployConfig
+            & $writeVerdict $sb4a $checkedLegacySingle
+            $com4a = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com4a.useRegistrationReceipt = $true
+            $r4a = Invoke-Script -Sandbox $sb4a -Script 'deploy.ps1' -Com $com4a -Fake $deployFake -Answers $deployAnswers
+            Check ($r4a.ExitCode -eq 0 -and $r4a.Unexpected.Count -eq 0) ("сценарий 4а: старый снимок без processingCards при одной карточке завершился с кодом {0}, unexpected: {1}" -f $r4a.ExitCode, ($r4a.Unexpected -join ', '))
+            $rec4a = Get-DeployRecord $sb4a
+            Check ($null -ne $rec4a -and $rec4a.outcome -eq 'updated') 'сценарий 4а: нет итога updated'
+
+            # Сценарий 4б: старый снимок без processingCards при двух карточках с разными хешами без kitProcessings -> fail-closed.
+            $sb4b = New-Sandbox ($Name + '-s4b') -Config $deployConfig
+            & $writeVerdict $sb4b $checkedLegacySingle
+            $com4b = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com4b.useRegistrationReceipt = $true
+            $r4b = Invoke-Script -Sandbox $sb4b -Script 'deploy.ps1' -Com $com4b -Fake $deployFake -Answers $deployAnswers
+            $out4b = $r4b.Output -join "`n"
+            Check ($r4b.ExitCode -ne 0) 'сценарий 4б: старый снимок без processingCards при дублях с разными хешами должен останавливать выкладку'
+            Check ($out4b -match 'нет ссылок карточек при нескольких одноимённых карточках' -and $out4b -match 'Изменился проверенный комплект') 'сценарий 4б: нет ожидаемого сообщения'
 
             # Сценарий 5: перестановка статусов двух существующих карточек при неизменных ссылках и файлах.
             $swappedA = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '1.0'; kind = 'Дополнительный отчет'; content = $printOld; deleted = $false; use = 'Используется'; ref = $refDisabled }
@@ -402,28 +413,56 @@
             Check ($r5.ExitCode -ne 0) 'сценарий 5: переключение на отключённый дубль после прогона должно останавливать выкладку'
             Check ($out5 -match 'карточка была отключена во время прогона' -and $out5 -match 'Изменился проверенный комплект') 'сценарий 5: нет ожидаемого сообщения об отключённом дубле'
 
-            # Сценарий 6: старый снимок с processingCards без поля use (совместимость и защита от подмены дубля).
-            $checkedNoUse = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-            foreach ($prop in $checkedNoUse.processingCards.PSObject.Properties) {
+            # Сценарий 6а: старый снимок без use, где processings содержит хеш ОТКЛЮЧЁННОЙ карточки + перестановка статусов -> fail-closed.
+            $checkedNoUseDisabled = [IO.File]::ReadAllText($snapFile1, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+            foreach ($prop in $checkedNoUseDisabled.processingCards.PSObject.Properties) {
                 $prop.Value.PSObject.Properties.Remove('use')
             }
-            $sb6ok = New-Sandbox ($Name + '-s6-ok') -Config $deployConfig
-            & $writeVerdict $sb6ok $checkedNoUse
-            $com6ok = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
-            $com6ok.useRegistrationReceipt = $true
-            $r6ok = Invoke-Script -Sandbox $sb6ok -Script 'deploy.ps1' -Com $com6ok -Fake $deployFake -Answers $deployAnswers
-            Check ($r6ok.ExitCode -eq 0 -and $r6ok.Unexpected.Count -eq 0) ("сценарий 6 (совместимость): старый снимок без use завершился с кодом {0}, unexpected: {1}" -f $r6ok.ExitCode, ($r6ok.Unexpected -join ', '))
-            $rec6ok = Get-DeployRecord $sb6ok
-            Check ($null -ne $rec6ok -and $rec6ok.outcome -eq 'updated') 'сценарий 6 (совместимость): нет итога updated'
+            $checkedNoUseDisabled.processings.'ОтчётЦен'.hash = $disabledHash
+            $sb6a = New-Sandbox ($Name + '-s6a') -Config $deployConfig
+            & $writeVerdict $sb6a $checkedNoUseDisabled
+            $com6a = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($swappedA, $swappedB) -ProdProcessings @((& $newProdActive))
+            $com6a.useRegistrationReceipt = $true
+            $r6a = Invoke-Script -Sandbox $sb6a -Script 'deploy.ps1' -Com $com6a -Fake $deployFake -Answers $deployAnswers
+            $out6a = $r6a.Output -join "`n"
+            Check ($r6a.ExitCode -ne 0) 'сценарий 6а: старый снимок без use с хешем отключённого дубля обязан отклонять переключение'
+            Check ($out6a -match 'несколько карточек без признака публикации' -and $out6a -match 'Изменился проверенный комплект') 'сценарий 6а: нет ожидаемого сообщения'
 
-            $sb6swap = New-Sandbox ($Name + '-s6-swap') -Config $deployConfig
-            & $writeVerdict $sb6swap $checkedNoUse
-            $com6swap = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($swappedA, $swappedB) -ProdProcessings @((& $newProdActive))
-            $com6swap.useRegistrationReceipt = $true
-            $r6swap = Invoke-Script -Sandbox $sb6swap -Script 'deploy.ps1' -Com $com6swap -Fake $deployFake -Answers $deployAnswers
-            $out6swap = $r6swap.Output -join "`n"
-            Check ($r6swap.ExitCode -ne 0) 'сценарий 6 (перестановка): старый снимок без use должен отклонять переключение на дубль'
-            Check ($out6swap -match 'не подтверждено, что эта карточка действовала' -and $out6swap -match 'Изменился проверенный комплект') 'сценарий 6 (перестановка): нет ожидаемого сообщения'
+            # Сценарий 6б: тот же старый снимок без use и без kitProcessings даже без перестановки статусов -> fail-closed.
+            $sb6b = New-Sandbox ($Name + '-s6b') -Config $deployConfig
+            & $writeVerdict $sb6b $checkedNoUseDisabled
+            $com6b = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com6b.useRegistrationReceipt = $true
+            $r6b = Invoke-Script -Sandbox $sb6b -Script 'deploy.ps1' -Com $com6b -Fake $deployFake -Answers $deployAnswers
+            $out6b = $r6b.Output -join "`n"
+            Check ($r6b.ExitCode -ne 0) 'сценарий 6б: старый снимок без use и без kitProcessings при разных хешах должен останавливать выкладку'
+            Check ($out6b -match 'несколько карточек без признака публикации' -and $out6b -match 'Изменился проверенный комплект') 'сценарий 6б: нет ожидаемого сообщения'
+
+            # Сценарий 6в: старый снимок без use с независимым подтверждением в kitProcessings -> проходит.
+            $kitProof = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $refActive; loadedSha256 = $activeHash.Replace('-', '').ToLowerInvariant() })
+            $sb6c = New-Sandbox ($Name + '-s6c') -Config $deployConfig
+            & $writeVerdict $sb6c $checkedNoUseDisabled $kitProof
+            $com6c = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @((& $newTempDisabled), (& $newTempActive)) -ProdProcessings @((& $newProdActive))
+            $com6c.useRegistrationReceipt = $true
+            $r6c = Invoke-Script -Sandbox $sb6c -Script 'deploy.ps1' -Com $com6c -Fake $deployFake -Answers $deployAnswers
+            Check ($r6c.ExitCode -eq 0 -and $r6c.Unexpected.Count -eq 0) ("сценарий 6в: старый снимок с подтверждением kitProcessings завершился с кодом {0}, unexpected: {1}" -f $r6c.ExitCode, ($r6c.Unexpected -join ', '))
+            $rec6c = Get-DeployRecord $sb6c
+            Check ($null -ne $rec6c -and $rec6c.outcome -eq 'updated') 'сценарий 6в: нет итога updated'
+
+            # Модульная проверка общей функции Resolve-CheckedProcessingCard (используется и в $vendorProcessings, и в $selectedProcessings).
+            $module = New-ContractDeployModule
+            $modResult = & $module {
+                param($CheckedNew, $CheckedOld, $RefDisabled, $RefActive, $DisabledHash)
+                $nowAct = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefActive; Use = 'Используется'; Deleted = $false; Hash = '' }
+                $nowDisSwapped = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefDisabled; Use = 'Используется'; Deleted = $false; Hash = $DisabledHash }
+                $rNewDis = Resolve-CheckedProcessingCard -Checked $CheckedNew -Verdict @{ kitProcessings = @() } -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
+                $rOldDis = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict @{ kitProcessings = @() } -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
+                $rOldKitDisabled = Resolve-CheckedProcessingCard -Checked $CheckedOld -Verdict @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefDisabled; loadedSha256 = $DisabledHash.Replace('-', '').ToLowerInvariant(); registeredCard = '{"use":"Отключена"}' }) } -TempExport @{ Items = @($nowDisSwapped, $nowAct) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
+                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitDis = $rOldKitDisabled }
+            } $checked1 $checkedNoUseDisabled $refDisabled $refActive $disabledHash
+            Check ($null -eq $modResult.NewDis.Item -and $modResult.NewDis.Reason -match 'отключена') 'модульная проверка: use=Отключена должна отклоняться'
+            Check ($null -eq $modResult.OldDis.Item -and $modResult.OldDis.Reason -match 'несколько карточек без признака публикации') 'модульная проверка: старый снимок без use с хешем отключённой должен отклоняться'
+            Check ($null -eq $modResult.OldKitDis.Item) 'модульная проверка: kitProcessings с registeredCard.use=Отключена не должен подтверждать карточку'
         }
     }
 )
