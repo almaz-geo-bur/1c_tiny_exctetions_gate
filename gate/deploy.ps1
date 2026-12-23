@@ -3258,13 +3258,19 @@ function Resolve-CheckedProcessingCard {
     $checkedProc = Get-JsonValue $Checked 'processings' $null
     $sameTemp = @(if ($null -ne $TempExport) { $TempExport.Items | Where-Object { $_.ObjName -eq $ObjName } })
 
+    $getKitRef = {
+        param($Entry)
+        $r = [string](Get-JsonValue $Entry 'ref' '')
+        if ($r) { return $r }
+        return [string](Get-JsonValue $Entry 'targetRef' '')
+    }
+
     $verifiedKitEntries = @(
         if ($null -ne $Verdict) {
             foreach ($kp in @(Get-JsonValue $Verdict 'kitProcessings' @() | Where-Object { $_ })) {
                 if ([string](Get-JsonValue $kp 'objectName' '') -ne $ObjName) { continue }
                 if (-not [bool](Get-JsonValue $kp 'loaded' $false)) { continue }
-                $kpRef = [string](Get-JsonValue $kp 'targetRef' '')
-                if (-not $kpRef) { $kpRef = [string](Get-JsonValue $kp 'ref' '') }
+                $kpRef = & $getKitRef $kp
                 if (-not $kpRef) { continue }
                 $kpSha = ([string](Get-JsonValue $kp 'loadedSha256' '')).Replace('-', '').ToLowerInvariant()
                 if ($kpSha -notmatch '^[0-9a-f]{64}$') { continue }
@@ -3282,8 +3288,7 @@ function Resolve-CheckedProcessingCard {
         $itemSha = ([string](Get-JsonValue $CandidateItem 'hash' '')).Replace('-', '').ToLowerInvariant()
         if ($itemSha -notmatch '^[0-9a-f]{64}$') { return $false }
         foreach ($kp in $verifiedKitEntries) {
-            $kpRef = [string](Get-JsonValue $kp 'targetRef' '')
-            if (-not $kpRef) { $kpRef = [string](Get-JsonValue $kp 'ref' '') }
+            $kpRef = & $getKitRef $kp
             if ($kpRef -ine $TempRef) { continue }
             $kpSha = ([string](Get-JsonValue $kp 'loadedSha256' '')).Replace('-', '').ToLowerInvariant()
             if ($kpSha -ne $itemSha) { continue }
@@ -3293,6 +3298,8 @@ function Resolve-CheckedProcessingCard {
                     $regCard = ConvertFrom-Json -InputObject $regCardRaw
                     if ([bool](Get-JsonValue $regCard 'deleted' $false)) { continue }
                     if ([string](Get-JsonValue $regCard 'use' '') -eq 'Отключена') { continue }
+                    $regRef = [string](Get-JsonValue $regCard 'ref' '')
+                    if ($regRef -and $regRef -ine $kpRef) { continue }
                 } catch { continue }
             }
             return $true

@@ -628,6 +628,38 @@
             $prodCard6h = @($r6h.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
             Check ($prodCard6h.Count -eq 1 -and [string]$prodCard6h[0].content -ceq 'prod-old') 'сценарий 6з: рабочая карточка не должна была перезаписаться'
 
+            # Сценарий 7а: смена вида внешней обработки — в kitProcessings targetRef указывает на прежнюю карточку, ref на новую.
+            $tempKindNew = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '2.0'; kind = 'Отчет'; content = $printNew; deleted = $false; use = 'Используется'; ref = $refActiveChanged }
+            $sbSnapKind = New-Sandbox ($Name + '-snap-kind') -Config $deployConfig
+            $comSnapKind = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($tempKindNew) -ProdProcessings @((& $newProdActive))
+            $snapFileKind = Join-Path $sbSnapKind 'snapshot-kind.json'
+            $snapKind = Invoke-Script -Sandbox $sbSnapKind -Script 'deploy.ps1' -Arguments ('-SnapshotTemp "{0}"' -f $snapFileKind) -Com $comSnapKind
+            Check ($snapKind.ExitCode -eq 0 -and (Test-Path -LiteralPath $snapFileKind)) 'сценарий 7а: снимок после смены вида не снялся'
+            if (Test-Path -LiteralPath $snapFileKind) {
+                $checkedKind = [IO.File]::ReadAllText($snapFileKind, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                $kitKindChange = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $refProd; ref = $refActiveChanged; loadedSha256 = $activeHash.Replace('-', '').ToLowerInvariant(); registeredCard = ('{"use":"Используется","ref":"' + $refActiveChanged + '"}') })
+                $deployFakeKind = @{ regepf = @(@{ status = 'done'; isnew = '1'; ref = $refActiveChanged; old = 'prod-old'; objversion = '2.0'; oldversion = '1.5'; replacedref = $refProd; replacedkind = 'Дополнительный отчет'; replaceduse = 'Используется' }) }
+                $sb7a = New-Sandbox ($Name + '-s7a') -Config $deployConfig
+                & $writeVerdict $sb7a $checkedKind $kitKindChange
+                $com7a = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($tempKindNew) -ProdProcessings @((& $newProdActive))
+                $r7a = Invoke-Script -Sandbox $sb7a -Script 'deploy.ps1' -Com $com7a -Fake $deployFakeKind -Answers $deployAnswers
+                Check ($r7a.ExitCode -eq 0 -and $r7a.Unexpected.Count -eq 0) ("сценарий 7а: выкладка после смены вида завершилась с кодом {0}, unexpected: {1}" -f $r7a.ExitCode, ($r7a.Unexpected -join ', '))
+                $rec7a = Get-DeployRecord $sb7a
+                Check ($null -ne $rec7a -and $rec7a.outcome -eq 'updated' -and $rec7a.processings.Count -eq 1 -and $rec7a.processings[0].replacedRef -eq $refProd) 'сценарий 7а: нет итога updated или replacedRef после смены вида'
+
+                # Сценарий 7б: подмена файла новой карточки после смены вида без checkedExtensionNames -> обязательная остановка даже при согласии с риском.
+                $tempKindTampered = @{ objName = 'ОтчётЦен'; title = 'Отчёт цен'; version = '2.0'; kind = 'Отчет'; content = 'tampered-kind-change'; deleted = $false; use = 'Используется'; ref = $refActiveChanged }
+                $sb7b = New-Sandbox ($Name + '-s7b') -Config $deployConfig
+                & $writeVerdict $sb7b $checkedKind $kitKindChange $false
+                $com7b = New-ComState -TempHash 'h2' -ProdHash 'h1' -TempProcessings @($tempKindTampered) -ProdProcessings @((& $newProdActive))
+                $r7b = Invoke-Script -Sandbox $sb7b -Script 'deploy.ps1' -Com $com7b -Fake $deployFakeKind -Answers ($deployAnswers + @($deployRiskAnswer))
+                $out7b = $r7b.Output -join "`n"
+                Check ($r7b.ExitCode -ne 0) 'сценарий 7б: подмена файла новой карточки после смены вида обязана останавливать выкладку'
+                Check ($out7b -match 'в temp не та обработка, что проверял прогон' -and $out7b -match 'Изменился проверенный комплект') 'сценарий 7б: нет ожидаемого сообщения о подмене файла'
+                $prodCard7b = @($r7b.ComState.bases.erp_base.processings | Where-Object { $_.ref -eq $refProd })
+                Check ($prodCard7b.Count -eq 1 -and [string]$prodCard7b[0].content -ceq 'prod-old') 'сценарий 7б: рабочая карточка не должна была перезаписаться'
+            }
+
             # Модульная проверка общей функции Resolve-CheckedProcessingCard (PSCustomObject, как из ConvertFrom-Json).
             $module = New-ContractDeployModule
             $modResult = & $module {
@@ -639,6 +671,10 @@
                 $nowActSameAsDis = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefActive; Use = 'Используется'; Deleted = $false; Hash = $DisabledHash }
                 $nowDisSwapped = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefDisabled; Use = 'Используется'; Deleted = $false; Hash = $DisabledHash }
                 $checkedSingleMod = & $toObj @{ ok = $true; processingCards = @{ $RefActive = @{ name = 'ОтчётЦен'; version = '2.0'; hash = $ActiveHash } }; processings = @{ 'ОтчётЦен' = @{ version = '2.0'; hash = $ActiveHash } } }
+                $checkedKindMod = & $toObj @{ ok = $true; processingCards = @{ $RefNewDup = @{ name = 'ОтчётЦен'; version = '2.0'; hash = $ActiveHash; use = 'Используется' } }; processings = @{ 'ОтчётЦен' = @{ version = '2.0'; hash = $ActiveHash } } }
+                $nowKindOk = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefNewDup; Use = 'Используется'; Deleted = $false; Hash = $ActiveHash }
+                $nowKindTamper = [pscustomobject]@{ ObjName = 'ОтчётЦен'; Ref = $RefNewDup; Use = 'Используется'; Deleted = $false; Hash = $nowActTampered.Hash }
+                $vKitKindChange = & $toObj @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefDisabled; ref = $RefNewDup; loadedSha256 = $ActiveHash.Replace('-', '').ToLowerInvariant(); registeredCard = ('{"use":"Используется","ref":"' + $RefNewDup + '"}') }) }
                 $checkedNoCards = & $toObj @{ ok = $true; processings = @{ 'ОтчётЦен' = @{ version = '1.0'; hash = $DisabledHash } } }
                 $vEmpty = & $toObj @{ kitProcessings = @() }
                 $vNoSha = & $toObj @{ kitProcessings = @(@{ objectName = 'ОтчётЦен'; loaded = $true; targetRef = $RefActive }) }
@@ -656,7 +692,9 @@
                 $rNoCardsSameHashTamper = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped, $nowActSameAsDis) } -ObjName 'ОтчётЦен' -TempRef $RefActive -NowItem $nowActSameAsDis
                 $rNoCardsSingleContradict = Resolve-CheckedProcessingCard -Checked $checkedNoCards -Verdict $vKitAct -TempExport @{ Items = @($nowDisSwapped) } -ObjName 'ОтчётЦен' -TempRef $RefDisabled -NowItem $nowDisSwapped
                 $rSingleNewDup = Resolve-CheckedProcessingCard -Checked $checkedSingleMod -Verdict $vEmpty -TempExport @{ Items = @($nowAct, $nowNewDup) } -ObjName 'ОтчётЦен' -TempRef $RefNewDup -NowItem $nowNewDup
-                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitNoSha = $rOldKitNoSha; OldKitDis = $rOldKitDisabled; OldKitAct = $rOldKitActive; OldKitTamper = $rOldKitTamper; NoCardsAct = $rNoCardsAct; NoCardsSwap = $rNoCardsSwap; NoCardsTamper = $rNoCardsTamper; NoCardsSameHashTamper = $rNoCardsSameHashTamper; NoCardsSingleContradict = $rNoCardsSingleContradict; SingleNewDup = $rSingleNewDup }
+                $rKindOk = Resolve-CheckedProcessingCard -Checked $checkedKindMod -Verdict $vKitKindChange -TempExport @{ Items = @($nowKindOk) } -ObjName 'ОтчётЦен' -TempRef $RefNewDup -NowItem $nowKindOk
+                $rKindTamper = Resolve-CheckedProcessingCard -Checked $checkedKindMod -Verdict $vKitKindChange -TempExport @{ Items = @($nowKindTamper) } -ObjName 'ОтчётЦен' -TempRef $RefNewDup -NowItem $nowKindTamper
+                [pscustomobject]@{ NewDis = $rNewDis; OldDis = $rOldDis; OldKitNoSha = $rOldKitNoSha; OldKitDis = $rOldKitDisabled; OldKitAct = $rOldKitActive; OldKitTamper = $rOldKitTamper; NoCardsAct = $rNoCardsAct; NoCardsSwap = $rNoCardsSwap; NoCardsTamper = $rNoCardsTamper; NoCardsSameHashTamper = $rNoCardsSameHashTamper; NoCardsSingleContradict = $rNoCardsSingleContradict; SingleNewDup = $rSingleNewDup; KindOk = $rKindOk; KindTamper = $rKindTamper }
             } $checked1 $checkedNoUseDisabled $refDisabled $refActive $refActiveChanged $disabledHash $activeHash
             Check ($null -eq $modResult.NewDis.Item -and [bool]$modResult.NewDis.HardStop -and $modResult.NewDis.Reason -match 'отключена') 'модульная проверка: use=Отключена должна отклоняться с HardStop'
             Check ($null -eq $modResult.OldDis.Item -and [bool]$modResult.OldDis.HardStop -and $modResult.OldDis.Reason -match 'несколько карточек без признака публикации') 'модульная проверка: старый снимок без use с хешем отключённой должен отклоняться с HardStop'
@@ -670,6 +708,8 @@
             Check ($null -eq $modResult.NoCardsSameHashTamper.Item -and [bool]$modResult.NoCardsSameHashTamper.HardStop -and $modResult.NoCardsSameHashTamper.Reason -match 'в temp не та обработка') 'модульная проверка: без processingCards совпадение текущих хешей дублей не должно обходить kitProcessings'
             Check ($null -eq $modResult.NoCardsSingleContradict.Item -and [bool]$modResult.NoCardsSingleContradict.HardStop -and $modResult.NoCardsSingleContradict.Reason -match 'в temp не та обработка') 'модульная проверка: без processingCards противоречие единственной карточки с kitProcessings должно отклоняться с HardStop'
             Check ($null -eq $modResult.SingleNewDup.Item -and [bool]$modResult.SingleNewDup.HardStop -and $modResult.SingleNewDup.Reason -match 'прогон эту обработку не проверял') 'модульная проверка: новый действующий дубль после снимка одной карточки должен отклоняться с HardStop'
+            Check ($null -ne $modResult.KindOk.Item -and [string]$modResult.KindOk.Item.hash -eq $activeHash -and -not [bool]$modResult.KindOk.HardStop) 'модульная проверка: после смены вида ref должен иметь приоритет над targetRef'
+            Check ($null -eq $modResult.KindTamper.Item -and [bool]$modResult.KindTamper.HardStop -and $modResult.KindTamper.Reason -match 'в temp не та обработка') 'модульная проверка: подмена файла новой карточки после смены вида должна отклоняться с HardStop'
         }
     }
 )
