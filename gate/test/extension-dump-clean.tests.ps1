@@ -364,7 +364,8 @@
 
 # ** Хлебников С.Ю. 20261223 Проверяем итог запуска и файлы эталона через настоящий run.ps1 с подставной 1С.
 foreach ($mode in @('kit', 'asis')) {
-    foreach ($case in @('legacy', 'changed', 'same', 'equal', 'unstable', 'error')) {
+    foreach ($case in @('legacy', 'changed', 'same', 'equal', 'unstable', 'error', 'suffix', 'repeat', 'substitute', 'remove')) {
+        if ($mode -eq 'kit' -and $case -in @('suffix', 'repeat', 'substitute', 'remove')) { continue }
         @{
             Name = "gate-snapshot-version-$mode-$case"
             Text = 'различия тела, сбой или смена версии во время чтения блокируют принятие эталона'
@@ -381,6 +382,8 @@ foreach ($mode in @('kit', 'asis')) {
                 $current = switch ($scenario) {
                     'same' { $prior }
                     'unstable' { $key + '|v=!changed' }
+                    'suffix' { $key + '|v=0000000000000002|' }
+                    'repeat' { $key + '|v=!error|v=0000000000000002' }
                     'error' { $key + '|v=!error' }
                     default { $key + '|v=0000000000000002' }
                 }
@@ -414,6 +417,26 @@ foreach ($mode in @('kit', 'asis')) {
                 else {
                     Check-Verdict $r 'YELLOW' 2
                     Check-Step $r $step 'WARN'
+                    if ($scenario -in @('suffix', 'repeat', 'substitute', 'remove')) {
+                        if ($scenario -in @('substitute', 'remove')) {
+                            # Файл меняется после первоначальной проверки и до первой записи эталона.
+                            $file = Join-Path $sb 'run.ps1'
+                            $code = [IO.File]::ReadAllText($file, $utf8)
+                            $where = $code.IndexOf('Assert-AcceptedSnapshotVersions -RunPath $acceptDir')
+                            Check ($where -ge 0) 'не найдена предварительная проверка'
+                            $where = $code.IndexOf([Environment]::NewLine, $where)
+                            $alter = '$sample = Join-Path $acceptDir "selfcheck-after.snapshots.txt"; '
+                            if ($scenario -eq 'remove') { $alter += 'Rename-Item -LiteralPath $sample -NewName "lost.txt"' }
+                            else { $alter += '[IO.File]::AppendAllText($sample, "подмена")' }
+                            [IO.File]::WriteAllText($file, $code.Insert($where, [Environment]::NewLine + $alter), $utf8Bom)
+                        }
+                        $saved = @(Get-ChildItem -LiteralPath $root -File | Sort-Object Name | ForEach-Object { $_.Name + (Get-FileHash -LiteralPath $_.FullName).Hash })
+                        [IO.File]::WriteAllText((Join-Path $r.RunDir 'unittests.txt'), 'тесты прогона', $utf8Bom)
+                        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sb 'run.ps1') -AcceptBaseline $r.RunDir *> $null
+                        Check ($LASTEXITCODE -ne 0) 'разрешено принять недостоверный снимок'
+                        $actual = @(Get-ChildItem -LiteralPath $root -File | Sort-Object Name | ForEach-Object { $_.Name + (Get-FileHash -LiteralPath $_.FullName).Hash })
+                        Check (($actual -join '|') -ceq ($saved -join '|')) 'при отказе изменён эталон'
+                    }
                     if (-not $withKit -and $scenario -eq 'error') {
                         Check (-not (Test-Path -LiteralPath $reference) -and -not (Test-Path -LiteralPath $norm)) 'создан эталон при ошибке чтения'
                     }

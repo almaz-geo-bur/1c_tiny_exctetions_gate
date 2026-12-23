@@ -2711,6 +2711,12 @@ function Get-SelfCheckSnapshotIndex {
                 [void]$Invalid.Add([string]$wireKey)
             }
         }
+        # Маркер зарезервирован для единственного суффикса. Если после разбора
+        # он остался в ключе, это повреждённая или повторная метка, а не новый объект.
+        if ($key -match '^(?:движения|печать|обмен)\|.*\|v=') {
+            [void]$Invalid.Add([string]$wireKey)
+            continue
+        }
         if ($index.ContainsKey($key)) {
             # Две версии одного объекта в одном наборе нельзя произвольно схлопывать.
             [void]$Invalid.Add($key)
@@ -3000,6 +3006,23 @@ function Set-AcceptedBaseline {
     }
     $baselineTarget = Join-Path (Join-Path $Root 'baseline') $acceptMeta.baseKey
     Assert-AcceptedSnapshotVersions -RunPath $acceptDir -Baseline $baselineTarget -Verdict $acceptMeta
+    # До первой записи сверяем именно те байты, которые попадут в эталон.
+    # После сверки исходные файлы самопроверки повторно не читаем.
+    $acceptedFiles = @{}
+    $parts = foreach ($kind in @('norm', 'snapshots', 'exchange')) {
+        $path = Join-Path $acceptDir ("selfcheck-after.{0}.txt" -f $kind)
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { 'нет файла'; continue }
+        $acceptedFiles[$kind] = [IO.File]::ReadAllBytes($path)
+        $stream = [IO.MemoryStream]::new($acceptedFiles[$kind], $false)
+        try { (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() }
+        finally { $stream.Dispose() }
+    }
+    $newFormat = $null -ne $acceptMeta.PSObject.Properties['sampleStamps']
+    $verifiedSample = $newFormat -and $acceptMeta.sampleStamps.afterStamp
+    if ($newFormat -and ($verifiedSample -or $acceptedFiles.ContainsKey('norm')) -and
+        ($parts -join '|') -cne $acceptMeta.sampleStamps.afterStamp) {
+        throw 'Файлы полного замера изменились перед принятием. Эталоны не изменены.'
+    }
     if (-not (Test-Path -LiteralPath $baselineTarget)) {
         New-Item -ItemType Directory -Path $baselineTarget | Out-Null
     }
@@ -3008,9 +3031,8 @@ function Set-AcceptedBaseline {
         $_.Name -like 'checkconfig_*.log' -or $_.Name -like 'checkmodules_*.log' -or $_.Name -ieq 'checkcanapply.log'
     })
     # ** Хлебников С.Ю. 20261202 конец
-    $acceptSelfCheck = Join-Path $acceptDir 'selfcheck-after.norm.txt'
     $acceptUnit = Join-Path $acceptDir 'unittests.txt'
-    if ($logFiles.Count -eq 0 -and -not (Test-Path -LiteralPath $acceptSelfCheck) -and -not (Test-Path -LiteralPath $acceptUnit)) {
+    if ($logFiles.Count -eq 0 -and -not $acceptedFiles.ContainsKey('norm') -and -not (Test-Path -LiteralPath $acceptUnit)) {
         throw "В $acceptDir нет ни логов проверок (check*.log), ни записей самопроверки (selfcheck-after.norm.txt), ни результатов модульных тестов (unittests.txt): принимать нечего."
     }
     $acceptScope = 'full'
@@ -3068,10 +3090,11 @@ function Set-AcceptedBaseline {
         [System.IO.File]::WriteAllLines((Join-Path $baselineTarget ($file.BaseName + '.norm.txt')), [string[]]$acceptRecords, $Utf8Bom)
         Write-AcceptResult $Report ("Принято как известное: {0}, записей {1}" -f $file.BaseName, $acceptRecords.Count)
     }
-    if (Test-Path -LiteralPath $acceptSelfCheck) {
+    if ($acceptedFiles.ContainsKey('norm')) {
         # Состояние базы после того прогона становится эталоном самопроверки.
-        $acceptRecords = @([System.IO.File]::ReadAllLines($acceptSelfCheck, [System.Text.Encoding]::UTF8))
-        [System.IO.File]::WriteAllLines((Join-Path $baselineTarget 'selfcheck.norm.txt'), [string[]]$acceptRecords, $Utf8Bom)
+        $recordTarget = Join-Path $baselineTarget 'selfcheck.norm.txt'
+        [IO.File]::WriteAllBytes($recordTarget, $acceptedFiles.norm)
+        $acceptRecords = [IO.File]::ReadAllLines($recordTarget, [Text.Encoding]::UTF8)
         $acceptInfo = @(
             ("run={0}" -f $acceptMeta.runId),
             'label=accepted',
@@ -3087,12 +3110,10 @@ function Set-AcceptedBaseline {
             Write-AcceptResult $Report 'Принято как известное: карта покрытия'
         }
         # Отсутствие файла означает пустую выборку только у проверенного замера нового формата.
-        $verifiedSample = $null -ne $acceptMeta.PSObject.Properties['sampleStamps'] -and $acceptMeta.sampleStamps.afterStamp
         foreach ($kind in @('snapshots', 'exchange')) {
-            $sampleFile = Join-Path $acceptDir ("selfcheck-after.{0}.txt" -f $kind)
             $targetFile = Join-Path $baselineTarget ("selfcheck.{0}.txt" -f $kind)
-            if (Test-Path -LiteralPath $sampleFile -PathType Leaf) {
-                Copy-Item -LiteralPath $sampleFile -Destination $targetFile -Force
+            if ($acceptedFiles.ContainsKey($kind)) {
+                [IO.File]::WriteAllBytes($targetFile, $acceptedFiles[$kind])
                 if ($kind -eq 'snapshots') { Write-AcceptResult $Report 'Принято как известное: снимки самопроверки' }
                 else { Write-AcceptResult $Report 'Принято как известное: итоги выгрузки шага «Обмены»' }
             }
@@ -3102,7 +3123,7 @@ function Set-AcceptedBaseline {
         }
         # Для прежнего формата полноту набора подтвердит только следующий полный замер.
         if ($verifiedSample) {
-            $acceptInfo += ('sampleStamp={0}' -f (Get-SelfCheckSampleStamp $baselineTarget '' -DataOnly))
+            $acceptInfo += ('sampleStamp={0}' -f $acceptMeta.sampleStamps.afterStamp)
         }
         [System.IO.File]::WriteAllLines((Join-Path $baselineTarget 'selfcheck.info.txt'), [string[]]$acceptInfo, $Utf8Bom)
     }
