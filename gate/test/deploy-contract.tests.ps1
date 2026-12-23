@@ -1943,6 +1943,92 @@ function New-ActionsKit {
         }
     },
     @{
+        Name = 'gate-selfcheck-metrics-isolation'
+        Text = 'самопроверка: шаги ПечатныеФормы и Отчеты исключены из параллельного и фонового запуска, печать делает прогретый повтор при Снимки = Истина, Invoke-MetricsStep сохраняет пороги'
+        Run = {
+            param($Name)
+            $rootDir = Split-Path -Parent $ciRoot
+            $formPath = Join-Path $rootDir 'epf\ВыполнитьПослеОбновления\Forms\Форма\Ext\Form\Module.bsl'
+            $objPath = Join-Path $rootDir 'epf\ВыполнитьПослеОбновления\Ext\ObjectModule.bsl'
+            $formSrc = [System.IO.File]::ReadAllText($formPath, $utf8)
+            $objSrc = [System.IO.File]::ReadAllText($objPath, $utf8)
+
+            # 1. Статический контракт планировщика самопроверки: шаги замеров не распараллеливаются.
+            $fnSplit = [regex]::Match($formSrc, '(?s)Функция ЗаданиеМожноРазделить\(.*?КонецФункции').Value
+            $fnBg = [regex]::Match($formSrc, '(?s)Функция ЗаданиеДляФоновогоЗапуска\(.*?КонецФункции').Value
+            $fnQueue = [regex]::Match($formSrc, '(?s)Процедура ЗапуститьОчередьПослеФона\(.*?КонецПроцедуры').Value
+            Check ($fnSplit.Length -gt 0 -and $fnBg.Length -gt 0 -and $fnQueue.Length -gt 0) 'не найдены функции планирования самопроверки в Form\Module.bsl'
+            Check ($fnSplit -match 'КомпиляцияМодулей' -and $fnSplit -notmatch '"ПечатныеФормы"' -and $fnSplit -notmatch '"Отчеты"') 'ЗаданиеМожноРазделить должен оставлять КомпиляцияМодулей и исключать ПечатныеФормы и Отчеты'
+            Check ($fnBg -match '"Обмены"' -and $fnBg -notmatch '"ПечатныеФормы"' -and $fnBg -notmatch '"Отчеты"') 'ЗаданиеДляФоновогоЗапуска должен оставлять Обмены и исключать ПечатныеФормы и Отчеты'
+            Check ($fnQueue -match 'Задание\.Шаг <> "Обмены"' -and $fnQueue -notmatch 'Задание\.Шаг <> "ПечатныеФормы"' -and $fnQueue -notmatch 'Задание\.Шаг <> "Отчеты"') 'ЗапуститьОчередьПослеФона должен пропускать в ранний фон только Обмены'
+
+            # 2. Статический контракт прогретого замера в ПроверитьПечатнуюФорму.
+            $printBody = [regex]::Match($objSrc, '(?s)Процедура ПроверитьПечатнуюФорму\(.*?КонецПроцедуры').Value
+            $sheetsBody = [regex]::Match($objSrc, '(?s)Функция КоличествоЛистовПечатныхФорм\(.*?КонецФункции').Value
+            Check ($printBody -match 'Листов > 0 И ПараметрыЗапуска\.Свойство\("Снимки"\) И ПараметрыЗапуска\.Снимки = Истина') 'повторный прогретый замер печати должен выполняться только при Листов > 0 и Снимки = Истина'
+            Check ($printBody -match 'КоличествоЛистовПечатныхФорм\(ПечатныеФормыПовтор,\s*ПроверятьСодержимое\)') 'повторный вызов печати должен проверяться через КоличествоЛистовПечатныхФорм без записи снимков'
+            Check ($printBody -match 'ДлительностьПовтораМс = ТекущаяУниверсальнаяДатаВМиллисекундах\(\) - НачалоПрогретойПечати') 'длительность повтора должна фиксироваться сразу после возврата СформироватьПечатныеФормы'
+            $repeatResult = [regex]::Match($printBody, '(?s)Если ЛистовПовтор > 0 Тогда(.*?)Иначе(.*?)КонецЕсли;')
+            Check ($repeatResult.Groups[1].Value -match 'ДлительностьЗамера\s*=\s*ДлительностьПовтораМс;' -and $repeatResult.Groups[1].Value -match 'ВыполненПрогретыйЗамер\s*=\s*Истина;') 'для непустой повторной печати должен использоваться её замер'
+            Check ($repeatResult.Groups[2].Value -match 'ДлительностьЗамера\s*=\s*ДлительностьМс;' -and $repeatResult.Groups[2].Value -match 'повторный замер печати вернул пустую форму, сохранён первый замер') 'пустой результат повтора должен оставлять первый замер и фиксироваться в журнале ИНФО'
+            $repeatError = [regex]::Match($printBody, '(?s)ПечатныеФормыПовтор\s*=.*?Исключение\s+(.*?)КонецПопытки;').Groups[1].Value
+            Check ($repeatError -match 'ОшибкаПовтора\s*=\s*ИнформацияОбОшибке\(\);' -and $repeatError -notmatch 'ОписаниеОшибки\(') 'при сбое повтора нужно сохранить информацию об исключении со стеком'
+            Check ($repeatError -match 'ДлительностьЗамера\s*=\s*ДлительностьМс;' -and $repeatError -notmatch 'ДлительностьЗамера\s*=\s*ДлительностьПовтораМс') 'при сбое повтора нужно сохранить измерение первого вызова'
+            Check ($repeatError -match '(?s)ЗаписьЖурналаРегистрации\([^;]+УровеньЖурналаРегистрации\.Ошибка,[^;]+ОбработкаОшибок\.ПодробноеПредставлениеОшибки\(ОшибкаПовтора\)') 'в журнал регистрации должна попасть подробная причина сбоя повторной печати'
+            Check ($repeatError -match '(?s)ЗаписатьИнфо\("    повторный замер печати не выполнен: "\s*\+\s*ОбработкаОшибок\.СообщениеОбОшибкеДляПользователя\(ОшибкаПовтора\)') 'в журнале самопроверки должны сохраниться описание операции и сообщение без стека'
+            Check ($printBody -match 'ЗаписатьОК\(ОписаниеОперации \+ ": формируется"\)') 'строка [ОК] печати должна сохраняться без изменения'
+            Check ($printBody -match 'ЗаписатьЗамер\("печать\|"[^;]*Строка\(Ссылка\.УникальныйИдентификатор\(\)\),\s*ДлительностьЗамера\)') 'ЗаписатьЗамер должен передавать ДлительностьЗамера с УИД документа'
+            Check ($sheetsBody.Length -gt 0 -and $sheetsBody -match 'ВысотаТаблицы = 0' -and $sheetsBody -match 'ПустаяСтрока\(ТекстФормы\)' -and $sheetsBody -match 'Если ЗаписыватьСнимки Тогда') 'КоличествоЛистовПечатныхФорм должен проверять высоту, пустой текст и писать снимки только при ЗаписыватьСнимки'
+
+            # 3. Контракт Invoke-MetricsStep с неизменными порогами (MetricSlowFactor = 1.5, MetricMinDeltaMs = 500).
+            $sb = New-Sandbox $Name
+            . (Join-Path $sb 'common.ps1')
+            $runAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $sb 'run.ps1'), [ref]$null, [ref]$null)
+            foreach ($fnName in @('Read-MetricsHistory', 'Add-MetricsHistory', 'Invoke-MetricsStep')) {
+                $astFn = $runAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $false)
+                if ($null -ne $astFn) { . ([scriptblock]::Create($astFn.Extent.Text)) }
+            }
+            $Utf8Bom = New-Object System.Text.UTF8Encoding($true)
+            $cfg = @{ StatsDir = 'stats' }
+            $baseKey = 'erp_temp_test'
+            $runId = '20261223-150000'
+            $RunDir = Join-Path $sb 'run-out'
+            New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
+            $script:MetricSteps = New-Object System.Collections.Generic.List[object]
+            function Resolve-RootPath { param([string]$Path) if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }; return (Join-Path $sb $Path) }
+            function Get-Setting { param($Table, [string]$Key, $Default) if ($null -ne $Table -and $Table.ContainsKey($Key)) { return $Table[$Key] }; return $Default }
+            function New-StepTelemetryDiagnostic { param([string]$Kind, [string]$Code, $Counts, $Items) return @{ kind = $Kind; code = $Code; counts = $Counts; items = $Items } }
+            function Add-StepResult { param([string]$Name, [string]$Status, [string]$Detail, [string]$Log, $Diagnostic) $script:MetricSteps.Add([pscustomobject]@{ Name = $Name; Status = $Status; Detail = $Detail }) }
+
+            $statsDir = Join-Path $sb 'stats'
+            New-Item -ItemType Directory -Path $statsDir -Force | Out-Null
+            # У каждого примера своя история, иначе предыдущий замер меняет медиану.
+            $cases = @(
+                @{ Key = 'рост';      Prior = 100;  Now = 900;  Expect = 'WARN' }
+                @{ Key = 'снижение';  Prior = 1600; Now = 600;  Expect = 'OK' }
+                @{ Key = 'ровно1.5';  Prior = 2000; Now = 3000; Expect = 'OK' }
+                @{ Key = 'выше1.5';   Prior = 2000; Now = 3001; Expect = 'WARN' }
+                @{ Key = 'прирост499'; Prior = 100; Now = 599;  Expect = 'OK' }
+                @{ Key = 'прирост500'; Prior = 100; Now = 600;  Expect = 'WARN' }
+            )
+            $hist = foreach ($case in $cases) {
+                $case.FullKey = 'печать|Документ.Тест|' + $case.Key + '|11111111-1111-1111-1111-111111111111'
+                foreach ($day in 20..22) {
+                    "2026-12-$day 10:00:00`t$baseKey`t202612$day-100000`tafter`t$($case.FullKey)`t$($case.Prior)"
+                }
+            }
+            [System.IO.File]::WriteAllLines((Join-Path $statsDir 'metrics.csv'), [string[]]$hist, $Utf8Bom)
+
+            foreach ($case in $cases) {
+                $script:MetricSteps.Clear()
+                $key = $case.FullKey
+                Invoke-MetricsStep -Before @{} -After @{ $key = $case.Now }
+                Check ($script:MetricSteps.Count -eq 1 -and $script:MetricSteps[0].Status -eq $case.Expect) (
+                    'при изменении времени с {0} до {1} мс ожидается {2}' -f $case.Prior, $case.Now, $case.Expect)
+            }
+        }
+    },
+    @{
         Name = 'gate-fused-canary-actions-ok'
         Text = 'совмещение канарейки и действий (FuseCanaryWithActions): Канарейка.epf не собирается и не запускается, actions получает canaryout=/canarywait=, оба шага OK'
         Run = {
