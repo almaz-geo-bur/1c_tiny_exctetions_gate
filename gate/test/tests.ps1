@@ -2460,6 +2460,200 @@ function Original-Save-ProcessWindows {
             }
         }
     },
+
+    @{
+        Name = 'deploy-session-warning-clock'
+        Text = 'время предупреждения сохраняется во время копирования и удаляется при закрытии'
+        Run = {
+            param($Name)
+            . (Join-Path $ciRoot 'deploy-pipeline.ps1')
+            . (Join-Path $ciRoot 'operations.ps1')
+            function Send-UiEvent { param($Data) }
+            function Write-OperationEvent {
+                param($Operation,$Event,$Fields)
+                $Operation.last = Get-OperationPublicFields $Fields @() $Event
+            }
+            $script:UiChannelDir = 'fixture'
+            $script:UiOperation = @{}
+            try {
+                Initialize-DeployPipeline
+                Set-DeployPipelinePlan execution @(@{id='backup'; title='fixture'; operatorOnly=$true})
+                Check (-not $script:UiOperation.last.pipeline.Contains('sessionWarning')) 'предупреждение появилось без блокировки'
+                $deadline = [datetime]::UtcNow.AddMinutes(6)
+                $script:DeployPipelineState.sessionWarning = @{deadlineUtc=$deadline; totalSessions=3; warningWindowSec=360}
+                Start-DeployPipelineStep backup
+                $plan = $script:UiOperation.last.pipeline
+                Check ($plan.waitKind -eq '' -and $plan.sessionWarning.deadlineIso -ceq $deadline.ToString('o')) 'нет точного срока при резервном копировании'
+                Check (-not $plan.sessionWarning.Contains('remainingSessions')) 'неизвестное число сеансов заменено нулём'
+                $script:DeployPipelineState.sessionWarning.remainingSessions = 0
+                Set-DeployPipelineWait -Kind sessions -Active $true
+                $copy = $script:UiOperation.last.pipeline | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+                $safe = ConvertTo-OperationPipeline $copy @()
+                Check ($safe.sessionWarning.warningWindowSec -eq 360 -and $safe.sessionWarning.totalSessions -eq 3 -and $safe.sessionWarning.remainingSessions -eq 0 -and
+                    $safe.sessionWarning.deadlineIso -ceq $deadline.ToString('o')) 'после JSON потеряны срок или нулевой счётчик'
+                $copy.sessionWarning.deadlineIso = 'invalid'
+                Check (-not (ConvertTo-OperationPipeline $copy @()).Contains('sessionWarning')) 'принят неверный срок'
+                $state = @{lastSeq=0; pipeline=$safe; tail=@(); wait=$null}
+                Update-OperationSnapshot $state @{event='crash'; seq=1; operation='deploy'; time=[datetime]::UtcNow.ToString('o')}
+                Check (-not $state.pipeline.Contains('sessionWarning')) 'предупреждение осталось после сбоя'
+                $script:DeployPipelineState.sessionWarning.deadlineUtc = [datetime]::UtcNow.AddSeconds(-1)
+                Set-DeployPipelineWait -Kind sessions -Active $false
+                Check (-not $script:UiOperation.last.pipeline.Contains('sessionWarning')) 'передан просроченный таймер'
+                $script:DeployPipelineState.sessionWarning.deadlineUtc = $deadline
+                Close-DeployPipeline -Outcome failed
+                Check (-not $script:UiOperation.last.pipeline.Contains('sessionWarning')) 'таймер остался после завершения'
+            }
+            finally {
+                $script:UiOperation = $null
+                $script:UiChannelDir = ''
+                $script:DeployPipelineState = $null
+                $script:UiDeployPipelineActive = $false
+            }
+        }
+    },
+    @{
+        Name = 'gate-advisory-release-decision'
+        Text = 'безопасное предупреждение печати: допуск отдельно от цвета, неполное или неизвестное доказательство запрещает допуск'
+        Run = {
+            param($Name)
+            . (Join-Path $ciRoot 'common.ps1')
+            $hash = 'a' * 64
+            $policy = @{ enabled=$true; version='synthetic-v1'; maxSlowRatio=2.0; maxSlowDeltaMs=1500; maxElapsedMs=4000; maxSlowCount=3 }
+            $make = {
+                $m = @{ kind='metrics';code='slow_operations';counts=@{measured=5;compared=5;slow=1};
+                    slowMeasurements=@(@{operation='print';elapsedMs=1800;medianMs=1000;historyCount=3}) }
+                $ut = @{ code='passed';expected=3;reported=3;passed=3;failed=0;missing=0;skipped=0;assertionFailed=0;runtimeErrors=0;
+                    catalogProblems=0;disabled=0;newFailed=0;knownFailed=0;gone=0;changed=0;exitCode=0 }
+                $sc = @{kind='selfcheck';code='passed';counts=@{records=3;errorsTotal=0;newErrors=0;newWarnings=0;newSkips=0;problems=0;
+                    snapshotsChanged=0;snapshotsAdded=0;snapshotsGone=0}}
+                $ex = @{kind='exchange';code='passed';counts=@{exchangeTotal=2;exchangeOk=2;broken=0;newFailed=0;stillBroken=0;gone=0}}
+                $rules = @{kind='exchange_rules';code='passed';counts=@{r1Errors=0;r2NewWarnings=0;problems=0;modules=1}}
+                $cov = @{kind='coverage';code='passed';counts=@{newUncovered=0;receiveUnchecked=0;problems=0;total=1}}
+                $v = @{ runId='synthetic'; verdict='YELLOW'; failed=0;warned=1;skipped=0;kitDecision='kept';
+                    advisoryProof=@{version=1;fullCurrentChecks=$true};checkedState=@{ok=$true};checkedExtensionNames=@('*');
+                    steps=@(
+                        @{name='Проверка конфигурации (all)';status='OK';from=''},
+                        @{name='Проверка применимости';status='OK';from=''},
+                        @{name='Канареечный вход: test';status='OK';from='';resultEvidence=@{diagnostic=@{kind='canary';code='passed'}}},
+                        @{name='Время ключевых операций';status='WARN';from='';resultEvidence=@{diagnostic=$m}},
+                        @{name='Модульные тесты';status='OK';from='';resultEvidence=@{unitTests=$ut}},
+                        @{name='Самопроверка';status='OK';from='';resultEvidence=@{diagnostic=$sc}},
+                        @{name='Обмены: до и после';status='OK';from='';resultEvidence=@{diagnostic=$ex}},
+                        @{name='Правила обмена';status='OK';from='';resultEvidence=@{diagnostic=$rules}},
+                        @{name='Карта покрытия';status='OK';from='';resultEvidence=@{diagnostic=$cov}}
+                    ) }
+                $final = @{runId='synthetic';verdictHash=$hash;operationCompleted=$true;entryOpen=$true;kitMatched=$true;
+                    actionsConfirmed=$true;transferLockAvailable=$true;warningTaskQueued=$true;
+                    printMeasurements=@(@{metricOrdinal=0;elapsedMs=1800;firstCompleted=$true;repeatCompleted=$true;usedRepeat=$true;
+                        fallbackUsed=$false;exception=$false;firstSheets=1;repeatSheets=1})}
+                return @{ verdict=$v; final=$final; metrics=$m; ut=$ut; selfcheck=$sc }
+            }
+            $f = & $make
+            # Проверяем именно формат, который получит читатель verdict.json.
+            $v = ($f.verdict | ConvertTo-Json -Depth 10 | ConvertFrom-Json)
+            $d = Get-GateAdvisoryReleaseDecision $v $policy $f.final $hash
+            Check ($d.releaseEligible -and $v.verdict -eq 'YELLOW') ("положительный пример не допущен: {0}" -f $d.code)
+            $cases = @(
+                @{ name='red'; change={param($x) $x.verdict.verdict='RED'} },
+                @{ name='known_failure'; change={param($x) $x.ut.knownFailed=1} },
+                @{ name='unit_skip'; change={param($x) $x.ut.skipped=1} },
+                @{ name='unit_unexpected'; change={param($x) $x.ut.reported=4; $x.ut.passed=4} },
+                @{ name='fractional'; change={param($x) $x.final.printMeasurements[0].firstSheets=1.5} },
+                @{ name='unknown_operation'; change={param($x) $x.metrics.slowMeasurements[0].operation=@()} },
+                @{ name='unit_missing'; change={param($x) $x.ut.Remove('missing')} },
+                @{ name='unknown_warning'; change={param($x) $x.metrics.code='unknown'} },
+                @{ name='mixed_warning'; change={param($x) $x.verdict.warned=2; $x.verdict.steps[5].status='WARN'} },
+                @{ name='large_slowdown'; change={param($x) $x.metrics.slowMeasurements[0].elapsedMs=5000} },
+                @{ name='posting'; change={param($x) $x.metrics.slowMeasurements[0].operation='posting'} },
+                @{ name='missing_metrics'; change={param($x) $x.metrics.Remove('slowMeasurements')} },
+                @{ name='partial_metrics'; change={param($x) $x.metrics.counts.compared=4} },
+                @{ name='snapshot_changed'; change={param($x) $x.selfcheck.counts.snapshotsChanged=1} },
+                @{ name='partial_checks'; change={param($x) $x.verdict.advisoryProof.fullCurrentChecks=$false} },
+                @{ name='old_report'; change={param($x) $x.verdict.Remove('advisoryProof')} },
+                @{ name='entry_closed'; change={param($x) $x.final.entryOpen=$false} },
+                @{ name='kit_changed'; change={param($x) $x.final.kitMatched=$false} },
+                @{ name='actions_missing'; change={param($x) $x.final.actionsConfirmed=$false} },
+                @{ name='transfer_busy'; change={param($x) $x.final.transferLockAvailable=$false} },
+                @{ name='task_not_queued'; change={param($x) $x.final.warningTaskQueued=$false} },
+                @{ name='receipt_pending'; change={param($x) $x.final.operationCompleted=$false} },
+                @{ name='receipt_changed'; change={param($x) $x.final.verdictHash='b' * 64} },
+                @{ name='missing_print_proof'; change={param($x) $x.final.Remove('printMeasurements')} },
+                @{ name='print_fallback'; change={param($x) $x.final.printMeasurements[0].fallbackUsed=$true} },
+                @{ name='print_exception'; change={param($x) $x.final.printMeasurements[0].exception=$true} },
+                @{ name='first_empty'; change={param($x) $x.final.printMeasurements[0].firstSheets=0} },
+                @{ name='repeat_empty'; change={param($x) $x.final.printMeasurements[0].repeatSheets=0} },
+                @{ name='first_incomplete'; change={param($x) $x.final.printMeasurements[0].firstCompleted=$false} },
+                @{ name='repeat_incomplete'; change={param($x) $x.final.printMeasurements[0].repeatCompleted=$false} },
+                @{ name='first_time_selected'; change={param($x) $x.final.printMeasurements[0].usedRepeat=$false} },
+                @{ name='print_elapsed_mismatch'; change={param($x) $x.final.printMeasurements[0].elapsedMs=1799} },
+                @{ name='truthy_string'; change={param($x) $x.final.entryOpen='false'} }
+            )
+            foreach ($case in $cases) {
+                $bad = & $make
+                & $case.change $bad | Out-Null
+                $decision = Get-GateAdvisoryReleaseDecision $bad.verdict $policy $bad.final $hash
+                Check (-not $decision.releaseEligible) ("небезопасный пример допущен: {0}" -f $case.name)
+            }
+            # Изолированные данные. Без 1С, GitHub, блокировок и внешних задач.
+            $key = 'печать|Документ.Тест|Форма|ид'
+            $marker = 'замер-печати-v1|' + $key
+            $sample = @{}
+            $sample[$marker] = @('1800|1|2')
+            $row = Get-GatePrintProof $sample $key 1800
+            Check ($row.repeatSheets -eq 2) 'нет доказательства прогретой печати'
+            Check ($null -eq (Get-GatePrintProof $sample $key 1200)) 'смешаны разные замеры'
+            $sample['!duplicate|' + $marker] = @()
+            Check ($null -eq (Get-GatePrintProof $sample $key 1800)) 'принят дубль'
+            Check ($null -eq (Get-GatePrintProof @{} $key 1800)) 'первый замер принят вместо успешного повтора'
+            $proofs = @{}
+            $proofs[$key] = $row
+            $rows = @(@{Key=$key;Now=1800})
+            $caseRoot = Join-Path ([IO.Path]::GetTempPath()) ('gate-proof-' + [Guid]::NewGuid().ToString('N'))
+            $dir = Join-Path $caseRoot '20000101-001234'
+            $null = [IO.Directory]::CreateDirectory($dir)
+            try {
+                $fixture = & $make
+                $fixture.verdict.runId = '20000101-001234'
+                $fixture.verdict.kitSource = 'git example/extensions@' + ('a' * 40)
+                $fixture.verdict.fullUnitTests = $true
+                $fixture.verdict.advisoryProof.printMeasurements = @(Get-GateAdvisoryPrints $rows $proofs)
+                $file = Join-Path $dir 'verdict.json'
+                [IO.File]::WriteAllText($file, ($fixture.verdict | ConvertTo-Json -Depth 10), (New-Object Text.UTF8Encoding($true)))
+                $facts = $fixture.final
+                $facts.Remove('printMeasurements')
+                $facts.runId = $fixture.verdict.runId
+                $digest = [Security.Cryptography.SHA256]::Create()
+                try { $facts.verdictHash = [BitConverter]::ToString($digest.ComputeHash([IO.File]::ReadAllBytes($file))).Replace('-', '') }
+                finally { $digest.Dispose() }
+                $receipt = Write-GateAdvisoryReceipt $dir $policy $facts
+                Check ($receipt.releaseEligible -and (Test-GateAdvisoryReceipt $dir $policy $facts)) ('отказано: ' + $receipt.code)
+                Check ($receipt.policyLimits.maxSlowRatio -eq 2.0 -and $receipt.policyLimits.maxSlowCount -eq 3) 'неверные границы политики'
+                Check (($receipt | ConvertTo-Json -Depth 10) -notmatch 'Документ.Тест') 'в квитанцию попал ключ'
+                Assert-GateAdvisoryDeployment $dir $policy $facts.verdictHash $facts
+                $refused = $false
+                try { Assert-GateAdvisoryDeployment $dir $policy ('f' * 64) $facts } catch { $refused = $true }
+                Check $refused 'проверка перед переносом использовала чужой хеш'
+                $facts.transferLockAvailable = $false
+                Check (-not (Test-GateAdvisoryReceipt $dir $policy $facts)) 'квитанция пережила блокировку'
+                $facts.transferLockAvailable = $true
+                [IO.File]::AppendAllText($file, ' ')
+                Check (-not (Test-GateAdvisoryReceipt $dir $policy $facts)) 'принят изменённый отчёт'
+                $revoked = Write-GateAdvisoryReceipt $dir $policy $facts
+                Check (-not $revoked.releaseEligible) 'отказ не записан вместо прежнего допуска'
+            }
+            finally {
+                foreach ($leaf in @('verdict.json', 'release-evidence.json')) { [IO.File]::Delete((Join-Path $dir $leaf)) }
+                [IO.Directory]::Delete($dir)
+                [IO.Directory]::Delete($caseRoot)
+            }
+            Check ($null -eq (Get-GateAdvisoryPolicy @{})) 'профиль без политики должен работать как раньше'
+            Check ($null -ne (Get-GateAdvisoryPolicy @{AdvisoryReleasePolicy=$policy})) 'не найдена явная политика'
+            $policy.enabled=$false
+            Check ($null -eq (Get-GateAdvisoryPolicy @{AdvisoryReleasePolicy=$policy})) 'отключённая политика изменила обычный выпуск'
+            $decision=Get-GateAdvisoryReleaseDecision $f.verdict $policy $f.final $hash
+            Check (-not $decision.releaseEligible) 'без явной политики допуск запрещён'
+        }
+    },
     @{
         Name = 'gate-metrics-slow'
         Text = 'время ключевых операций: проведение стало в 9 раз дольше истории - жёлтый; замер не попадает в снимки'
@@ -2489,6 +2683,12 @@ function Original-Save-ProcessWindows {
             Check-Step $r 'Время ключевых операций' 'WARN'
             $step = Get-Step $r 'Время ключевых операций'
             if ($null -ne $step) { Check ([string]$step.detail -match '900 мс, обычно 100 мс') ("в шаге нет замера: {0}" -f $step.detail) }
+            if ($null -ne $step) {
+                $e = $step.resultEvidence.diagnostic
+                Check ($e.kind -eq 'metrics' -and $e.code -eq 'slow_operations' -and $e.counts.slow -eq 1) 'нет машинного доказательства предупреждения'
+                Check ($e.slowMeasurements.Count -eq 1 -and $e.slowMeasurements[0].elapsedMs -eq 900 -and $e.slowMeasurements[0].medianMs -eq 100) 'нет исходных чисел замера'
+                Check (-not $e.PSObject.Properties['items']) 'в доказательство попали ключи документов'
+            }
             if ($r.RunDir) {
                 Check (-not (Test-Path -LiteralPath (Join-Path $r.RunDir 'selfcheck-after.snapshots.txt'))) 'замер попал в снимки'
                 $metricsFile = Join-Path $r.RunDir 'selfcheck-after.metrics.txt'
@@ -2510,7 +2710,7 @@ function Original-Save-ProcessWindows {
             $source = [System.IO.File]::ReadAllText($sourcePath, $utf8)
             $printBody = [regex]::Match($source, '(?s)Процедура ПроверитьПечатнуюФорму\(.*?КонецПроцедуры').Value
             Check ($printBody -match 'ОбъектыПечати\.Добавить\(Ссылка\)') 'ссылка образца не передаётся печати'
-            Check ($printBody -match 'ЗаписатьЗамер\("печать\|"[^;]*Строка\(Ссылка\.УникальныйИдентификатор\(\)\)') 'в ключе замера печати нет УИД напечатанного документа'
+            Check ($printBody -match 'КлючЗамера = "печать\|"[^;]*Строка\(Ссылка\.УникальныйИдентификатор\(\)\);\s+ЗаписатьЗамер\(КлючЗамера, ДлительностьЗамера\)') 'в ключе замера печати нет УИД напечатанного документа'
             $commandKey = 'печать|Документ.РеализацияТоваровУслуг|РасходнаяНакладная'
             $firstKey = $commandKey + '|11111111-0000-0000-0000-000000000001'
             $secondKey = $commandKey + '|22222222-0000-0000-0000-000000000002'
@@ -2529,7 +2729,7 @@ function Original-Save-ProcessWindows {
                 })
                 [System.IO.File]::WriteAllLines((Join-Path $statsDir 'metrics.csv'), [string[]]$history, $utf8Bom)
                 $tasks = @(@{ key = 'ПечатныеФормы/Документ|РеализацияТоваровУслуг'; title = 'Печать'; step = 'ПечатныеФормы'
-                    lines = @('[ОК] Печатная форма сформирована'); snapshots = @{ ('время|' + $nowKey) = '900' } })
+                    lines = @('[ОК] Печатная форма сформирована'); snapshots = @{ ('время|' + $nowKey) = '900'; ('замер-печати-v1|' + $nowKey) = '900|2|3' } })
                 $r = Invoke-Script -Sandbox $sb -Arguments '-OnNotGreen Keep' -Fake @{ selfcheck = @(@{ tasks = $tasks }) }
                 Check-Common $r
                 Check-Step $r 'Время ключевых операций' $expectedStatus
@@ -2539,6 +2739,10 @@ function Original-Save-ProcessWindows {
                     if ($sameDocument) { Check ([string]$step.detail -match '900 мс, обычно 100 мс') 'замедление того же документа не показано' }
                 }
                 if ($r.RunDir) {
+                    if ($sameDocument) {
+                        $proof = $r.Verdict.advisoryProof.printMeasurements
+                        Check ($proof.Count -eq 1 -and $proof[0].elapsedMs -eq 900 -and $proof[0].firstSheets -eq 2 -and $proof[0].repeatSheets -eq 3) 'потеряно подтверждение двух результатов печати'
+                    }
                     $actual = [System.IO.File]::ReadAllText((Join-Path $r.RunDir 'selfcheck-after.metrics.txt'), $utf8)
                     Check ($actual.Contains("900`t" + $nowKey)) 'в файле замеров потерян УИД образца'
                 }
@@ -5845,6 +6049,45 @@ exit 0
             } finally { Remove-Item -LiteralPath env:CI_FAKE_GITHUB -ErrorAction SilentlyContinue }
         }
     }
+    @{
+        Name = 'gate-publish-advisory'
+        Text = 'повторная публикация квитанции без события, при пропуске файла старый успех не засчитывается'
+        Run = {
+            param($Name)
+            $sb = New-Sandbox $Name -Config @{ RunReportRepo='owner/repo'; RunFilesRepo='owner/ext'; GitHubTokenPassFile='secrets\github.txt' }
+            $id = '20000101-123456'
+            $dir = Join-Path $sb ('runs\' + $id)
+            foreach ($folder in 'secrets','fake-http','fake-github',('runs\' + $id)) { $null = [IO.Directory]::CreateDirectory((Join-Path $sb $folder)) }
+            $secret = 'synthetic-secret-456'
+            [IO.File]::WriteAllText((Join-Path $sb 'secrets\github.txt'), (ConvertFrom-SecureString (ConvertTo-SecureString $secret -AsPlainText -Force)))
+            $gh = Get-FakeGh $sb
+            $seed = New-GhCommit -Gh $gh -Parent '' -Changes @([pscustomobject]@{Path='README.md';Bytes=$utf8.GetBytes('example')}) -Message 'Начальный коммит'
+            Set-GhBranch -Gh $gh -Branch 'main' -Sha $seed -Create
+            [IO.File]::WriteAllText((Join-Path $dir 'publish.json'), '{"filesWanted":"final","filesSent":"final","filesRoute":"owner/ext|gate-runs"}', $utf8)
+            [IO.File]::WriteAllText((Join-Path $dir 'verdict.json'), '{"verdict":"YELLOW"}', $utf8)
+            $receipt = Join-Path $dir 'release-evidence.json'
+            $env:CI_FAKE_GITHUB = Join-Path $sb 'fake-github'
+            $env:CI_FAKE_HTTP = Join-Path $sb 'fake-http'
+            try {
+                [IO.File]::WriteAllText($receipt, '{"releaseEligible":false}', $utf8)
+                $ok = & (Join-Path $sb 'publish.ps1') -RunDir $dir -AdvisoryOnly
+                Check ($ok -is [bool] -and $ok) 'отправка квитанции не подтверждена'
+                $head = (Get-GhHead -Gh $gh -Branch 'gate-runs').Sha
+                $tree = (Read-GhFakeCommit $gh $head).Files
+                Check ($tree.ContainsKey("runs/$id/release-evidence.json")) 'квитанция не доставлена'
+                [IO.File]::WriteAllText($receipt, $secret, $utf8)
+                $refused = $false
+                try { $null = & (Join-Path $sb 'publish.ps1') -RunDir $dir -AdvisoryOnly } catch { $refused = $true }
+                $state = [IO.File]::ReadAllText((Join-Path $dir 'publish.json')) | ConvertFrom-Json
+                Check ($refused -and -not $state.filesSent -and $state.filesError) 'пропущенный файл помечен отправленным'
+                Check ((Get-GhHead -Gh $gh -Branch 'gate-runs').Sha -eq $head) 'в архив попала скрытая квитанция'
+                Check (@(Get-ChildItem -LiteralPath $env:CI_FAKE_HTTP -Filter 'dispatch-*.json').Count -eq 0) 'повторно отправлено итоговое событие'
+            }
+            finally {
+                Remove-Item -Path 'env:CI_FAKE_GITHUB','env:CI_FAKE_HTTP' -ErrorAction SilentlyContinue
+            }
+        }
+    },
     @{
         Name = 'gate-publish-run-files'
         Text = 'файлы прогона в git (RunFilesRepo): текстовые файлы папки прогона - в ветку-сироту gate-runs, папка runs/<прогон>, README.md и latest.txt, ссылка в итоге, main не тронут; файлы не ушли - досылаются следующим запуском; двоичные и файл с токеном не выкладываются, README.md говорит почему'

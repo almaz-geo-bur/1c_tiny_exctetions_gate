@@ -10,6 +10,7 @@ function Initialize-DeployPipeline {
         downtimeActive = $false; downtimeStart = 0.0; downtimeSeconds = 0.0
         waits = @{operator = 0; sessions = 0}; seconds = @{operator = 0.0; sessions = 0.0}
         waitKind = ''; waitSince = 0.0; lastPublished = -30.0
+        sessionWarning = $null
         historyFile = ''; history = @{}
     }
     $script:UiDeployPipelineActive = $true
@@ -110,6 +111,15 @@ function Publish-DeployPipeline {
         etaSeconds=$eta; etaUnknown=$unknown; confidence=$levels[$rating]; elapsedSeconds=[int][Math]::Floor($times.wall)
         workSeconds=[int][Math]::Floor([Math]::Max(0.0, $times.work)); downtimeSeconds=[int][Math]::Floor($times.downtime); downtimeActive=$state.downtimeActive
         operatorWaitSeconds=[int][Math]::Floor($times.operator); sessionWaitSeconds=[int][Math]::Floor($times.sessions); waitKind=$state.waitKind}
+    # Предупреждение действует и во время выгрузок, независимо от waitKind.
+    $warning = $state.sessionWarning
+    if ($warning -and $state.phase -ne 'finished' -and $warning.deadlineUtc -gt [datetime]::UtcNow) {
+        $snapshot.sessionWarning = @{deadlineIso=$warning.deadlineUtc.ToString('o')}
+        $warning.publishedSessions = $warning['remainingSessions']
+        foreach ($key in 'totalSessions','remainingSessions','warningWindowSec') {
+            if ($null -ne $warning[$key]) { $snapshot.sessionWarning[$key] = $warning[$key] }
+        }
+    }
     if ($script:UiChannelDir) { Send-UiEvent (@{kind='deployPlan'} + $snapshot) }
     elseif (-not $Heartbeat) {
         if ($ShowSteps) {
