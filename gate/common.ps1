@@ -1550,3 +1550,302 @@ function Get-GateModalBlocker {
 }
 
 #endregion
+
+# Решение для жёлтого прогона с предупреждениями времени. Вызывающий код обязан
+# заново сверить завершение операции, хеш фактического verdict.json и состав,
+# открытие входа, действия и блокировку переноса. Не управляет выпуском, не
+# подтверждает риск, не меняет цвет, эталоны, пороги или коды возврата.
+function Get-GateAdvisoryField {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) {
+            $v = $Object[$Name]
+            if ($v -is [array]) { return ,$v }
+            return $v
+        }
+        return $null
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) {
+        $v = $property.Value
+        if ($v -is [array]) { return ,$v }
+        return $v
+    }
+    return $null
+}
+
+function Get-GateAdvisoryPolicy {
+    param($Config)
+    $policy = Get-Setting $Config 'AdvisoryReleasePolicy' $null
+    if ($null -eq $policy) { return }
+    $enabled = Get-GateAdvisoryField $policy 'enabled'
+    if ($enabled -is [bool] -and -not $enabled) { return }
+    return $policy
+}
+
+function Get-GateAdvisoryNumber {
+    param($Object, [string]$Name)
+    $v = Get-GateAdvisoryField $Object $Name
+    if ($null -eq $v -or $v -is [bool] -or $v -is [string] -or $v -isnot [ValueType]) { throw "missing_numeric_field:$Name" }
+    $n = [double]$v
+    if ([double]::IsNaN($n) -or [double]::IsInfinity($n) -or $n -lt 0) { throw "invalid_numeric_field:$Name" }
+    if ($Name -notin @('maxSlowRatio','medianMs') -and $n -ne [Math]::Floor($n)) { throw "invalid_count:$Name" }
+    return $n
+}
+
+function Get-GateAdvisoryReleaseDecision {
+    param($Verdict, $Policy, $FinalEvidence, [string]$VerdictHash)
+    $reason = 'invalid_or_incomplete_evidence'
+    $policyVersion = ''
+    try {
+        # Политика по умолчанию выключена. Все пределы задаются явно площадкой.
+        $enabled = Get-GateAdvisoryField $Policy 'enabled'
+        $policyVersion = [string](Get-GateAdvisoryField $Policy 'version')
+        if ($enabled -isnot [bool] -or -not $enabled -or -not $policyVersion) { throw 'policy_disabled' }
+        $maxRatio = Get-GateAdvisoryNumber $Policy 'maxSlowRatio'
+        $maxDelta = Get-GateAdvisoryNumber $Policy 'maxSlowDeltaMs'
+        $maxElapsed = Get-GateAdvisoryNumber $Policy 'maxElapsedMs'
+        $maxCount = Get-GateAdvisoryNumber $Policy 'maxSlowCount'
+        if ($maxRatio -le 1 -or $maxDelta -le 0 -or $maxElapsed -le 0 -or $maxCount -lt 1 -or $maxCount -ne [Math]::Floor($maxCount)) { throw 'policy_invalid' }
+
+        if ((Get-GateAdvisoryField $Verdict 'verdict') -cne 'YELLOW') { throw 'not_yellow' }
+        if ((Get-GateAdvisoryNumber $Verdict 'failed') -ne 0 -or (Get-GateAdvisoryNumber $Verdict 'skipped') -ne 0 -or
+            (Get-GateAdvisoryNumber $Verdict 'warned') -ne 1) { throw 'errors_skips_or_multiple_warnings' }
+        if ((Get-GateAdvisoryField $Verdict 'kitDecision') -in @('rolledBack','rollbackFailed')) { throw 'kit_rolled_back' }
+        $proof = Get-GateAdvisoryField $Verdict 'advisoryProof'
+        if ((Get-GateAdvisoryNumber $proof 'version') -ne 1 -or
+            (Get-GateAdvisoryField $proof 'fullCurrentChecks') -isnot [bool] -or
+            -not (Get-GateAdvisoryField $proof 'fullCurrentChecks')) { throw 'incomplete_checks' }
+        $snap = Get-GateAdvisoryField $Verdict 'checkedState'
+        if ((Get-GateAdvisoryField $snap 'ok') -isnot [bool] -or -not (Get-GateAdvisoryField $snap 'ok')) { throw 'checked_state_missing' }
+
+        if (-not (Get-GateAdvisoryField $Verdict 'runId') -or
+            (Get-GateAdvisoryField $FinalEvidence 'runId') -cne (Get-GateAdvisoryField $Verdict 'runId') -or
+            $VerdictHash -cnotmatch '^[a-fA-F0-9]{64}$' -or
+            (Get-GateAdvisoryField $FinalEvidence 'verdictHash') -ine $VerdictHash) { throw 'final_receipt_mismatch' }
+        foreach ($name in @('operationCompleted','entryOpen','kitMatched','actionsConfirmed','transferLockAvailable','warningTaskQueued')) {
+            $flag = Get-GateAdvisoryField $FinalEvidence $name
+            if ($flag -isnot [bool] -or -not $flag) { throw "final_fact_unconfirmed:$name" }
+        }
+
+        $steps = Get-GateAdvisoryField $Verdict 'steps'
+        if ($steps -isnot [array] -or -not $steps.Count) { throw 'steps_missing' }
+        foreach ($step in $steps) {
+            if ((Get-GateAdvisoryField $step 'name') -isnot [string] -or (Get-GateAdvisoryField $step 'status') -isnot [string] -or
+                (Get-GateAdvisoryField $step 'status') -cnotin @('OK','WARN') -or (Get-GateAdvisoryField $step 'from')) { throw 'step_incomplete_or_reused' }
+        }
+        $scope = Get-GateAdvisoryField $Verdict 'checkedExtensionNames'
+        if ($null -eq $scope -or @($scope).Count -ne 1 -or @($scope)[0] -cne '*') { throw 'config_scope_incomplete' }
+        foreach ($name in @('Проверка конфигурации (all)','Проверка применимости')) {
+            $matching = @($steps | Where-Object { (Get-GateAdvisoryField $_ 'name') -ceq $name })
+            if ($matching.Count -ne 1 -or (Get-GateAdvisoryField $matching[0] 'status') -cne 'OK') { throw 'config_check_missing' }
+        }
+        $canaries = @($steps | Where-Object { [string](Get-GateAdvisoryField $_ 'name') -cmatch '^Канареечный вход(?::|$)' })
+        if ($canaries.Count -eq 0) { throw 'canary_missing' }
+        foreach ($canary in $canaries) {
+            $diag = Get-GateAdvisoryField (Get-GateAdvisoryField $canary 'resultEvidence') 'diagnostic'
+            if ((Get-GateAdvisoryField $canary 'status') -cne 'OK' -or
+                (Get-GateAdvisoryField $diag 'kind') -cne 'canary' -or (Get-GateAdvisoryField $diag 'code') -cne 'passed') { throw 'canary_unconfirmed' }
+        }
+        $warning = @($steps | Where-Object { (Get-GateAdvisoryField $_ 'status') -ceq 'WARN' })
+        if ($warning.Count -ne 1 -or (Get-GateAdvisoryField $warning[0] 'name') -cne 'Время ключевых операций') { throw 'unknown_warning' }
+        $m = Get-GateAdvisoryField (Get-GateAdvisoryField $warning[0] 'resultEvidence') 'diagnostic'
+        if ((Get-GateAdvisoryField $m 'kind') -cne 'metrics' -or (Get-GateAdvisoryField $m 'code') -cne 'slow_operations') { throw 'unknown_metrics_warning' }
+        $counts = Get-GateAdvisoryField $m 'counts'
+        $measured = Get-GateAdvisoryNumber $counts 'measured'
+        $compared = Get-GateAdvisoryNumber $counts 'compared'
+        $slow = Get-GateAdvisoryNumber $counts 'slow'
+        $rows = Get-GateAdvisoryField $m 'slowMeasurements'
+        if ($measured -le 0 -or $measured -ne $compared -or $slow -lt 1 -or $slow -gt $maxCount -or
+            $rows -isnot [array] -or $rows.Count -ne $slow -or $slow -gt $compared) { throw 'metrics_incomplete_or_too_many' }
+        # Число миллисекунд само по себе не доказывает успешную печать:
+        # при исключении/пустом прогретом повторе источник может взять первый замер.
+        # Интегратор обязан получить структурированное доказательство из исполнителя
+        # печати и связать его с точным рядом замера, не выводя его из текста [ОК].
+        $printProofs = Get-GateAdvisoryField $FinalEvidence 'printMeasurements'
+        if ($printProofs -isnot [array] -or $printProofs.Count -ne $slow) { throw 'print_completion_missing' }
+        $rowOrdinal = 0
+        foreach ($row in $rows) {
+            $printProof = @($printProofs)[$rowOrdinal]
+            if ((Get-GateAdvisoryNumber $printProof 'metricOrdinal') -ne $rowOrdinal -or
+                (Get-GateAdvisoryNumber $printProof 'elapsedMs') -ne (Get-GateAdvisoryNumber $row 'elapsedMs')) { throw 'print_completion_mismatch' }
+            foreach ($flagName in @('firstCompleted','repeatCompleted','usedRepeat')) {
+                $flag = Get-GateAdvisoryField $printProof $flagName
+                if ($flag -isnot [bool] -or -not $flag) { throw 'print_completion_unconfirmed' }
+            }
+            foreach ($flagName in @('fallbackUsed','exception')) {
+                $flag = Get-GateAdvisoryField $printProof $flagName
+                if ($flag -isnot [bool] -or $flag) { throw 'print_fallback_or_exception' }
+            }
+            if ((Get-GateAdvisoryNumber $printProof 'firstSheets') -lt 1 -or
+                (Get-GateAdvisoryNumber $printProof 'repeatSheets') -lt 1) { throw 'print_empty' }
+            $rowOrdinal++
+            # Только печать. Проведение, отчёты, сценарии и неизвестные категории не допускаются.
+            if ((Get-GateAdvisoryField $row 'operation') -isnot [string] -or (Get-GateAdvisoryField $row 'operation') -cne 'print') { throw 'operation_not_allowlisted' }
+            $elapsed = Get-GateAdvisoryNumber $row 'elapsedMs'
+            $median = Get-GateAdvisoryNumber $row 'medianMs'
+            $history = Get-GateAdvisoryNumber $row 'historyCount'
+            if ($median -le 0 -or $elapsed -le $median -or $history -lt 3 -or
+                $elapsed / $median -gt $maxRatio -or ($elapsed - $median) -gt $maxDelta -or
+                $elapsed -gt $maxElapsed) { throw 'metric_not_mild' }
+        }
+
+        $ut = @($steps | Where-Object { (Get-GateAdvisoryField $_ 'name') -ceq 'Модульные тесты' })
+        if ($ut.Count -ne 1 -or (Get-GateAdvisoryField $ut[0] 'status') -cne 'OK') { throw 'unit_tests_missing' }
+        $u = Get-GateAdvisoryField (Get-GateAdvisoryField $ut[0] 'resultEvidence') 'unitTests'
+        if ((Get-GateAdvisoryField $u 'code') -cne 'passed') { throw 'unit_tests_not_passed' }
+        $expected = Get-GateAdvisoryNumber $u 'expected'
+        $reported = Get-GateAdvisoryNumber $u 'reported'
+        if ($expected -le 0 -or $reported -ne $expected -or (Get-GateAdvisoryNumber $u 'passed') -ne $reported) { throw 'unit_tests_incomplete' }
+        foreach ($name in @('failed','missing','skipped','assertionFailed','runtimeErrors','catalogProblems','disabled','newFailed','knownFailed','gone','changed','exitCode')) {
+            if ((Get-GateAdvisoryNumber $u $name) -ne 0) { throw "unit_tests_not_clean:$name" }
+        }
+        if ($null -ne (Get-GateAdvisoryField $u 'scopedSkipped') -and (Get-GateAdvisoryNumber $u 'scopedSkipped') -ne 0) { throw 'unit_tests_scoped_skip' }
+
+        foreach ($required in @(
+            @{ names = @('Самопроверка после загрузки','Самопроверка'); kind = 'selfcheck'; zero = @('errorsTotal','newErrors','newWarnings','newSkips','problems','snapshotsChanged','snapshotsAdded','snapshotsGone'); positive = 'records' },
+            @{ names = @('Обмены: до и после'); kind = 'exchange'; zero = @('broken','newFailed','stillBroken','gone'); positive = 'exchangeTotal' },
+            @{ names = @('Правила обмена'); kind = 'exchange_rules'; zero = @('r1Errors','r2NewWarnings','problems'); positive = 'modules' },
+            @{ names = @('Карта покрытия'); kind = 'coverage'; zero = @('newUncovered','receiveUnchecked','problems'); positive = 'total' }
+        )) {
+            $matches = @($steps | Where-Object { (Get-GateAdvisoryField $_ 'name') -cin $required.names })
+            if ($matches.Count -ne 1 -or (Get-GateAdvisoryField $matches[0] 'status') -cne 'OK') { throw "required_step_missing:$($required.kind)" }
+            $diag = Get-GateAdvisoryField (Get-GateAdvisoryField $matches[0] 'resultEvidence') 'diagnostic'
+            if ((Get-GateAdvisoryField $diag 'kind') -cne $required.kind -or (Get-GateAdvisoryField $diag 'code') -cne 'passed') { throw "required_step_unconfirmed:$($required.kind)" }
+            $n = Get-GateAdvisoryField $diag 'counts'
+            if ((Get-GateAdvisoryNumber $n $required.positive) -le 0) { throw "required_step_empty:$($required.kind)" }
+            foreach ($name in $required.zero) {
+                if ((Get-GateAdvisoryNumber $n $name) -ne 0) { throw "required_step_not_clean:$($required.kind):$name" }
+            }
+            if ($required.kind -eq 'exchange' -and (Get-GateAdvisoryNumber $n 'exchangeOk') -ne (Get-GateAdvisoryNumber $n 'exchangeTotal')) { throw 'exchange_incomplete' }
+        }
+        return [pscustomobject]@{ releaseEligible = $true; policyVersion = $policyVersion; code = 'mild_print_performance_only' }
+    }
+    catch {
+        # Не показываем исходные данные ошибочного отчёта. Только контролируемый код.
+        $message = [string]$_.Exception.Message
+        if ($message -cmatch '^[a-z_]+(?::[a-zA-Z_]+){0,2}$') { $reason = $message }
+        return [pscustomobject]@{ releaseEligible = $false; policyVersion = $policyVersion; code = $reason }
+    }
+}
+
+# Сигнал EPF находится в том же блоке, с тем же ключом и длительностью.
+function Get-GatePrintProof {
+    param($Snapshots, [string]$MetricKey, [int]$ElapsedMs)
+    $name = 'замер-печати-v1|' + $MetricKey
+    if ($MetricKey -cnotmatch '^печать\|' -or $Snapshots.Contains('!duplicate|' + $name) -or -not $Snapshots.Contains($name)) { return }
+    $values = @($Snapshots[$name])
+    if ($values.Count -ne 1 -or $values[0] -cnotmatch '^([0-9]{1,9})\|([1-9][0-9]{0,8})\|([1-9][0-9]{0,8})$') { return }
+    if ([int]$Matches[1] -ne $ElapsedMs -or $ElapsedMs -le 0) { return }
+    return @{ elapsedMs=$ElapsedMs; firstSheets=[int]$Matches[2]; repeatSheets=[int]$Matches[3] }
+}
+
+function Get-GateAdvisoryPrints {
+    param($Rows, $ByKey)
+    $result = New-Object System.Collections.Generic.List[object]
+    foreach ($row in $Rows) {
+        $p = $ByKey[$row.Key]
+        if ($null -eq $p -or $row.Now -ne $p.elapsedMs) { return }
+        $result.Add([ordered]@{
+            metricOrdinal = $result.Count
+            elapsedMs = $p.elapsedMs
+            firstCompleted = $true
+            repeatCompleted = $true
+            usedRepeat = $true
+            fallbackUsed = $false
+            exception = $false
+            firstSheets = $p.firstSheets
+            repeatSheets = $p.repeatSheets
+        })
+    }
+    return $result.ToArray()
+}
+
+# Только после закрытия операции. Факты завершения поставляет диспетчер площадки.
+# Данные о печати берём исключительно из тех же байтов verdict.json, что и хеш.
+function New-GateAdvisoryReceipt {
+    param([string]$RunDir, $Policy, $CurrentEvidence)
+    $denied = [ordered]@{ releaseEligible = $false; code = 'unconfirmed_evidence' }
+    try {
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $RunDir 'verdict.json'))
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        $report = [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop
+        $id = (Get-Item -LiteralPath $RunDir -ErrorAction Stop).Name
+        if ($id -cnotmatch '^\d{8}-\d{6}$' -or $report.runId -isnot [string] -or $report.runId -cne $id -or
+            $report.verdict -isnot [string] -or $report.kitDecision -isnot [string] -or $report.kitDecision -cne 'kept' -or
+            $report.fullUnitTests -isnot [bool] -or -not $report.fullUnitTests -or
+            $report.kitSource -isnot [string] -or $report.kitSource -notmatch '^git [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$') { return $denied }
+        $facts = [ordered]@{}
+        foreach ($name in @('runId','verdictHash','operationCompleted','entryOpen','kitMatched','actionsConfirmed','transferLockAvailable','warningTaskQueued')) {
+            $facts[$name] = Get-GateAdvisoryField $CurrentEvidence $name
+        }
+        if ($facts.runId -isnot [string] -or $facts.verdictHash -isnot [string]) { return $denied }
+        $facts.verdictHash = $facts.verdictHash.ToLowerInvariant()
+        $facts.printMeasurements = Get-GateAdvisoryField $report.advisoryProof 'printMeasurements'
+        $decision = Get-GateAdvisoryReleaseDecision $report $Policy $facts $hash
+        if (-not $decision.releaseEligible -or $decision.policyVersion -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$') {
+            $denied.code = $decision.code
+            return $denied
+        }
+        $limits = [ordered]@{}
+        foreach ($name in @('maxSlowRatio','maxSlowDeltaMs','maxElapsedMs','maxSlowCount')) {
+            $limits[$name] = Get-GateAdvisoryNumber $Policy $name
+        }
+        return [ordered]@{
+            releaseEligible = $true
+            policyVersion = $decision.policyVersion
+            policyLimits = $limits
+            code = $decision.code
+            finalEvidence = $facts
+        }
+    }
+    catch { return $denied }
+}
+
+function Write-GateAdvisoryReceipt {
+    param([string]$RunDir, $Policy, $CurrentEvidence)
+    $decision = New-GateAdvisoryReceipt $RunDir $Policy $CurrentEvidence
+    $target = Join-Path $RunDir 'release-evidence.json'
+    $tmp = $target + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($tmp, ($decision | ConvertTo-Json -Depth 10 -Compress), (New-Object Text.UTF8Encoding($false)))
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                if ([IO.File]::Exists($target)) { [IO.File]::Replace($tmp, $target, ($tmp + '.bak')) }
+                else { [IO.File]::Move($tmp, $target) }
+                break
+            }
+            catch [IO.IOException] {
+                if ($attempt -ge 4 -or ($_.Exception.HResult -band 65535) -notin @(32,33)) { throw }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    }
+    finally {
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+        if ([IO.File]::Exists($tmp + '.bak')) { [IO.File]::Delete($tmp + '.bak') }
+    }
+    return $decision
+}
+
+function Test-GateAdvisoryReceipt {
+    param([string]$RunDir, $Policy, $CurrentEvidence)
+    try {
+        $expected = New-GateAdvisoryReceipt $RunDir $Policy $CurrentEvidence
+        if (-not $expected.releaseEligible) { return $false }
+        $saved = [IO.File]::ReadAllText((Join-Path $RunDir 'release-evidence.json'), [Text.Encoding]::UTF8)
+        return $saved -ceq ($expected | ConvertTo-Json -Depth 10 -Compress)
+    }
+    catch { return $false }
+}
+
+function Assert-GateAdvisoryDeployment {
+    param([string]$RunDir, $Policy, [string]$VerdictHash, $CurrentEvidence)
+    if (-not $VerdictHash -or (Get-GateAdvisoryField $CurrentEvidence 'verdictHash') -ine $VerdictHash -or
+        -not (Test-GateAdvisoryReceipt $RunDir $Policy $CurrentEvidence)) {
+        throw 'Нет актуального допуска YELLOW для выбранного состава. Перенос остановлен.'
+    }
+}

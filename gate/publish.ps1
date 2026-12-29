@@ -30,6 +30,7 @@ param(
     [switch]$Pending,
     [switch]$ReportsOnly,
     [switch]$DrainRun,
+    [switch]$AdvisoryOnly,
     [string]$InstalledRoot = '',
     [switch]$WatchProgress,
     [switch]$WatchOperations, # ** Хлебников С.Ю. 20261124
@@ -438,7 +439,7 @@ function Get-RunFileList {
     $other = 0
     $total = [long]0
     # ** Хлебников С.Ю. 20261124 При лимите файлов первыми сохраняем вердикт, проверенное состояние и итог.
-    $keyFiles = @('verdict.json','checked-state.json','summary.txt','report.txt','timeline.txt','released.txt','publish.json')
+    $keyFiles = @('verdict.json','release-evidence.json','checked-state.json','summary.txt','report.txt','timeline.txt','released.txt','publish.json')
     $rank = @{ Expression = { if ($_.DirectoryName -eq $rootFull -and $keyFiles -contains $_.Name) { 0 } else { 1 } } }
     foreach ($file in @(Get-ChildItem -LiteralPath $rootFull -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object $rank, FullName)) {
         if (-not $file.FullName.StartsWith($rootFull + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
@@ -552,6 +553,11 @@ function Publish-RunFiles {
     }
     $secrets = Get-PublishSecrets -Settings $Settings -Token $Token
     $list = Get-RunFileList -Dir $Dir -Id $id -Secrets $secrets
+    if ($AdvisoryOnly) {
+        foreach ($leaf in 'verdict.json','release-evidence.json') {
+            if (-not ($list.Files | Where-Object { $_.Path -ceq "runs/$id/$leaf" })) { throw 'Не удалось подготовить вердикт и квитанцию для отправки.' }
+        }
+    }
     # Не подменяем прежний результат очищенной копией. Без исходного
     # verdict.json принимающая сторона не сможет проверить комплект.
     if ($list.PrivateVerdict) {
@@ -1111,7 +1117,10 @@ function Watch-RunProgress {
 
 $configFile = $Config
 if ([string]::IsNullOrWhiteSpace($configFile)) { $configFile = Join-Path $Root 'config.psd1' }
-if (-not (Test-Path -LiteralPath $configFile)) { return }
+if (-not (Test-Path -LiteralPath $configFile)) {
+    if ($AdvisoryOnly) { throw 'Для передачи квитанции нужен профиль публикации.' }
+    return
+}
 $cfg = Read-PublishConfig $configFile
 # ** Хлебников С.Ю. 20261124 Отдельная ветка журнала операций работает и без issue для итогов.
 if ($WatchOperations -or ($Pending -and -not $ReportsOnly)) {
@@ -1122,7 +1131,7 @@ if ($WatchOperations -or ($Pending -and -not $ReportsOnly)) {
 }
 # ** Хлебников С.Ю. 20261124 конец
 $repoName = [string](Get-PublishSetting $cfg 'RunReportRepo' '')
-if (-not $repoName) { return }
+if (-not $repoName -and -not $AdvisoryOnly) { return }
 $tokenFile = [string](Get-PublishSetting $cfg 'GitHubTokenPassFile' '')
 
 if ($DrainRun) { $null = Send-QueuedRunReport $RunDir $repoName $tokenFile $cfg; return }
@@ -1207,4 +1216,22 @@ if ($Pending) {
 }
 
 if (-not $RunDir -or -not (Test-Path -LiteralPath $RunDir)) { throw ("Не найдена папка прогона {0}. Укажите в -RunDir существующую папку этого прогона." -f $RunDir) }
+if ($AdvisoryOnly) {
+    # Досылаем изменённые файлы после появления квитанции. Повторного события нет.
+    $state = Get-PublishState $RunDir
+    if ($state['filesWanted'] -ne 'final' -or
+        (Get-RunFilesBinding $RunDir $cfg $state['filesRoute']) -ne 'bound' -or
+        -not [IO.File]::Exists((Join-Path $RunDir 'release-evidence.json'))) {
+        throw 'Нет завершённого прогона, привязки маршрута или квитанции.'
+    }
+    # filesSent=final мог остаться от публикации без квитанции. Сбой досылки
+    # должен остаться в очереди и не считаться подтверждённой доставкой.
+    $state['filesSent'] = ''
+    Save-PublishState $RunDir $state
+    $delivered = Publish-PendingRunFiles -Dir $RunDir -TokenFile $tokenFile -Settings $cfg
+    if ($delivered -isnot [bool] -or -not $delivered) { throw 'Квитанция осталась в локальном архиве.' }
+    $sent = Get-PublishState $RunDir
+    if ($sent['filesSent'] -ne 'final' -or $sent['filesError'] -or $sent['filesLocal']) { throw 'Не удалось передать файлы прогона.' }
+    return $true
+}
 $null = Publish-Run -Dir $RunDir -Kind $Stage -Reason $Message -Repo $repoName -TokenFile $tokenFile -Settings $cfg

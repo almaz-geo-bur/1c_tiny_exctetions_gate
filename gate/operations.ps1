@@ -122,6 +122,26 @@ function ConvertTo-OperationPipeline {
         if ($fields['downtimeActive'] -isnot [bool]) { return }
         $plan.downtimeActive = $fields['downtimeActive']
     }
+    # Снимок повторно проходит через JSON. PowerShell может вернуть строку или DateTime.
+    if ($plan.phase -ne 'finished' -and $fields.Contains('sessionWarning')) {
+        $warning = ConvertTo-OperationFieldMap $fields['sessionWarning']
+        if ($warning) {
+            $stamp = $warning['deadlineIso']
+            if ($stamp -is [datetime] -and $stamp.Kind -ne [DateTimeKind]::Unspecified) { $stamp = $stamp.ToUniversalTime().ToString('o') }
+            $deadline = [datetime]::MinValue
+            if ($stamp -is [string] -and $stamp.EndsWith('Z') -and [datetime]::TryParseExact($stamp, 'o',
+                    [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$deadline)) {
+                $plan.sessionWarning = [ordered]@{deadlineIso=$deadline.ToUniversalTime().ToString('o')}
+                foreach ($key in 'remainingSessions','totalSessions','warningWindowSec') {
+                    $count = $warning[$key]
+                    if (($count -is [int] -or $count -is [long]) -and $count -ge 0 -and $count -le [int]::MaxValue -and
+                        ($key -ne 'warningWindowSec' -or $count -gt 0)) {
+                        $plan.sessionWarning[$key] = [int]$count
+                    }
+                }
+            }
+        }
+    }
     if ($plan.total -ne $fields['nodes'].Count -or $plan.done -gt $plan.total -or $plan.etaUnknown -gt $plan.total) { return }
 
     # Заголовки локального окна могут содержать имена файлов, баз, пользователей.
@@ -627,6 +647,7 @@ function Update-OperationSnapshot {
         foreach ($node in $plan.nodes) {
             if ($node.status -in @('pending','active')) { $node.status = 'notrun' }
         }
+        $plan.Remove('sessionWarning')
         $plan.phase = 'finished'
         $plan.waitKind = ''
         $plan.etaSeconds = 0

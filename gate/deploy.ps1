@@ -821,14 +821,19 @@ function Get-SessionWarningEnd {
 }
 
 function Get-SessionWarningStatus {
-    param([datetime]$LockAt, $Link, [string]$BaseName, [ref]$Shown)
+    param([datetime]$LockAt, $Link, [string]$BaseName, [ref]$Shown, [hashtable]$Warning)
     # При наступлении срока нужен список для завершения сеансов, опрос экрана уже лишний.
     if ((Get-Date) -ge $LockAt) { return 'time' }
     $list = @(Get-BaseSessions $Link $BaseName)
     $left = $LockAt - (Get-Date)
     if ($left.TotalSeconds -le 0) { return 'time' }
-    if (@($list | Where-Object { $_.IsError }).Count) { return '' }
-    $count = @($list | Where-Object { -not $_.IsDesigner }).Count
+    $errorReading = @($list | Where-Object { $_.IsError }).Count
+    $count = if (-not $errorReading) { @($list | Where-Object { -not $_.IsDesigner }).Count }
+    if ($Warning -and $Warning.deadlineUtc -eq $LockAt.ToUniversalTime()) {
+        $Warning.remainingSessions = $count
+        if ($Warning['publishedSessions'] -ne $count) { Publish-DeployPipeline -Heartbeat }
+    }
+    if ($errorReading) { return '' }
     $text = 'до закрытия {0} мин, сеансов: {1}' -f [Math]::Ceiling($left.TotalMinutes), $count
     if ($Shown.Value -ne $text) { $Shown.Value = $text; Write-Host ('  ' + $text) -ForegroundColor DarkGray }
     return ''
@@ -842,6 +847,7 @@ function Wait-ProdWarnLock {
     $script:WarnLockStart = $lockAt
     $script:WarnLink = Connect-ClusterAgent
     $script:WarnShown = ''
+    $warning = if ($script:DeployPipelineState) { $script:DeployPipelineState.sessionWarning }
     Write-UiSection 'Закрытие рабочей базы:' 'warn'
     $header = "Пользователи {0} предупреждены. В {1} закрою вход и завершу пользовательские сеансы." -f $script:ProdBase, $lockAt.ToString('HH:mm:ss')
     Set-DeployPipelineWait -Kind sessions -Active $true
@@ -849,9 +855,12 @@ function Wait-ProdWarnLock {
         $answer = Read-UiChoice -Header $header -Dock -Keys @('1', '2') -CancelKey '2' -Labels @(
             'Не ждать: закрыть базу и завершить сеансы сейчас',
             'Отмена: в рабочую ничего не загружать, блокировки снять') -Poll {
-            Get-SessionWarningStatus $script:WarnLockStart $script:WarnLink $script:ProdBase ([ref]$script:WarnShown)
+            Get-SessionWarningStatus $script:WarnLockStart $script:WarnLink $script:ProdBase ([ref]$script:WarnShown) -Warning $warning
         }
-    } finally { Set-DeployPipelineWait -Kind sessions -Active $false }
+    } finally {
+        if ($script:DeployPipelineState) { $script:DeployPipelineState.sessionWarning = $null }
+        Set-DeployPipelineWait -Kind sessions -Active $false
+    }
     if ($answer -eq '2') { throw [OperationCanceledException]::new(("обновление {0} отменено во время предупреждения пользователей: в рабочую ничего не загружено" -f $script:ProdBase)) }
     if ($answer -eq 'time') { Write-Line ("  {0}: завершаю оставшиеся сеансы" -f (Get-Date -Format 'HH:mm')) }
     if ($script:ProdLockState.Expected.Count) {
@@ -929,6 +938,7 @@ function Get-ProdDowntimeText {
 }
 
 function Clear-ProdLocks {
+    if ($script:DeployPipelineState) { $script:DeployPipelineState.sessionWarning = $null }
     $state = $script:ProdLockState
     if ($null -eq $state -or (-not $state.Expected.Count -and -not $state.JobsSet)) {
         Complete-DeployPipelineStep -Id unlock -Status skipped
@@ -3655,7 +3665,7 @@ function Sync-GateRunHistory {
                 [IO.File]::Copy((Join-Path $Directory ($sum + '.epf')), $epf)
                 if ((Get-FileHash -LiteralPath $epf -Algorithm SHA256).Hash -ine $sum) { throw 'Не совпадает контрольная сумма исполнителя действий.' }
             }
-            foreach ($name in 'unittests.txt','coverage.txt','summary.txt','report.txt','actions/params.txt') {
+            foreach ($name in 'unittests.txt','coverage.txt','summary.txt','report.txt','actions/params.txt','release-evidence.json') {
                 if (-not $item.Files.ContainsKey($name)) { continue }
                 $file = Join-Path $stage $name
                 $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
@@ -10664,6 +10674,9 @@ else {
         elseif ($verdict -eq 'GREEN') {
             $advice.Add([pscustomobject]@{ Kind = 'do'; Text = 'гейт зелёный: можно обновлять. Перед этим пройти сценарий проверки на temp, если он есть' })
         }
+        elseif ($verdict -eq 'YELLOW' -and $null -ne (Get-GateAdvisoryPolicy $cfg)) {
+            $advice.Add([pscustomobject]@{ Kind = 'info'; Text = 'гейт жёлтый. Перед переносом нужна квитанция о допуске для этого комплекта' })
+        }
         elseif ($verdict -eq 'YELLOW' -and $gateAccepted) {
             $advice.Add([pscustomobject]@{ Kind = 'do'; Text = 'гейт жёлтый, его новое принято в эталон (разобрано): можно обновлять' })
         }
@@ -11605,6 +11618,33 @@ $execution = @(
 Set-DeployPipelinePlan -Phase execution -Steps $execution
 Start-DeployPipelineStep -Id confirm-base
 
+# Узел площадки повторно проверяет факты под действующей блокировкой переноса.
+# Обязательное подтверждение оператором, штатные проверки, восстановление и откат сохранены.
+$advisoryPolicy = Get-GateAdvisoryPolicy $cfg
+$checkAdvisory = $null
+if ($null -ne $advisoryPolicy -and -not $Rollback -and -not $Resume) {
+    $light = [string](Get-JsonValue $lastVerdict 'verdict' '')
+    if ($light -cnotin @('GREEN','YELLOW')) { throw 'Нет подтверждённого допуска к выпуску.' }
+    if ($light -ceq 'YELLOW') {
+        # Только локальный адаптер из установленного пакета. В архиве прогона кода не ищем.
+        $script:GateAdvisorySite = Get-Setting $cfg 'GateAdvisorySite' $null
+        $advisoryAdapter = Join-Path $PSScriptRoot 'SiteGateAdvisory.ps1'
+        if (-not $script:GateAdvisorySite -or -not [IO.File]::Exists($advisoryAdapter)) {
+            throw 'Нет профиля или установленного адаптера для проверки допуска YELLOW.'
+        }
+        . $advisoryAdapter
+        $advisoryCommand = Get-Command Get-SiteGateAdvisoryFacts -CommandType Function -ErrorAction SilentlyContinue
+        if (-not $advisoryCommand -or $advisoryCommand.ScriptBlock.File -ine $advisoryAdapter) {
+            throw 'Адаптер площадки не предоставил проверку допуска YELLOW.'
+        }
+        $checkAdvisory = {
+            $facts = & $advisoryCommand -RunDir $lastRun.FullName -VerdictHash $actionVerdictHash
+            Assert-GateAdvisoryDeployment $lastRun.FullName $advisoryPolicy $actionVerdictHash $facts
+        }
+        & $checkAdvisory
+    }
+}
+
 # ** Хлебников С.Ю. 20261120 Сводка прямо перед вводом имени: цель, операция, что было и что станет, обработки
 # (и ноль), гейт и причина выпуска - всё, что выше могло уехать за край экрана.
 $confirmLines = New-Object System.Collections.Generic.List[string]
@@ -11642,6 +11682,7 @@ if ([string]::IsNullOrWhiteSpace($typedName)) { Write-DeployCancellation 'Confir
 if ($typedName -cne $script:ProdBase) { throw 'имя базы набрано не так: обновление отменено' }
 Write-RunLog 'Подтверждено именем базы'
 Complete-DeployPipelineStep -Id confirm-base
+if ($null -ne $checkAdvisory) { & $checkAdvisory }
 # ** Хлебников С.Ю. 20261120 Пока ждали ввода имени, могло наступить запретное время: сверка ещё раз перед первой записью.
 if ((Test-DeployHourDenied (Get-Date)) -and -not $Prepare) { throw ("пока ждал подтверждения, наступило {0} - обновлять рабочую в это время запрещено (DeployDeniedFrom/To): рабочую базу обновляем только {1}. В рабочую ничего не записано" -f (Get-Date -Format 'HH:mm'), (Get-DeployWindowText)) }
 
@@ -11824,6 +11865,12 @@ if ($needExclusive) {
         }
         $script:WarnLockAt = $start
         $script:WarnLockUntil = $until
+        if ($script:DeployPipelineState) {
+            # Только срок подтверждённой блокировки и число сеансов из уже выполненной сверки.
+            $script:DeployPipelineState.sessionWarning = @{deadlineUtc=$start.ToUniversalTime(); totalSessions=$script:WarnSessionCount}
+            $window = [Math]::Ceiling($deployWarnMinutes * 60)
+            if ($window -gt 0 -and $window -le [int]::MaxValue) { $script:DeployPipelineState.sessionWarning.warningWindowSec = [int]$window }
+        }
         Write-Line ("  поставил блокировку начала сеансов с {0} до {1}: пользователи видят предупреждение, в {0} гейт завершит пользовательские сеансы; сниму в конце" -f $start.ToString('HH:mm'), $until.ToString('HH:mm')) 'Green'
         Write-Line '  пока они сохраняются - выгрузки и резервные копии; загрузка в рабочую - после закрытия'
         Write-RunLog ("Предупреждение пользователей: блокировка начала сеансов с {0}, плановая длительность {1} мин" -f $start.ToString('HH:mm:ss'), $script:WarnDurationMinutes)
@@ -11874,6 +11921,7 @@ if ($needExclusive) {
             Write-UiFold -Title ("Сеансы в {0}: {1}" -f $script:ProdBase, $others.Count) -Summary $kindSummary -Lines $sessionTexts -Style 'warn' -ConsoleLimit 5
         }
         $script:LastSessionCount = $others.Count
+        $script:WarnSessionCount = $others.Count
         $continueLabel = 'Продолжить так (обновление БД может упереться в монопольную блокировку)'
         if ($selected.Count -gt 0 -and $null -ne $prodActions) {
             $continueLabel = 'Продолжить так (обновление БД может упереться в монопольную блокировку, а действия — в блокировки данных)'
@@ -11903,6 +11951,7 @@ if ($needExclusive) {
                 $now = @(Get-BaseSessions $prepLink $script:ProdBase)
                 if (@($now | Where-Object { $_.IsError }).Count -gt 0) { return '' }
                 if ($now.Count -eq 0) { return 'empty' }
+                $script:WarnSessionCount = @($now | Where-Object { -not $_.IsDesigner }).Count
                 Update-UiSessionList -Lines @($now | ForEach-Object { $_.Text }) -Header ($sessionHeader -f $script:ProdBase, $now.Count)
                 if ($now.Count -ne $script:LastSessionCount) {
                     $script:LastSessionCount = $now.Count

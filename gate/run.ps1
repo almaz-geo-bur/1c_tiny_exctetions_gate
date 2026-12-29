@@ -712,10 +712,26 @@ function Add-StepResult {
         phase   = $script:StepPhase
         from    = $From
     }
+    # Машиночитаемые доказательства для политики предупреждений. Не переносим тексты,
+    # ключи объектов, параметры тестов и исключения из телеметрии в дополнительное поле.
+    $evidence = [ordered]@{}
+    if ($null -ne $Diagnostic) {
+        $evidence.diagnostic = [ordered]@{ kind = $Diagnostic['kind']; code = $Diagnostic['code'] }
+        if ($Diagnostic.ContainsKey('counts')) { $evidence.diagnostic.counts = $Diagnostic['counts'] }
+        if ($Diagnostic.ContainsKey('slowMeasurements')) { $evidence.diagnostic.slowMeasurements = $Diagnostic['slowMeasurements'] }
+    }
+    if ($UnitTests) {
+        $counts = [ordered]@{}
+        foreach ($key in $UnitTests.Keys) {
+            if ($key -ne 'testIds') { $counts[$key] = $UnitTests[$key] }
+        }
+        $evidence.unitTests = $counts
+    }
+    if ($evidence.Count) { $step | Add-Member -NotePropertyName resultEvidence -NotePropertyValue $evidence }
     $script:Steps.Add($step)
     Write-UiTelemetryResult -Title $Name -Status $Status -Seconds $Seconds -UnitTests $UnitTests -Diagnostic $Diagnostic
     if ($script:StepsLogPath) {
-        try { [System.IO.File]::AppendAllText($script:StepsLogPath, ((ConvertTo-Json -InputObject $step -Compress -Depth 3) + "`r`n"), $Utf8Bom) } catch { }
+        try { [System.IO.File]::AppendAllText($script:StepsLogPath, ((ConvertTo-Json -InputObject $step -Compress -Depth 8) + "`r`n"), $Utf8Bom) } catch { }
     }
     $color = 'Gray'
     if ($Status -eq 'OK') { $color = 'Green' }
@@ -941,7 +957,11 @@ function Read-KeyValueFile {
 # ** Хлебников С.Ю. 20261223 Второй снимок того же ключа не должен стирать первый.
 function Add-SelfCheckSnapshot {
     param($Table, [string]$Key, [string[]]$Lines)
-    if ($Table.Contains($Key) -and $Key -notmatch '^(?:время|выгрузка)\|') {
+    if ($Table.Contains($Key) -and $Key -match '^(?:время|замер-печати-v1)\|(печать\|.+)$') {
+        # Два измерения одного ключа не доказывают, какой повтор был выбран.
+        $Table['!duplicate|замер-печати-v1|' + $Matches[1]] = @()
+    }
+    if ($Table.Contains($Key) -and $Key -notmatch '^(?:время|выгрузка|замер-печати-v1)\|') {
         # Первый блок остаётся для сравнения, метка второго попадёт и в файл ручной проверки.
         $Key = '!duplicate|' + $Key
         if ($Table.Contains($Key)) { return }
@@ -2677,7 +2697,7 @@ function Invoke-MetricsStep {
     # по той же базе и тому же ключу. Заметно медленнее - дольше медианы последних MetricHistory замеров в
     # MetricSlowFactor раз и на MetricMinDeltaMs мс; замеров в истории меньше MetricMinHistory - не сравнивается.
     # Замеры «до» (старый код) пишутся в историю первыми: с ними и сравниваются замеры «после».
-    param($Before, $After)
+    param($Before, $After, $PrintMeasurements = @{})
     $stepName = 'Время ключевых операций'
     $historyFile = Join-Path (Resolve-RootPath ([string](Get-Setting $cfg 'StatsDir' 'stats'))) 'metrics.csv'
     $factor = [double](Get-Setting $cfg 'MetricSlowFactor' 1.5)
@@ -2700,7 +2720,7 @@ function Invoke-MetricsStep {
         if ($sorted.Count % 2 -eq 0) { $median = ([double]$sorted[$sorted.Count / 2 - 1] + [double]$sorted[$sorted.Count / 2]) / 2 }
         $now = [int]$After[$key]
         if ($now -gt $median * $factor -and ($now - $median) -ge $minDelta) {
-            $slow.Add([pscustomobject]@{ Key = $key; Now = $now; Median = [int]$median; Ratio = ($now / [Math]::Max($median, 1)) })
+            $slow.Add([pscustomobject]@{ Key = $key; Now = $now; Median = [int]$median; MedianExact = $median; Ratio = ($now / [Math]::Max($median, 1)); HistoryCount = $values.Count })
         }
     }
     Add-MetricsHistory -Path $historyFile -Base $baseKey -Label 'after' -Metrics $After
@@ -2715,6 +2735,23 @@ function Invoke-MetricsStep {
     $mCode = if ($slow.Count -gt 0) { 'slow_operations' } elseif ($compared -eq 0) { 'insufficient_history' } else { 'passed' }
     $mItems = @($slow | Sort-Object Ratio -Descending | ForEach-Object { [string]$_.Key })
     $mDiag = New-StepTelemetryDiagnostic -Kind 'metrics' -Code $mCode -Counts @{ measured = $After.Count; compared = $compared; slow = $slow.Count } -Items $mItems
+    # Полный массив, без усечения до трёх строк и без ключей документов.
+    # Числа не округляются для машинной классификации, история и пороги не меняются.
+    $orderedSlow = @($slow | Sort-Object Ratio -Descending)
+    $script:AdvisoryPrints = @(Get-GateAdvisoryPrints -Rows $orderedSlow -ByKey $PrintMeasurements)
+    $mDiag['slowMeasurements'] = @($orderedSlow | ForEach-Object {
+        $operation = switch -Regex ($_.Key) {
+            '^печать\|' { 'print'; break }
+            '^проведение\|' { 'posting'; break }
+            default { 'other' }
+        }
+        [ordered]@{
+            operation = $operation
+            elapsedMs = $_.Now
+            medianMs = $_.MedianExact
+            historyCount = $_.HistoryCount
+        }
+    })
     Add-StepResult -Name $stepName -Status $status -Detail $detail -Log (Join-Path $RunDir 'metrics-slow.txt') -Diagnostic $mDiag
 }
 
@@ -6777,6 +6814,7 @@ if (-not ($Tests -or $SelfCheckGroup) -and $exchangeDir) {
 }
 $script:RunLogPath = Join-Path $RunDir 'run.log'
 if ($UiChannel) { Send-UiEvent @{ kind = 'run-log'; text = $script:RunLogPath } }
+$script:AdvisoryPrints = @()
 $script:Steps = New-Object System.Collections.Generic.List[object]
 # Сведения для продолжения прогона с упавшего шага: шаги по ходу (steps.jsonl), этапы и комплект (resume.json).
 $kitItems = @()
@@ -9091,6 +9129,7 @@ function Invoke-SelfCheck {
     $records = New-Object System.Collections.Generic.List[string]
     $snapshots = New-Object 'System.Collections.Specialized.OrderedDictionary' ([System.StringComparer]::Ordinal)
     $metrics = @{}
+    $printMeasurements = @{}
     $exchange = [ordered]@{}
     $timings = New-Object System.Collections.Generic.List[object]
     $timingsInvariant = [System.Globalization.CultureInfo]::InvariantCulture
@@ -9135,10 +9174,19 @@ function Invoke-SelfCheck {
             foreach ($record in @(ConvertTo-SelfCheckRecords -Key $key -Lines $piece.Body)) { $records.Add($record) }
             foreach ($snapKey in @($piece.Snapshots.Keys)) {
                 # «время|...» - замер длительности операции: не снимок, а число миллисекунд (шаг «Время ключевых операций»).
+                if ($snapKey -match '^(?:!duplicate\|)?замер-печати-v1\|') { continue }
                 if ($snapKey.StartsWith('время|')) {
                     $msText = (@($piece.Snapshots[$snapKey]) -join '').Trim()
                     $msValue = 0
-                    if ([int]::TryParse($msText, [ref]$msValue)) { $metrics[$snapKey.Substring(6)] = $msValue }
+                    if ([int]::TryParse($msText, [ref]$msValue)) {
+                        $metricKey = $snapKey.Substring(6)
+                        if ($metricKey.StartsWith('печать|')) {
+                            # При повторе ключа в разных сеансах остаётся замер, но допуск запрещён.
+                            if ($metrics.ContainsKey($metricKey)) { $printMeasurements[$metricKey] = $null }
+                            else { $printMeasurements[$metricKey] = Get-GatePrintProof $piece.Snapshots $metricKey $msValue }
+                        }
+                        $metrics[$metricKey] = $msValue
+                    }
                     continue
                 }
                 # «выгрузка|<узел>|<объект>|<УИД>» - итог пробной выгрузки объекта в шаге «Обмены»: ok или fail
@@ -9264,6 +9312,7 @@ function Invoke-SelfCheck {
         Journal     = $journalPath
         Snapshots   = $snapshots
         Metrics     = $metrics
+        PrintMeasurements = $printMeasurements
         Exchange    = $exchange
         Message     = [string](Get-Setting $lastSession.Result 'message' '')
         Windows     = $lastSession.Windows
@@ -12606,7 +12655,7 @@ else {
             else { Invoke-CoverageStep -Records $after.Records -ExchangeRan ($after.Exchange.Count -gt 0) }
         }
         if ($after.Metrics.Count -gt 0 -or $beforeMetrics.Count -gt 0) {
-            Invoke-MetricsStep -Before $beforeMetrics -After $after.Metrics
+            Invoke-MetricsStep -Before $beforeMetrics -After $after.Metrics -PrintMeasurements $after.PrintMeasurements
             # Замеры «до» уже в истории: продолжение цепочки второй раз их не пишет.
             if ($beforeMetrics.Count -gt 0) { $script:RunState.metricsBeforeSaved = $true }
         }
@@ -12744,6 +12793,25 @@ function Write-RunSummary {
             if ($null -eq $entry -or $entry.state -ne 'done' -or $entry.from -ne $runId) { $erpChecksComplete = $false }
         }
     }
+    # Не используем как разрешение на выпуск: запись делается до финального снятия
+    # блокировок. Это только доказательства свежести и полноты проверок.
+    $releaseChecks = $false
+    if ($null -ne $script:RunState -and $null -eq $script:ResumeRun -and -not $script:StopRun -and
+        -not $processingOnly -and -not $SkipChecks -and -not $SkipCanary -and -not $SkipSelfCheck -and
+        -not $SelfCheckGroup -and $checkOnly.Count -eq 0 -and $proceed -and
+        [bool](Get-Setting $cfg 'RunCheckConfig' $true) -and [bool](Get-Setting $cfg 'RunCheckCanApply' $true) -and
+        $runExchangeRules -and $runCoverage -and $runUnitTestsThisRun) {
+        $releaseChecks = $true
+        $phases = @('checks','canary','selfcheck','dumps','unittests')
+        if ($script:GateActionsNeeded) { $phases += 'actions' }
+        if (($kitItems.Count + $kitProcessings.Count) -gt 0) { $phases += @('backup','load') }
+        if ($kitItems.Count -gt 0) { $phases += 'before' }
+        foreach ($phase in $phases) {
+            $entry = $script:RunState.phases[$phase]
+            if ($null -eq $entry -or $entry.state -ne 'done' -or $entry.from -ne $runId) { $releaseChecks = $false }
+        }
+        if ($script:GateActionsProblem) { $releaseChecks = $false }
+    }
     $summary = [pscustomobject]@{
         runId       = $runId
         baseKey     = $baseKey
@@ -12774,6 +12842,11 @@ function Write-RunSummary {
         verifiedActions = $script:VerifiedActionPackage
         requestedActionIds = @($script:GateActions | ForEach-Object { $_.Id })
         checkedState = $script:CheckedState
+        advisoryProof = [ordered]@{
+            version = 1
+            fullCurrentChecks = [bool]$releaseChecks
+            printMeasurements = @($script:AdvisoryPrints)
+        }
     }
     if ($null -ne $script:RunState) {
         $summary | Add-Member -NotePropertyName sampleStamps -NotePropertyValue ([ordered]@{
@@ -12782,7 +12855,13 @@ function Write-RunSummary {
             exchangeBefore = $script:RunState.exchangeBefore
         })
     }
-    [System.IO.File]::WriteAllText((Join-Path $RunDir 'verdict.json'), ($summary | ConvertTo-Json -Depth 6), $Utf8Bom)
+    if ($script:RunTelemetry) {
+        $operationId = [IO.Path]::GetFileName($script:RunTelemetry.Dir)
+        if ($operationId -cmatch '^\d{8}-\d{6}-[a-f0-9]{32}$') {
+            $summary | Add-Member -NotePropertyName operationId -NotePropertyValue $operationId
+        }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $RunDir 'verdict.json'), ($summary | ConvertTo-Json -Depth 8), $Utf8Bom)
 
     $text = New-Object System.Collections.Generic.List[string]
     $text.Add(("Прогон {0}, база {1}" -f $runId, $baseKey))
