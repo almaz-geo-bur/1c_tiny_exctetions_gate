@@ -1,0 +1,55 @@
+2026-12-30 12:20:23.710 [main] INFO  r.a.context.McpServerApplicationKt - Starting McpServerApplicationKt v0.3.2 using Java 25.0.5.1 with PID 25028 (C:\Users\adm\AppData\Local\Codex1C\platform-context\0.3.2\mcp-bsl-context-0.3.2.jar started by adm in D:\Projects\ERP\repos\1c_tiny_exctetions_gate-worktrees\task_warn_2d2c650d-f8d8-49da-ab4f-7896f37111ee)
+2026-12-30 12:20:23.711 [main] DEBUG r.a.context.McpServerApplicationKt - Running with Spring Boot v3.5.3, Spring v6.2.8
+2026-12-30 12:20:23.711 [main] INFO  r.a.context.McpServerApplicationKt - The following 1 profile is active: "stdio"
+2026-12-30 12:20:24.295 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable tools capabilities, notification: true
+2026-12-30 12:20:24.340 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Registered tools: 5
+2026-12-30 12:20:24.340 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable resources capabilities, notification: true
+2026-12-30 12:20:24.341 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable prompts capabilities, notification: true
+2026-12-30 12:20:24.341 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable completions capabilities
+2026-12-30 12:20:24.439 [pool-2-thread-1] INFO  i.m.server.McpAsyncServer - Client initialize request - Protocol: 2025-06-18, Capabilities: ClientCapabilities[experimental={codex/auth-change={}}, roots=null, sampling=null], Info: Implementation[name=codex-mcp-client, version=0.180.0]
+2026-12-30 12:20:24.440 [pool-2-thread-1] WARN  i.m.server.McpAsyncServer - Client requested unsupported protocol version: 2025-06-18, so the server will suggest the 2024-11-05 version instead
+2026-12-30 12:20:24.534 [main] INFO  r.a.context.McpServerApplicationKt - Started McpServerApplicationKt in 1.094 seconds (process running for 1.544)
+2026-12-30 12:20:59.009 [main] INFO  r.a.context.McpServerApplicationKt - Starting McpServerApplicationKt v0.3.2 using Java 25.0.5.1 with PID 23724 (C:\Users\adm\AppData\Local\Codex1C\platform-context\0.3.2\mcp-bsl-context-0.3.2.jar started by adm in D:\Projects\ERP\repos\1c_tiny_exctetions_gate-worktrees\task_warn_2d2c650d-f8d8-49da-ab4f-7896f37111ee)
+2026-12-30 12:20:59.010 [main] DEBUG r.a.context.McpServerApplicationKt - Running with Spring Boot v3.5.3, Spring v6.2.8
+2026-12-30 12:20:59.011 [main] INFO  r.a.context.McpServerApplicationKt - The following 1 profile is active: "stdio"
+2026-12-30 12:20:59.725 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable tools capabilities, notification: true
+2026-12-30 12:20:59.775 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Registered tools: 5
+2026-12-30 12:20:59.775 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable resources capabilities, notification: true
+2026-12-30 12:20:59.775 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable prompts capabilities, notification: true
+2026-12-30 12:20:59.776 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable completions capabilities
+2026-12-30 12:20:59.883 [pool-2-thread-1] INFO  i.m.server.McpAsyncServer - Client initialize request - Protocol: 2025-06-18, Capabilities: ClientCapabilities[experimental={codex/auth-change={}}, roots=null, sampling=null], Info: Implementation[name=codex-mcp-client, version=0.180.0]
+2026-12-30 12:20:59.884 [pool-2-thread-1] WARN  i.m.server.McpAsyncServer - Client requested unsupported protocol version: 2025-06-18, so the server will suggest the 2024-11-05 version instead
+2026-12-30 12:20:59.987 [main] INFO  r.a.context.McpServerApplicationKt - Started McpServerApplicationKt in 1.32 seconds (process running for 1.775)
+2026-12-30 12:21:21.114 [main] INFO  r.a.context.McpServerApplicationKt - Starting McpServerApplicationKt v0.3.2 using Java 25.0.5.1 with PID 35708 (C:\Users\adm\AppData\Local\Codex1C\platform-context\0.3.2\mcp-bsl-context-0.3.2.jar started by adm in D:\Projects\ERP\repos\1c_tiny_exctetions_gate-worktrees\task_warn_2d2c650d-f8d8-49da-ab4f-7896f37111ee)
+2026-12-30 12:21:21.115 [main] DEBUG r.a.context.McpServerApplicationKt - Running with Spring Boot v3.5.3, Spring v6.2.8
+2026-12-30 12:21:21.115 [main] INFO  r.a.context.McpServerApplicationKt - The following 1 profile is active: "stdio"
+2026-12-30 12:21:21.695 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable tools capabilities, notification: true
+2026-12-30 12:21:21.740 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Registered tools: 5
+2026-12-30 12:21:21.740 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable resources capabilities, notification: true
+2026-12-30 12:21:21.740 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable prompts capabilities, notification: true
+2026-12-30 12:21:21.741 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable completions capabilities
+2026-12-30 12:21:21.841 [pool-2-thread-1] INFO  i.m.server.McpAsyncServer - Client initialize request - Protocol: 2025-06-18, Capabilities: ClientCapabilities[experimental={codex/auth-change={}}, roots=null, sampling=null], Info: Implementation[name=codex-mcp-client, version=0.180.0]
+2026-12-30 12:21:21.842 [pool-2-thread-1] WARN  i.m.server.McpAsyncServer - Client requested unsupported protocol version: 2025-06-18, so the server will suggest the 2024-11-05 version instead
+2026-12-30 12:21:21.937 [main] INFO  r.a.context.McpServerApplicationKt - Started McpServerApplicationKt in 1.111 seconds (process running for 1.518)
+2026-12-30 12:21:56.631 [main] INFO  r.a.context.McpServerApplicationKt - Starting McpServerApplicationKt v0.3.2 using Java 25.0.5.1 with PID 26440 (C:\Users\adm\AppData\Local\Codex1C\platform-context\0.3.2\mcp-bsl-context-0.3.2.jar started by adm in D:\Projects\ERP\repos\1c_tiny_exctetions_gate-worktrees\task_warn_2d2c650d-f8d8-49da-ab4f-7896f37111ee)
+2026-12-30 12:21:56.632 [main] DEBUG r.a.context.McpServerApplicationKt - Running with Spring Boot v3.5.3, Spring v6.2.8
+2026-12-30 12:21:56.632 [main] INFO  r.a.context.McpServerApplicationKt - The following 1 profile is active: "stdio"
+2026-12-30 12:21:57.235 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable tools capabilities, notification: true
+2026-12-30 12:21:57.280 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Registered tools: 5
+2026-12-30 12:21:57.280 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable resources capabilities, notification: true
+2026-12-30 12:21:57.281 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable prompts capabilities, notification: true
+2026-12-30 12:21:57.281 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable completions capabilities
+2026-12-30 12:21:57.383 [pool-2-thread-1] INFO  i.m.server.McpAsyncServer - Client initialize request - Protocol: 2025-06-18, Capabilities: ClientCapabilities[experimental={codex/auth-change={}}, roots=null, sampling=null], Info: Implementation[name=codex-mcp-client, version=0.180.0]
+2026-12-30 12:21:57.386 [pool-2-thread-1] WARN  i.m.server.McpAsyncServer - Client requested unsupported protocol version: 2025-06-18, so the server will suggest the 2024-11-05 version instead
+2026-12-30 12:21:57.495 [main] INFO  r.a.context.McpServerApplicationKt - Started McpServerApplicationKt in 1.148 seconds (process running for 1.598)
+2026-12-30 12:22:19.440 [main] INFO  r.a.context.McpServerApplicationKt - Starting McpServerApplicationKt v0.3.2 using Java 25.0.5.1 with PID 31748 (C:\Users\adm\AppData\Local\Codex1C\platform-context\0.3.2\mcp-bsl-context-0.3.2.jar started by adm in D:\Projects\ERP\repos\1c_tiny_exctetions_gate-worktrees\task_warn_2d2c650d-f8d8-49da-ab4f-7896f37111ee)
+2026-12-30 12:22:19.441 [main] DEBUG r.a.context.McpServerApplicationKt - Running with Spring Boot v3.5.3, Spring v6.2.8
+2026-12-30 12:22:19.442 [main] INFO  r.a.context.McpServerApplicationKt - The following 1 profile is active: "stdio"
+2026-12-30 12:22:20.076 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable tools capabilities, notification: true
+2026-12-30 12:22:20.124 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Registered tools: 5
+2026-12-30 12:22:20.124 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable resources capabilities, notification: true
+2026-12-30 12:22:20.125 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable prompts capabilities, notification: true
+2026-12-30 12:22:20.125 [main] INFO  o.s.a.m.s.a.McpServerAutoConfiguration - Enable completions capabilities
+2026-12-30 12:22:20.227 [pool-2-thread-1] INFO  i.m.server.McpAsyncServer - Client initialize request - Protocol: 2025-06-18, Capabilities: ClientCapabilities[experimental={codex/auth-change={}}, roots=null, sampling=null], Info: Implementation[name=codex-mcp-client, version=0.180.0]
+2026-12-30 12:22:20.229 [pool-2-thread-1] WARN  i.m.server.McpAsyncServer - Client requested unsupported protocol version: 2025-06-18, so the server will suggest the 2024-11-05 version instead
+2026-12-30 12:22:20.328 [main] INFO  r.a.context.McpServerApplicationKt - Started McpServerApplicationKt in 1.201 seconds (process running for 1.668)
